@@ -26,7 +26,7 @@ use gpui::{
     App, Application, Bounds, Context, FocusHandle, KeyDownEvent, Keystroke, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 // Fixed size for now; the screen follows the window size in a later step.
 const COLS: u16 = 120;
@@ -103,13 +103,20 @@ fn chat_row(chat: &Chat) -> impl IntoElement {
 struct Hidden {
     // Closing this ends the hidden terminal, so it is kept even though nothing reads it.
     _pty: Box<dyn MasterPty + Send>,
-    _program: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
 }
 
-/// Start a program in a hidden terminal, plus a thread that reads everything it prints.
-/// The thread sends each chunk down the channel; the receiving end is the doorbell.
-fn start_hidden_terminal(command_line: &str, folder: &Path) -> (Hidden, Receiver<Vec<u8>>) {
+/// What the doorbell carries.
+enum Ring {
+    /// The program printed these bytes.
+    Output(Vec<u8>),
+    /// The program ended.
+    Ended,
+}
+
+/// Start a program in a hidden terminal, plus a thread that reads everything it prints
+/// and a thread that waits for it to end. Both ring the doorbell (the channel).
+fn start_hidden_terminal(command_line: &str, folder: &Path) -> (Hidden, Receiver<Ring>) {
     let pty_size = PtySize {
         rows: ROWS,
         cols: COLS,
@@ -124,7 +131,7 @@ fn start_hidden_terminal(command_line: &str, folder: &Path) -> (Hidden, Receiver
     command.args(words);
     command.cwd(folder);
 
-    let program = pair
+    let mut program = pair
         .slave
         .spawn_command(command)
         .expect("could not start the chat program");
@@ -140,8 +147,16 @@ fn start_hidden_terminal(command_line: &str, folder: &Path) -> (Hidden, Receiver
         .expect("could not write to the terminal");
     let (doorbell, output) = async_channel::unbounded();
 
+    // The waiting thread: ConPTY keeps the output open after the program ends,
+    // so the reader can't tell. This thread waits on the program itself instead.
+    let ended = doorbell.clone();
+    std::thread::spawn(move || {
+        let _ = program.wait();
+        let _ = ended.send_blocking(Ring::Ended);
+    });
+
     // The reader thread: wait for the program to print, then ring the doorbell.
-    // It stops when the program ends (the read returns 0 or fails) or the window is gone.
+    // It stops when the hidden terminal closes (the read fails) or the window is gone.
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
 
@@ -151,7 +166,10 @@ fn start_hidden_terminal(command_line: &str, folder: &Path) -> (Hidden, Receiver
                 Ok(n) => n,
             };
 
-            if doorbell.send_blocking(buf[..n].to_vec()).is_err() {
+            if doorbell
+                .send_blocking(Ring::Output(buf[..n].to_vec()))
+                .is_err()
+            {
                 break;
             }
         }
@@ -159,7 +177,6 @@ fn start_hidden_terminal(command_line: &str, folder: &Path) -> (Hidden, Receiver
 
     let hidden = Hidden {
         _pty: pair.master,
-        _program: program,
         writer,
     };
     (hidden, output)
@@ -229,6 +246,13 @@ fn key_bytes(encoder: &mut Encoder, terminal: &Terminal, keystroke: &Keystroke) 
     mods.set(Mods::CTRL, keystroke.modifiers.control);
     mods.set(Mods::SUPER, keystroke.modifiers.platform);
 
+    // gpui on Windows gives the space bar no text, so it is filled in here.
+    // Ctrl+Space keeps no text, so Ghostty sends its own control byte.
+    let text = match keystroke.key.as_str() {
+        "space" if !keystroke.modifiers.control => Some(" ".to_string()),
+        _ => keystroke.key_char.clone(),
+    };
+
     let Ok(mut event) = key::Event::new() else {
         return Vec::new();
     };
@@ -236,7 +260,7 @@ fn key_bytes(encoder: &mut Encoder, terminal: &Terminal, keystroke: &Keystroke) 
         .set_action(Action::Press)
         .set_key(ghostty_key(&keystroke.key))
         .set_mods(mods)
-        .set_utf8(keystroke.key_char.clone());
+        .set_utf8(text);
 
     if let Some(letter) = single_char(&keystroke.key) {
         event.set_unshifted_codepoint(letter);
@@ -301,29 +325,34 @@ impl AiConsole {
     fn new(command: &str, folder: &Path, cx: &mut Context<Self>) -> Self {
         let (hidden, output) = start_hidden_terminal(command, folder);
 
-        // Way 2, the doorbell: this task sleeps until the reader thread sends bytes,
+        // Way 2, the doorbell: this task sleeps until a thread rings,
         // so the window never waits on the program and never freezes.
         cx.spawn(async move |this, cx| {
-            while let Ok(mut bytes) = output.recv().await {
+            while let Ok(first) = output.recv().await {
                 // Take everything else that piled up, then draw once.
-                while let Ok(more) = output.try_recv() {
-                    bytes.extend(more);
+                let mut bytes = Vec::new();
+                let mut ended = false;
+                let rings =
+                    std::iter::once(first).chain(std::iter::from_fn(|| output.try_recv().ok()));
+
+                for ring in rings {
+                    match ring {
+                        Ring::Output(more) => bytes.extend(more),
+                        Ring::Ended => ended = true,
+                    }
                 }
 
                 let fed = this.update(cx, |console, cx| {
                     console.feed(&bytes);
+                    if ended {
+                        console.chat.status = Status::Done;
+                    }
                     cx.notify();
                 });
                 if fed.is_err() {
                     return;
                 }
             }
-
-            // The channel closed: the program ended.
-            let _ = this.update(cx, |console, cx| {
-                console.chat.status = Status::Done;
-                cx.notify();
-            });
         })
         .detach();
 
@@ -402,7 +431,12 @@ impl Render for AiConsole {
             .text_size(px(14.))
             .text_color(rgb(0xe6edf3))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|console, event, _window, _cx| console.send_key(event)))
+            .on_key_down(cx.listener(|console, event, _window, cx| {
+                console.send_key(event);
+                // The chat used the key, so Windows doesn't also act on it
+                // (Alt+Space would open the window menu, Alt+letters would beep).
+                cx.stop_propagation();
+            }))
             .children(rows);
 
         div().flex().size_full().child(sidebar).child(screen)
@@ -480,6 +514,7 @@ mod tests {
 
         assert_eq!(key_bytes(&mut encoder, &terminal, &letter), b"a");
         assert_eq!(key_bytes(&mut encoder, &terminal, &press("enter")), b"\r");
+        assert_eq!(key_bytes(&mut encoder, &terminal, &press("space")), b" ");
         assert_eq!(
             key_bytes(&mut encoder, &terminal, &press("ctrl-c")),
             b"\x03"
