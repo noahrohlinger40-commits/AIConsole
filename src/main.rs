@@ -508,6 +508,12 @@ impl LiveChat {
         }
 
         self.screen = screen_text(&self.terminal, self.rows);
+
+        // A question Claude asks before the first key (like "Do you trust this folder?")
+        // must not stay hidden: answering it blind picks its default, which can be "No, exit".
+        if asks_a_question(&self.screen) {
+            self.shown = true;
+        }
     }
 
     /// Fit the terminal to its box. Claude hears the new size and redraws to fit.
@@ -549,6 +555,12 @@ impl LiveChat {
 
         screen.children(rows)
     }
+}
+
+/// Claude's start-up questions (trust this folder, new MCP servers) end in this line.
+// This matches Claude's wording, so if Claude rewords it, update this text.
+fn asks_a_question(screen: &[SharedString]) -> bool {
+    screen.iter().any(|line| line.contains("Enter to confirm"))
 }
 
 impl Drop for LiveChat {
@@ -1145,6 +1157,21 @@ mod tests {
     fn chat_command_uses_the_model() {
         assert_eq!(chat_command(None, "Fable"), "claude --model fable");
         assert_eq!(chat_command(Some("pwsh".into()), "Opus"), "pwsh");
+    }
+
+    #[test]
+    fn start_up_question_is_spotted() {
+        let mut terminal = Terminal::new(TerminalOptions::default()).unwrap();
+        let rows = TerminalOptions::default().rows;
+
+        // Claude's welcome screen is no question.
+        terminal.vt_write(b"Claude Code\r\nHaiku 5.5\r\n");
+        assert!(!asks_a_question(&screen_text(&terminal, rows)));
+
+        // The trust question, as Claude drew it on 2026-12-07.
+        terminal.vt_write("> No, exit\r\n  Yes, I trust this folder\r\n\r\n".as_bytes());
+        terminal.vt_write("Enter to confirm \u{b7} Esc to cancel".as_bytes());
+        assert!(asks_a_question(&screen_text(&terminal, rows)));
     }
 
     #[test]
