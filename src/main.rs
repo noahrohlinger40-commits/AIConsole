@@ -1309,8 +1309,7 @@ impl AiConsole {
                 // The box under the × would also take the click and focus the closed chat.
                 cx.stop_propagation();
                 cx.notify();
-            },
-        ));
+            }));
 
         // A long name ends in "…" so it never pushes the × out of the box.
         let title = div()
@@ -1397,7 +1396,8 @@ impl AiConsole {
                 console.start_setup(cx);
                 window.focus(&console.focus);
                 cx.notify();
-            }));
+            },
+        ));
 
         div()
             .flex()
