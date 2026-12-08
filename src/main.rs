@@ -1,25 +1,29 @@
-// AIConsole, step 3: many chats, all on screen. The + button asks for a folder (from a list
-// file) and a model, then starts Claude there in its own hidden Windows terminal (ConPTY).
-// Up to 8 chats sit in a grid, and each one's terminal shrinks to fit its box. Each chat
-// has a reader thread that rings its doorbell (an async channel) when Claude prints, and
-// the window wakes up, feeds that chat's Ghostty engine, and draws.
+// AIConsole: many AI chats, all on screen. The + button asks for a folder (from a list
+// file) and a model (Claude's or OpenAI's), then starts Claude Code or Codex there in its
+// own hidden Windows terminal (ConPTY). Up to 8 chats sit in a grid, and each one's
+// terminal shrinks to fit its box. Each chat has a reader thread that rings its doorbell
+// (an async channel) when the program prints, and the window wakes up, feeds that chat's
+// Ghostty engine, and draws. On open, the app asks each tool whether it is signed in; when
+// none is, a setup box (PowerShell plus a short guide) opens so the person can connect one.
 //
 // Contents (search for the number, like "// 2.", to jump there):
 //   1. Sidebar
-//   2. Folder list and models
-//   3. Hidden terminal and reader thread
-//   4. Ghostty screen
-//   5. Keys
-//   6. One chat
-//   7. Grid
-//   8. Window
-//   9. Start up
-//   10. Tests
+//   2. Folder list
+//   3. Tools and models
+//   4. Hidden terminal and reader thread
+//   5. Ghostty screen
+//   6. Keys
+//   7. One chat
+//   8. Grid
+//   9. Window
+//   10. Start up
+//   11. Tests
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -156,11 +160,7 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
         .child(label.into())
 }
 
-// 2. Folder list and models
-
-/// The models a new chat can run. Claude takes these names as "the newest of that kind",
-/// so the list doesn't go out of date when a new version comes out.
-const MODELS: [&str; 4] = ["Fable", "Opus", "Sonnet", "Haiku"];
+// 2. Folder list
 
 /// The folder list: %APPDATA%\AIConsole\folders.txt, one folder per line.
 /// Anyone can write it by hand, and the "Other folder…" row adds to it.
@@ -210,16 +210,194 @@ fn folder_name(folder: &Path) -> String {
         .unwrap_or_else(|| folder.display().to_string())
 }
 
-/// The command a new chat runs. AICONSOLE_CMD swaps Claude for another program
-/// (like pwsh while testing), and then the model is left off.
-fn chat_command(test_program: Option<String>, model: &str) -> String {
-    match test_program {
-        Some(program) => program,
-        None => format!("claude --model {}", model.to_lowercase()),
+// 3. Tools and models
+
+/// A program that runs chats: Claude Code, or OpenAI's Codex.
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Claude,
+    Codex,
+}
+
+const TOOLS: [Tool; 2] = [Tool::Claude, Tool::Codex];
+
+impl Tool {
+    /// The name over its models in the model list.
+    fn name(self) -> &'static str {
+        match self {
+            Tool::Claude => "Claude",
+            Tool::Codex => "OpenAI",
+        }
+    }
+
+    fn program(self) -> &'static str {
+        match self {
+            Tool::Claude => "claude",
+            Tool::Codex => "codex",
+        }
+    }
+
+    /// Claude takes these names as "the newest of that kind", so its list never goes out
+    /// of date. OpenAI has no such names, so these come from Codex's own list (2026-10-19)
+    /// and a new OpenAI model needs a new line here.
+    fn models(self) -> &'static [&'static str] {
+        match self {
+            Tool::Claude => &["Fable", "Opus", "Sonnet", "Haiku"],
+            Tool::Codex => &["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"],
+        }
+    }
+
+    /// The command that answers "are you signed in?".
+    fn status_args(self) -> [&'static str; 2] {
+        match self {
+            Tool::Claude => ["auth", "status"],
+            Tool::Codex => ["login", "status"],
+        }
     }
 }
 
-// 3. Hidden terminal and reader thread
+/// Whether a tool can run chats, as the model list shows it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Connection {
+    Checking,
+    Connected,
+    NotSignedIn,
+    NotInstalled,
+}
+
+impl Connection {
+    /// What the model list says next to a tool's name; nothing when it is ready.
+    fn label(self) -> &'static str {
+        match self {
+            Connection::Checking => "checking…",
+            Connection::Connected => "",
+            Connection::NotSignedIn => "not signed in",
+            Connection::NotInstalled => "not installed",
+        }
+    }
+}
+
+/// PATH as Windows has it saved right now. portable-pty builds every chat's environment
+/// from Windows' saved settings, not from this app, so a tool installed while the app is
+/// open is found too.
+fn fresh_path() -> Option<OsString> {
+    let fresh = CommandBuilder::new_default_prog();
+    fresh.get_env("PATH").map(OsStr::to_os_string)
+}
+
+/// Find a program on the fresh PATH.
+fn find_program(name: &str) -> Option<PathBuf> {
+    find_in(&fresh_path()?, name)
+}
+
+/// Find a program in a PATH list the way a terminal does: most installers make name.exe,
+/// and npm makes name.cmd. npm also leaves a shell script called just "name" next to it,
+/// which Windows can't start, so the bare name is never picked.
+fn find_in(path: &OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .flat_map(|dir| ["exe", "cmd"].map(|ext| dir.join(name).with_extension(ext)))
+        .find(|file| file.is_file())
+}
+
+/// Ask a tool whether it is signed in. This waits for the tool, so it runs off the window
+/// thread (Claude takes about a quarter second).
+fn check(tool: Tool) -> Connection {
+    let Some(program) = find_program(tool.program()) else {
+        return Connection::NotInstalled;
+    };
+
+    let mut command = std::process::Command::new(program);
+    command.args(tool.status_args());
+
+    // The same fresh PATH a chat gets, so an npm tool finds node even when node was
+    // installed after the app opened.
+    if let Some(path) = fresh_path() {
+        command.env("PATH", path);
+    }
+
+    // Release builds have no console, so each check would flash a black window without this.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    match command.output() {
+        Ok(output) => {
+            let answer = String::from_utf8_lossy(&output.stdout);
+            read_status(tool, output.status.success(), &answer)
+        }
+        Err(_) => Connection::NotInstalled,
+    }
+}
+
+/// Read a status answer. Claude answers in JSON ("loggedIn": true or false).
+/// Codex prints "Not logged in" and fails when it isn't signed in.
+fn read_status(tool: Tool, succeeded: bool, answer: &str) -> Connection {
+    let signed_in = match tool {
+        Tool::Claude => answer
+            .replace(char::is_whitespace, "")
+            .contains("\"loggedIn\":true"),
+        Tool::Codex => succeeded,
+    };
+
+    if signed_in {
+        Connection::Connected
+    } else {
+        Connection::NotSignedIn
+    }
+}
+
+/// The command a new chat runs, as words. AICONSOLE_CMD swaps the tool for another
+/// program (like pwsh while testing), and then the model is left off.
+fn chat_command(test_program: Option<String>, tool: Tool, model: &str) -> Vec<String> {
+    if let Some(program) = test_program {
+        return program.split_whitespace().map(String::from).collect();
+    }
+
+    let words = match tool {
+        Tool::Claude => ["claude", "--model", &model.to_lowercase()].map(String::from),
+        Tool::Codex => ["codex", "-m", model].map(String::from),
+    };
+    words.to_vec()
+}
+
+/// What the setup box prints above its prompt. It never asks anyone to type a key on a
+/// command line, because PowerShell saves every typed line to a history file.
+/// A running PowerShell keeps the PATH it started with, so a tool installed in the box
+/// can only be run from a new box.
+const SETUP_GUIDE: [&str; 15] = [
+    "AIConsole setup: connect the tools you want, then type exit to close this box.",
+    "",
+    "Claude",
+    "  Install:              irm https://claude.ai/install.ps1 | iex",
+    "  Claude subscription:  claude auth login",
+    "  Pay per use (API):    claude auth login --console",
+    "",
+    "OpenAI",
+    "  Install:              irm https://chatgpt.com/codex/install.ps1 | iex",
+    "  ChatGPT plan:         codex login",
+    "  Pay per use (API):    codex   (then pick: Sign in another way, API key)",
+    "",
+    "Just installed one? Type exit, then open Connect tools again to sign in.",
+    "Signed in? Type exit, and its models light up.",
+    "",
+];
+
+/// The setup box's command: Windows PowerShell (every PC has it) printing the guide.
+fn setup_command() -> Vec<String> {
+    let guide: Vec<String> = SETUP_GUIDE
+        .iter()
+        .map(|line| format!("Write-Host '{}'", line.replace('\'', "''")))
+        .collect();
+
+    ["powershell", "-NoLogo", "-NoExit", "-Command", &guide.join("; ")]
+        .map(String::from)
+        .to_vec()
+}
+
+// 4. Hidden terminal and reader thread
 
 /// The hidden Windows terminal the program runs in.
 struct Hidden {
@@ -241,7 +419,7 @@ enum Ring {
 /// Start a program in a hidden terminal, plus a thread that reads everything it prints
 /// and a thread that waits for it to end. Both ring the doorbell (the channel).
 fn start_hidden_terminal(
-    command_line: &str,
+    words: &[String],
     folder: &Path,
 ) -> Result<(Hidden, Receiver<Ring>), String> {
     // A folder in the list may have been moved or deleted since. The hidden terminal
@@ -259,15 +437,21 @@ fn start_hidden_terminal(
         .openpty(pty_size)
         .map_err(|err| format!("Could not open a hidden terminal: {err}"))?;
 
-    let mut words = command_line.split_whitespace();
-    let mut command = CommandBuilder::new(words.next().unwrap_or("claude"));
-    command.args(words);
+    let Some((name, args)) = words.split_first() else {
+        return Err("There is no program to start.".into());
+    };
+
+    // Start it by the full path find_program picks. Given the bare name, portable-pty would
+    // take npm's shell script (a file named just "codex") and Windows would refuse it.
+    let program = find_program(name).map_or_else(|| name.into(), PathBuf::into_os_string);
+    let mut command = CommandBuilder::new(program);
+    command.args(args);
     command.cwd(folder);
 
     let mut program = pair
         .slave
         .spawn_command(command)
-        .map_err(|err| format!("Could not start {command_line} in {}: {err}", folder.display()))?;
+        .map_err(|err| format!("Could not start {name} in {}: {err}", folder.display()))?;
     drop(pair.slave);
     let killer = program.clone_killer();
 
@@ -317,7 +501,7 @@ fn start_hidden_terminal(
     Ok((hidden, output))
 }
 
-// 4. Ghostty screen
+// 5. Ghostty screen
 
 /// Read Ghostty's screen as one line of text per row, with a block where the cursor is.
 fn screen_text(terminal: &Terminal, rows: u16) -> Vec<SharedString> {
@@ -371,7 +555,7 @@ fn put_cursor(line: &mut String, x: usize) {
     *line = cells.into_iter().collect();
 }
 
-// 5. Keys
+// 6. Keys
 
 /// Turn a key press in the window into the bytes a terminal program expects,
 /// using Ghostty's key encoder (it knows arrows, Ctrl keys, and the program's key modes).
@@ -445,7 +629,7 @@ fn single_char(text: &str) -> Option<char> {
     chars.next().is_none().then_some(first)
 }
 
-// 6. One chat
+// 7. One chat
 
 /// One running chat: its sidebar row, its model, its hidden terminal, and its Ghostty screen.
 /// Ghostty's engine can't move between threads, so every chat lives on the window thread.
@@ -460,12 +644,22 @@ struct LiveChat {
     screen: Vec<SharedString>,
     cols: u16,
     rows: u16,
-    /// A new chat shows only its top line. Claude's screen shows from the first key on.
+    /// A new Claude chat shows only its top line. Its screen shows from the first key on.
     shown: bool,
+    /// The setup box, where the person connects their tools.
+    setup: bool,
+}
+
+/// What a new box shows on its top line, and how it starts.
+struct BoxStart {
+    name: SharedString,
+    model: &'static str,
+    shown: bool,
+    setup: bool,
 }
 
 impl LiveChat {
-    fn new(id: u64, folder: &Path, model: &'static str, hidden: Hidden) -> Self {
+    fn new(id: u64, start: BoxStart, hidden: Hidden) -> Self {
         // No scrollback until scrolling exists, so Ghostty's screen is the whole view.
         let size = TerminalOptions {
             cols: COLS,
@@ -476,7 +670,7 @@ impl LiveChat {
         let screen = screen_text(&terminal, ROWS);
 
         let row = Chat {
-            name: folder_name(folder).into(),
+            name: start.name,
             status: Status::Working,
             last: SharedString::default(),
         };
@@ -484,14 +678,15 @@ impl LiveChat {
         Self {
             id,
             row,
-            model,
+            model: start.model,
             terminal,
             keys: Encoder::new().expect("could not start Ghostty's key encoder"),
             hidden,
             screen,
             cols: COLS,
             rows: ROWS,
-            shown: false,
+            shown: start.shown,
+            setup: start.setup,
         }
     }
 
@@ -570,7 +765,7 @@ impl Drop for LiveChat {
     }
 }
 
-// 7. Grid
+// 8. Grid
 
 /// How many boxes across and down: 1, 2 side by side, then 2x2, 3x2 and 4x2.
 fn grid_shape(chats: usize) -> (usize, usize) {
@@ -614,7 +809,7 @@ fn fit_boxes(area_w: f32, area_h: f32, chats: usize, cell_w: f32) -> Fit {
     }
 }
 
-// 8. Window
+// 9. Window
 
 /// What the right side asks for while a new chat is being set up.
 enum Picking {
@@ -633,11 +828,13 @@ struct AiConsole {
     problem: Option<SharedString>,
     sidebar_open: bool,
     focus: FocusHandle,
+    /// Whether each tool (in TOOLS order) is signed in, from the last check.
+    connections: [Connection; 2],
 }
 
 impl AiConsole {
     fn new(cx: &mut Context<Self>) -> Self {
-        Self {
+        let mut console = Self {
             chats: Vec::new(),
             next_id: 0,
             focused: None,
@@ -645,7 +842,34 @@ impl AiConsole {
             problem: None,
             sidebar_open: true,
             focus: cx.focus_handle(),
-        }
+            connections: [Connection::Checking; 2],
+        };
+        console.check_tools(true, cx);
+        console
+    }
+
+    /// Ask every tool whether it is signed in, off the window thread. On the check at
+    /// open, when no tool is ready yet, the setup box opens by itself.
+    fn check_tools(&mut self, at_open: bool, cx: &mut Context<Self>) {
+        self.connections = [Connection::Checking; 2];
+
+        cx.spawn(async move |this, cx| {
+            let answers = cx
+                .background_executor()
+                .spawn(async { TOOLS.map(check) })
+                .await;
+
+            let _ = this.update(cx, |console, cx| {
+                console.connections = answers;
+
+                let none_ready = answers.iter().all(|&answer| answer != Connection::Connected);
+                if at_open && none_ready {
+                    console.start_setup(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The + button: read the folder list fresh, so edits to it show right away.
@@ -686,14 +910,61 @@ impl AiConsole {
         .detach();
     }
 
-    fn start_chat(&mut self, folder: PathBuf, model: &'static str, cx: &mut Context<Self>) {
+    fn start_chat(
+        &mut self,
+        folder: PathBuf,
+        tool: Tool,
+        model: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let words = chat_command(std::env::var("AICONSOLE_CMD").ok(), tool, model);
+
+        // Claude's welcome box stays hidden until the first key. Codex asks its own
+        // start-up questions, so its screen shows right away.
+        let start = BoxStart {
+            name: folder_name(&folder).into(),
+            model,
+            shown: tool == Tool::Codex,
+            setup: false,
+        };
+        self.open_box(&words, &folder, start, cx);
+    }
+
+    /// The setup box: PowerShell in the home folder, with the guide on top.
+    /// There is only ever one; asking again just sends the keys to it.
+    fn start_setup(&mut self, cx: &mut Context<Self>) {
+        if let Some(setup) = self.chats.iter().find(|chat| chat.setup) {
+            self.focused = Some(setup.id);
+            self.picking = None;
+            return;
+        }
+
+        let home = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let start = BoxStart {
+            name: "Setup".into(),
+            model: "PowerShell",
+            shown: true,
+            setup: true,
+        };
+        self.open_box(&setup_command(), &home, start, cx);
+    }
+
+    /// Start a program in a new box in the grid and send the keys there.
+    fn open_box(
+        &mut self,
+        words: &[String],
+        folder: &Path,
+        start: BoxStart,
+        cx: &mut Context<Self>,
+    ) {
         self.picking = None;
         if self.chats.len() >= MAX_CHATS {
             return;
         }
 
-        let command = chat_command(std::env::var("AICONSOLE_CMD").ok(), model);
-        let (hidden, output) = match start_hidden_terminal(&command, &folder) {
+        let (hidden, output) = match start_hidden_terminal(words, folder) {
             Ok(started) => started,
             Err(problem) => {
                 self.problem = Some(problem.into());
@@ -703,7 +974,7 @@ impl AiConsole {
 
         let id = self.next_id;
         self.next_id += 1;
-        self.chats.push(LiveChat::new(id, &folder, model, hidden));
+        self.chats.push(LiveChat::new(id, start, hidden));
         self.focused = Some(id);
         self.problem = None;
 
@@ -734,6 +1005,12 @@ impl AiConsole {
                         chat.row.status = Status::Done;
                     }
                     cx.notify();
+
+                    // Typing exit in the setup box closes it, like the ×.
+                    if ended && chat.setup {
+                        console.close_chat(id, cx);
+                        return false;
+                    }
                     true
                 });
                 if !matches!(fed, Ok(true)) {
@@ -745,11 +1022,17 @@ impl AiConsole {
     }
 
     /// The × on a box: end that chat, and hand the keys to the newest one left.
-    fn close_chat(&mut self, id: u64) {
+    /// Closing the setup box checks the tools again, so a new sign-in shows without a restart.
+    fn close_chat(&mut self, id: u64, cx: &mut Context<Self>) {
+        let was_setup = self.chats.iter().any(|chat| chat.id == id && chat.setup);
         self.chats.retain(|chat| chat.id != id);
 
         if self.focused == Some(id) {
             self.focused = self.chats.last().map(|chat| chat.id);
+        }
+
+        if was_setup {
+            self.check_tools(false, cx);
         }
     }
 
@@ -822,9 +1105,11 @@ impl AiConsole {
 
         let width = if open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
 
+        // flex_none keeps the width when the right side has a long line, like an error.
         div()
             .id("sidebar")
             .overflow_y_scroll()
+            .flex_none()
             .w(px(width))
             .h_full()
             .flex()
@@ -866,7 +1151,7 @@ impl AiConsole {
             .hover(|style| style.text_color(rgb(0xf85149)))
             .child("×")
             .on_click(cx.listener(move |console, _, window, cx| {
-                console.close_chat(id);
+                console.close_chat(id, cx);
                 window.focus(&console.focus);
                 // The box under the × would also take the click and focus the closed chat.
                 cx.stop_propagation();
@@ -946,20 +1231,58 @@ impl AiConsole {
             .child(self.cancel_button(cx))
     }
 
+    /// Every tool's models, then "Connect tools…" to open the setup box.
     fn model_picker(&self, folder: &Path, cx: &mut Context<Self>) -> Div {
-        let rows: Vec<_> = MODELS
+        let groups: Vec<_> = TOOLS
+            .iter()
+            .map(|&tool| self.model_group(tool, folder, cx))
+            .collect();
+
+        let connect = button("connect", "Connect tools…").on_click(cx.listener(
+            |console, _, window, cx| {
+                console.start_setup(cx);
+                window.focus(&console.focus);
+                cx.notify();
+            },
+        ));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_4()
+            .child(format!("Pick a model for {}", folder_name(folder)))
+            .children(groups)
+            .child(connect)
+            .child(self.cancel_button(cx))
+    }
+
+    /// One tool's models. A tool that isn't connected shows them grayed out, with the reason.
+    fn model_group(&self, tool: Tool, folder: &Path, cx: &mut Context<Self>) -> Div {
+        let connection = self.connections[tool as usize];
+        let ready = connection == Connection::Connected;
+
+        let heading = match connection.label() {
+            "" => tool.name().to_string(),
+            reason => format!("{} · {reason}", tool.name()),
+        };
+
+        let rows: Vec<_> = tool
+            .models()
             .iter()
             .enumerate()
             .map(|(index, &model)| {
-                let folder = folder.to_path_buf();
+                let row = button((tool.program(), index), model);
+                if !ready {
+                    return row.text_color(rgb(0x484f58));
+                }
 
-                button(("model", index), model).on_click(cx.listener(
-                    move |console, _, window, cx| {
-                        console.start_chat(folder.clone(), model, cx);
-                        window.focus(&console.focus);
-                        cx.notify();
-                    },
-                ))
+                let folder = folder.to_path_buf();
+                row.on_click(cx.listener(move |console, _, window, cx| {
+                    console.start_chat(folder.clone(), tool, model, cx);
+                    window.focus(&console.focus);
+                    cx.notify();
+                }))
             })
             .collect();
 
@@ -967,10 +1290,8 @@ impl AiConsole {
             .flex()
             .flex_col()
             .gap_2()
-            .p_4()
-            .child(format!("Pick a model for {}", folder_name(folder)))
+            .child(div().text_color(rgb(0x8b949e)).child(heading))
             .children(rows)
-            .child(self.cancel_button(cx))
     }
 
     fn cancel_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1049,7 +1370,7 @@ impl Render for AiConsole {
     }
 }
 
-// 9. Start up
+// 10. Start up
 
 fn main() {
     Application::new().run(|cx: &mut App| {
@@ -1082,7 +1403,7 @@ fn main() {
     });
 }
 
-// 10. Tests
+// 11. Tests
 
 #[cfg(test)]
 mod tests {
@@ -1150,13 +1471,56 @@ mod tests {
     #[test]
     fn missing_folder_is_refused() {
         let gone = std::env::temp_dir().join("aiconsole-no-such-folder");
-        assert!(start_hidden_terminal("pwsh", &gone).is_err());
+        assert!(start_hidden_terminal(&["pwsh".into()], &gone).is_err());
     }
 
     #[test]
     fn chat_command_uses_the_model() {
-        assert_eq!(chat_command(None, "Fable"), "claude --model fable");
-        assert_eq!(chat_command(Some("pwsh".into()), "Opus"), "pwsh");
+        let fable = chat_command(None, Tool::Claude, "Fable");
+        assert_eq!(fable, ["claude", "--model", "fable"]);
+
+        let astra = chat_command(None, Tool::Codex, "gpt-6-astra");
+        assert_eq!(astra, ["codex", "-m", "gpt-6-astra"]);
+
+        let test = chat_command(Some("pwsh -NoLogo".into()), Tool::Codex, "gpt-6-astra");
+        assert_eq!(test, ["pwsh", "-NoLogo"]);
+    }
+
+    #[test]
+    fn status_answers_are_read() {
+        // Claude's answers, shaped like `claude auth status` printed them on 2026-12-07.
+        let signed_in = "{\n  \"loggedIn\": true,\n  \"authMethod\": \"claude.ai\"\n}";
+        let signed_out = "{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}";
+        assert_eq!(read_status(Tool::Claude, true, signed_in), Connection::Connected);
+        assert_eq!(read_status(Tool::Claude, true, signed_out), Connection::NotSignedIn);
+
+        // Codex printed "Not logged in" and failed on 2026-12-07.
+        assert_eq!(read_status(Tool::Codex, false, "Not logged in"), Connection::NotSignedIn);
+        assert_eq!(read_status(Tool::Codex, true, "Logged in"), Connection::Connected);
+    }
+
+    #[test]
+    fn npm_style_program_starts() {
+        // npm puts a shell script called just "name" next to name.cmd, like it does for
+        // codex. Windows can't start the script; the .cmd must be the one picked.
+        let dir = std::env::temp_dir().join(format!("aiconsole-npm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("aiconsole-fake");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::write(dir.join("aiconsole-fake.cmd"), "@echo off\r\necho hi\r\n").unwrap();
+
+        let picked = find_in(dir.as_os_str(), "aiconsole-fake").unwrap();
+        assert_eq!(picked, dir.join("aiconsole-fake.cmd"));
+
+        // The script is what portable-pty would take by the bare name; the .cmd must run.
+        let started = start_hidden_terminal(&[script.display().to_string()], &dir);
+        assert!(started.is_ok(), "{:?}", started.err());
+    }
+
+    #[test]
+    fn programs_are_found_on_path() {
+        assert!(find_program("powershell").is_some());
+        assert!(find_program("aiconsole-no-such-tool").is_none());
     }
 
     #[test]
