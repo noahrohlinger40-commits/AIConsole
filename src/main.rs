@@ -310,7 +310,8 @@ fn find_in(path: &OsStr, name: &str) -> Option<PathBuf> {
 /// Ask a tool whether it is signed in. This waits for the tool, so it runs off the window
 /// thread (Claude takes about a quarter second).
 fn check(tool: Tool) -> Connection {
-    let Some(program) = find_program(tool.program()) else {
+    let path = fresh_path().unwrap_or_default();
+    let Some(program) = find_in(&path, tool.program()) else {
         return Connection::NotInstalled;
     };
 
@@ -319,9 +320,7 @@ fn check(tool: Tool) -> Connection {
 
     // The same fresh PATH a chat gets, so an npm tool finds node even when node was
     // installed after the app opened.
-    if let Some(path) = fresh_path() {
-        command.env("PATH", path);
-    }
+    command.env("PATH", path);
 
     // Release builds have no console, so each check would flash a black window without this.
     #[cfg(windows)]
@@ -512,7 +511,8 @@ fn start_hidden_terminal(
 // 5. Ghostty screen
 
 /// How some letters look. Colors are 0xRRGGBB; None means the box's normal color.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// The default look is plain text: normal colors, no bold, no lines.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 struct Look {
     fg: Option<u32>,
     bg: Option<u32>,
@@ -568,10 +568,7 @@ impl ScreenReader {
     fn read(&mut self, terminal: &Terminal) -> Vec<ScreenRow> {
         self.try_read(terminal).unwrap_or_else(|err| {
             let text: SharedString = format!("Ghostty error: {err:?}").into();
-            let pieces = vec![Piece {
-                len: text.len(),
-                look: PLAIN,
-            }];
+            let pieces = vec![Piece { len: text.len(), look: Look::default() }];
             vec![ScreenRow { text, pieces }]
         })
     }
@@ -640,17 +637,6 @@ impl ScreenReader {
         Ok(screen)
     }
 }
-
-/// Plain text in the normal colors.
-const PLAIN: Look = Look {
-    fg: None,
-    bg: None,
-    bold: false,
-    italic: false,
-    underline: false,
-    strike: false,
-    faint: false,
-};
 
 fn hex(color: RgbColor) -> u32 {
     u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b)
@@ -814,8 +800,6 @@ impl LiveChat {
             max_scrollback: 0,
         };
         let terminal = Terminal::new(size).expect("could not start Ghostty's engine");
-        let mut reader = ScreenReader::new();
-        let screen = reader.read(&terminal);
 
         let row = Chat {
             name: start.name,
@@ -830,8 +814,9 @@ impl LiveChat {
             terminal,
             keys: Encoder::new().expect("could not start Ghostty's key encoder"),
             hidden,
-            reader,
-            screen,
+            // The screen fills in when the program first prints.
+            reader: ScreenReader::new(),
+            screen: Vec::new(),
             cols: COLS,
             rows: ROWS,
             shown: start.shown,
@@ -1582,54 +1567,24 @@ mod tests {
 
         let first = &screen[0];
         assert_eq!(first.text.trim_end(), "red plain");
-        let red = Look {
-            fg: Some(0xff0000),
-            ..PLAIN
-        };
-        let expected = [
-            Piece { len: 3, look: red },
-            Piece {
-                len: 17,
-                look: PLAIN,
-            },
-        ];
+        let plain = Look::default();
+        let red = Look { fg: Some(0xff0000), ..plain };
+        let expected = [Piece { len: 3, look: red }, Piece { len: 17, look: plain }];
         assert_eq!(first.pieces, expected);
 
         // A row of plain text is one piece.
-        assert_eq!(
-            screen[2].pieces,
-            [Piece {
-                len: 20,
-                look: PLAIN
-            }]
-        );
+        assert_eq!(screen[2].pieces, [Piece { len: 20, look: plain }]);
     }
 
     #[test]
     fn inverse_cursor_and_wide_letters() {
         // Inverse swaps the normal colors.
         let screen = small_screen(b"\x1b[7mX\x1b[0m\r\n");
-        let swapped = Look {
-            fg: Some(BACKGROUND),
-            bg: Some(TEXT),
-            ..PLAIN
-        };
-        assert_eq!(
-            screen[0].pieces[0],
-            Piece {
-                len: 1,
-                look: swapped
-            }
-        );
+        let swapped = Look { fg: Some(BACKGROUND), bg: Some(TEXT), ..Look::default() };
+        assert_eq!(screen[0].pieces[0], Piece { len: 1, look: swapped });
 
         // The cursor (start of row 2) swaps colors too, and leaves the letter readable.
-        assert_eq!(
-            screen[1].pieces[0],
-            Piece {
-                len: 1,
-                look: swapped
-            }
-        );
+        assert_eq!(screen[1].pieces[0], Piece { len: 1, look: swapped });
 
         // Wide letters take two cells each, but add no extra spaces to the text.
         let screen = small_screen("日本x".as_bytes());
