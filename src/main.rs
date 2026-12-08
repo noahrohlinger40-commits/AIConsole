@@ -28,12 +28,15 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use async_channel::Receiver;
-use ghostty_vt::fmt::{Format, Formatter, FormatterOptions};
 use ghostty_vt::key::{self, Action, Encoder, Key, Mods};
+use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
+use ghostty_vt::screen::CellWide;
+use ghostty_vt::style::RgbColor;
 use ghostty_vt::{Event, Terminal, TerminalOptions};
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, Div, ElementId, FocusHandle, KeyDownEvent,
-    Keystroke, PathPromptOptions, SharedString, Stateful, TitlebarOptions, Window, WindowBounds,
+    AnyElement, App, Application, Bounds, Context, Div, ElementId, FocusHandle, FontStyle,
+    FontWeight, KeyDownEvent, Keystroke, PathPromptOptions, SharedString, Stateful,
+    StrikethroughStyle, StyledText, TextRun, TitlebarOptions, UnderlineStyle, Window, WindowBounds,
     WindowOptions, div, font, prelude::*, px, rgb, size,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -48,6 +51,11 @@ const MAX_CHATS: usize = 8;
 /// Text size, and the height of one terminal row (a normal terminal's spacing for 14 px).
 const FONT_SIZE: f32 = 14.;
 const ROW_HEIGHT: f32 = 18.;
+
+/// The terminal font, and the normal text and background colors (0xRRGGBB).
+const FONT: &str = "Cascadia Mono";
+const TEXT: u32 = 0xe6edf3;
+const BACKGROUND: u32 = 0x0d1117;
 
 /// Sidebar widths, open and closed.
 const SIDEBAR_OPEN: f32 = 260.;
@@ -503,56 +511,194 @@ fn start_hidden_terminal(
 
 // 5. Ghostty screen
 
-/// Read Ghostty's screen as one line of text per row, with a block where the cursor is.
-fn screen_text(terminal: &Terminal, rows: u16) -> Vec<SharedString> {
-    let options = FormatterOptions::new().with_format(Format::Plain);
-    let text = Formatter::new(terminal, options)
-        .and_then(|mut formatter| formatter.format_alloc());
+/// How some letters look. Colors are 0xRRGGBB; None means the box's normal color.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Look {
+    fg: Option<u32>,
+    bg: Option<u32>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    faint: bool,
+}
 
-    let text = match text {
-        Ok(text) => String::from_utf8_lossy(&text).into_owned(),
-        Err(err) => return vec![format!("Ghostty error: {err:?}").into()],
-    };
+impl Look {
+    /// Swap text and background: for "inverse" text and for the cursor.
+    fn swapped(self) -> Self {
+        Look {
+            fg: Some(self.bg.unwrap_or(BACKGROUND)),
+            bg: Some(self.fg.unwrap_or(TEXT)),
+            ..self
+        }
+    }
+}
 
-    let mut lines: Vec<String> = text.lines().map(String::from).collect();
-    lines.resize(rows as usize, String::new());
+/// Letters next to each other that look the same. `len` counts bytes of the row's text.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Piece {
+    len: usize,
+    look: Look,
+}
 
-    let cursor_visible = terminal.is_cursor_visible().unwrap_or(false);
-    let cursor = terminal
-        .cursor_x()
-        .and_then(|x| Ok((x, terminal.cursor_y()?)));
+/// One terminal row: its plain text, and the pieces that color it.
+struct ScreenRow {
+    text: SharedString,
+    pieces: Vec<Piece>,
+}
 
-    if let (true, Ok((x, y))) = (cursor_visible, cursor) {
-        if let Some(line) = lines.get_mut(y as usize) {
-            put_cursor(line, x as usize);
+/// Ghostty's tools for walking the screen row by row and cell by cell.
+/// Each chat keeps its own, because Ghostty reuses them between reads.
+struct ScreenReader {
+    state: RenderState,
+    rows: RowIterator,
+    cells: CellIterator,
+}
+
+impl ScreenReader {
+    fn new() -> Self {
+        Self {
+            state: RenderState::new().expect("could not start Ghostty's screen reader"),
+            rows: RowIterator::new().expect("could not start Ghostty's row reader"),
+            cells: CellIterator::new().expect("could not start Ghostty's cell reader"),
         }
     }
 
-    // An empty row would collapse to no height, so it gets one space.
-    lines
-        .into_iter()
-        .map(|line| {
-            if line.is_empty() {
-                " ".to_string()
-            } else {
-                line
-            }
+    /// Read every row with its colors. A problem shows as one row saying what went wrong.
+    fn read(&mut self, terminal: &Terminal) -> Vec<ScreenRow> {
+        self.try_read(terminal).unwrap_or_else(|err| {
+            let text: SharedString = format!("Ghostty error: {err:?}").into();
+            let pieces = vec![Piece {
+                len: text.len(),
+                look: PLAIN,
+            }];
+            vec![ScreenRow { text, pieces }]
         })
-        .map(SharedString::from)
-        .collect()
+    }
+
+    fn try_read(&mut self, terminal: &Terminal) -> ghostty_vt::error::Result<Vec<ScreenRow>> {
+        let snapshot = self.state.update(terminal)?;
+        let cursor = snapshot.cursor()?;
+        let cursor_at = cursor
+            .viewport
+            .filter(|_| cursor.visible)
+            .map(|at| (at.x, at.y));
+
+        let mut screen = Vec::new();
+        let mut row_iter = self.rows.update(&snapshot)?;
+        let mut y = 0;
+
+        while let Some(row) = row_iter.next() {
+            let mut text = String::new();
+            let mut pieces: Vec<Piece> = Vec::new();
+            let mut cell_iter = self.cells.update(row)?;
+            let mut x = 0;
+
+            while let Some(cell) = cell_iter.next() {
+                // A wide letter (emoji, Chinese) takes two cells; the second one is empty.
+                if cell.raw_cell()?.wide()? == CellWide::SpacerTail {
+                    x += 1;
+                    continue;
+                }
+
+                // An empty cell is a space, so backgrounds and columns still line up.
+                let before = text.len();
+                cell.graphemes_utf8(&mut text)?;
+                if text.len() == before {
+                    text.push(' ');
+                }
+
+                let style = cell.style()?;
+                let mut look = Look {
+                    fg: cell.fg_color()?.map(hex),
+                    bg: cell.bg_color()?.map(hex),
+                    bold: style.bold,
+                    italic: style.italic,
+                    underline: style.underline != ghostty_vt::style::Underline::None,
+                    strike: style.strikethrough,
+                    faint: style.faint,
+                };
+                if style.inverse {
+                    look = look.swapped();
+                }
+                if cursor_at == Some((x, y)) {
+                    look = look.swapped();
+                }
+
+                add_letter(&mut pieces, text.len() - before, look);
+                x += 1;
+            }
+
+            screen.push(ScreenRow {
+                text: text.into(),
+                pieces,
+            });
+            y += 1;
+        }
+
+        snapshot.clean()?;
+        Ok(screen)
+    }
 }
 
-/// Draw the cursor as a block at column x.
-// Kept simple: one char per column, so wide characters (emoji, CJK) shift it right.
-fn put_cursor(line: &mut String, x: usize) {
-    let mut cells: Vec<char> = line.chars().collect();
+/// Plain text in the normal colors.
+const PLAIN: Look = Look {
+    fg: None,
+    bg: None,
+    bold: false,
+    italic: false,
+    underline: false,
+    strike: false,
+    faint: false,
+};
 
-    if cells.len() <= x {
-        cells.resize(x + 1, ' ');
+fn hex(color: RgbColor) -> u32 {
+    u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b)
+}
+
+/// Add one letter (`len` bytes) to the row: it joins the last piece when it looks the same.
+fn add_letter(pieces: &mut Vec<Piece>, len: usize, look: Look) {
+    match pieces.last_mut() {
+        Some(last) if last.look == look => last.len += len,
+        _ => pieces.push(Piece { len, look }),
     }
-    cells[x] = '█';
+}
 
-    *line = cells.into_iter().collect();
+/// Turn a piece into what gpui draws: its font, colors and lines.
+fn text_run(piece: &Piece) -> TextRun {
+    let look = piece.look;
+
+    let mut terminal_font = font(FONT);
+    if look.bold {
+        terminal_font.weight = FontWeight::BOLD;
+    }
+    if look.italic {
+        terminal_font.style = FontStyle::Italic;
+    }
+
+    // Dim text ("faint") is drawn at 60%, the way most terminals do it.
+    let mut color = gpui::Hsla::from(rgb(look.fg.unwrap_or(TEXT)));
+    if look.faint {
+        color = color.opacity(0.6);
+    }
+
+    let underline = look.underline.then(|| UnderlineStyle {
+        thickness: px(1.),
+        ..Default::default()
+    });
+    let strikethrough = look.strike.then(|| StrikethroughStyle {
+        thickness: px(1.),
+        ..Default::default()
+    });
+
+    TextRun {
+        len: piece.len,
+        font: terminal_font,
+        color,
+        background_color: look.bg.map(|bg| rgb(bg).into()),
+        underline,
+        strikethrough,
+    }
 }
 
 // 6. Keys
@@ -641,7 +787,8 @@ struct LiveChat {
     terminal: Terminal,
     keys: Encoder,
     hidden: Hidden,
-    screen: Vec<SharedString>,
+    reader: ScreenReader,
+    screen: Vec<ScreenRow>,
     cols: u16,
     rows: u16,
     /// A new Claude chat shows only its top line. Its screen shows from the first key on.
@@ -667,7 +814,8 @@ impl LiveChat {
             max_scrollback: 0,
         };
         let terminal = Terminal::new(size).expect("could not start Ghostty's engine");
-        let screen = screen_text(&terminal, ROWS);
+        let mut reader = ScreenReader::new();
+        let screen = reader.read(&terminal);
 
         let row = Chat {
             name: start.name,
@@ -682,6 +830,7 @@ impl LiveChat {
             terminal,
             keys: Encoder::new().expect("could not start Ghostty's key encoder"),
             hidden,
+            reader,
             screen,
             cols: COLS,
             rows: ROWS,
@@ -702,7 +851,7 @@ impl LiveChat {
             }
         }
 
-        self.screen = screen_text(&self.terminal, self.rows);
+        self.screen = self.reader.read(&self.terminal);
 
         // A question Claude asks before the first key (like "Do you trust this folder?")
         // must not stay hidden: answering it blind picks its default, which can be "No, exit".
@@ -727,7 +876,7 @@ impl LiveChat {
         };
         let _ = self.hidden.pty.resize(pty_size);
 
-        self.screen = screen_text(&self.terminal, rows);
+        self.screen = self.reader.read(&self.terminal);
     }
 
     fn send_key(&mut self, keystroke: &Keystroke) {
@@ -743,10 +892,12 @@ impl LiveChat {
             return screen;
         }
 
-        let rows = self
-            .screen
-            .iter()
-            .map(|line| div().whitespace_nowrap().child(line.clone()));
+        // Each row is one line of text drawn in pieces, each with its own colors.
+        let rows = self.screen.iter().map(|row| {
+            let runs = row.pieces.iter().map(text_run).collect();
+            let text = StyledText::new(row.text.clone()).with_runs(runs);
+            div().whitespace_nowrap().child(text)
+        });
 
         screen.children(rows)
     }
@@ -754,8 +905,10 @@ impl LiveChat {
 
 /// Claude's start-up questions (trust this folder, new MCP servers) end in this line.
 // This matches Claude's wording, so if Claude rewords it, update this text.
-fn asks_a_question(screen: &[SharedString]) -> bool {
-    screen.iter().any(|line| line.contains("Enter to confirm"))
+fn asks_a_question(screen: &[ScreenRow]) -> bool {
+    screen
+        .iter()
+        .any(|row| row.text.contains("Enter to confirm"))
 }
 
 impl Drop for LiveChat {
@@ -1156,7 +1309,8 @@ impl AiConsole {
                 // The box under the × would also take the click and focus the closed chat.
                 cx.stop_propagation();
                 cx.notify();
-            }));
+            },
+        ));
 
         // A long name ends in "…" so it never pushes the × out of the box.
         let title = div()
@@ -1243,8 +1397,7 @@ impl AiConsole {
                 console.start_setup(cx);
                 window.focus(&console.focus);
                 cx.notify();
-            },
-        ));
+            }));
 
         div()
             .flex()
@@ -1307,7 +1460,7 @@ impl Render for AiConsole {
         // Measure one letter of the terminal font, then fit every chat's terminal to its box.
         // The advance is the space a letter takes; ch_width is only its ink, which is
         // narrower, and made the terminals wider than their boxes.
-        let font_id = window.text_system().resolve_font(&font("Cascadia Mono"));
+        let font_id = window.text_system().resolve_font(&font(FONT));
         let cell_w = window
             .text_system()
             .ch_advance(font_id, px(FONT_SIZE))
@@ -1347,10 +1500,10 @@ impl Render for AiConsole {
             .overflow_y_scroll()
             .flex_1()
             .h_full()
-            .bg(rgb(0x0d1117))
-            .font_family("Cascadia Mono")
+            .bg(rgb(BACKGROUND))
+            .font_family(FONT)
             .text_size(px(FONT_SIZE))
-            .text_color(rgb(0xe6edf3))
+            .text_color(rgb(TEXT))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|console, event: &KeyDownEvent, _window, cx| {
                 console.key_down(&event.keystroke);
@@ -1409,21 +1562,78 @@ fn main() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn ghostty_reads_text_and_places_cursor() {
+    /// A small terminal, 20 letters by 3 rows, with these bytes written to it.
+    fn small_screen(bytes: &[u8]) -> Vec<ScreenRow> {
         let size = TerminalOptions {
-            cols: COLS,
-            rows: ROWS,
+            cols: 20,
+            rows: 3,
             max_scrollback: 0,
         };
         let mut terminal = Terminal::new(size).unwrap();
-        terminal.vt_write(b"\x1b[31mred\x1b[0m\r\nnext");
+        terminal.vt_write(bytes);
+        ScreenReader::new().read(&terminal)
+    }
 
-        let lines = screen_text(&terminal, ROWS);
+    #[test]
+    fn colors_become_pieces() {
+        // A red word, then plain text; the cursor goes to the next row, out of the way.
+        let screen = small_screen(b"\x1b[38;2;255;0;0mred\x1b[0m plain\r\n");
+        assert_eq!(screen.len(), 3);
 
-        assert_eq!(lines.len(), ROWS as usize);
-        assert_eq!(lines[0].trim_end(), "red");
-        assert_eq!(lines[1].trim_end(), "next█");
+        let first = &screen[0];
+        assert_eq!(first.text.trim_end(), "red plain");
+        let red = Look {
+            fg: Some(0xff0000),
+            ..PLAIN
+        };
+        let expected = [
+            Piece { len: 3, look: red },
+            Piece {
+                len: 17,
+                look: PLAIN,
+            },
+        ];
+        assert_eq!(first.pieces, expected);
+
+        // A row of plain text is one piece.
+        assert_eq!(
+            screen[2].pieces,
+            [Piece {
+                len: 20,
+                look: PLAIN
+            }]
+        );
+    }
+
+    #[test]
+    fn inverse_cursor_and_wide_letters() {
+        // Inverse swaps the normal colors.
+        let screen = small_screen(b"\x1b[7mX\x1b[0m\r\n");
+        let swapped = Look {
+            fg: Some(BACKGROUND),
+            bg: Some(TEXT),
+            ..PLAIN
+        };
+        assert_eq!(
+            screen[0].pieces[0],
+            Piece {
+                len: 1,
+                look: swapped
+            }
+        );
+
+        // The cursor (start of row 2) swaps colors too, and leaves the letter readable.
+        assert_eq!(
+            screen[1].pieces[0],
+            Piece {
+                len: 1,
+                look: swapped
+            }
+        );
+
+        // Wide letters take two cells each, but add no extra spaces to the text.
+        let screen = small_screen("日本x".as_bytes());
+        assert!(screen[0].text.starts_with("日本x"), "{:?}", screen[0].text);
     }
 
     #[test]
@@ -1526,16 +1736,16 @@ mod tests {
     #[test]
     fn start_up_question_is_spotted() {
         let mut terminal = Terminal::new(TerminalOptions::default()).unwrap();
-        let rows = TerminalOptions::default().rows;
+        let mut reader = ScreenReader::new();
 
         // Claude's welcome screen is no question.
         terminal.vt_write(b"Claude Code\r\nHaiku 5.5\r\n");
-        assert!(!asks_a_question(&screen_text(&terminal, rows)));
+        assert!(!asks_a_question(&reader.read(&terminal)));
 
         // The trust question, as Claude drew it on 2026-12-07.
         terminal.vt_write("> No, exit\r\n  Yes, I trust this folder\r\n\r\n".as_bytes());
         terminal.vt_write("Enter to confirm \u{b7} Esc to cancel".as_bytes());
-        assert!(asks_a_question(&screen_text(&terminal, rows)));
+        assert!(asks_a_question(&reader.read(&terminal)));
     }
 
     #[test]
