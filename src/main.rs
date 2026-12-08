@@ -222,47 +222,37 @@ fn folder_name(folder: &Path) -> String {
 
 /// A program that runs chats: Claude Code, or OpenAI's Codex.
 #[derive(Clone, Copy, PartialEq)]
-enum Tool {
-    Claude,
-    Codex,
-}
-
-const TOOLS: [Tool; 2] = [Tool::Claude, Tool::Codex];
-
-impl Tool {
+struct Tool {
     /// The name over its models in the model list.
-    fn name(self) -> &'static str {
-        match self {
-            Tool::Claude => "Claude",
-            Tool::Codex => "OpenAI",
-        }
-    }
-
-    fn program(self) -> &'static str {
-        match self {
-            Tool::Claude => "claude",
-            Tool::Codex => "codex",
-        }
-    }
-
-    /// Claude takes these names as "the newest of that kind", so its list never goes out
-    /// of date. OpenAI has no such names, so these come from Codex's own list (2026-10-19)
-    /// and a new OpenAI model needs a new line here.
-    fn models(self) -> &'static [&'static str] {
-        match self {
-            Tool::Claude => &["Fable", "Opus", "Sonnet", "Haiku"],
-            Tool::Codex => &["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"],
-        }
-    }
-
+    name: &'static str,
+    program: &'static str,
+    /// The word before the model's name when a chat starts.
+    model_flag: &'static str,
+    models: &'static [&'static str],
     /// The command that answers "are you signed in?".
-    fn status_args(self) -> [&'static str; 2] {
-        match self {
-            Tool::Claude => ["auth", "status"],
-            Tool::Codex => ["login", "status"],
-        }
-    }
+    status_args: [&'static str; 2],
 }
+
+/// Claude takes these names as "the newest of that kind", so its list never goes out of date.
+const CLAUDE: Tool = Tool {
+    name: "Claude",
+    program: "claude",
+    model_flag: "--model",
+    models: &["Fable", "Opus", "Sonnet", "Haiku"],
+    status_args: ["auth", "status"],
+};
+
+/// OpenAI has no such names, so these come from Codex's own list (2026-10-19), and a new
+/// OpenAI model needs a new line here.
+const CODEX: Tool = Tool {
+    name: "OpenAI",
+    program: "codex",
+    model_flag: "-m",
+    models: &["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"],
+    status_args: ["login", "status"],
+};
+
+const TOOLS: [Tool; 2] = [CLAUDE, CODEX];
 
 /// Whether a tool can run chats, as the model list shows it.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -311,12 +301,12 @@ fn find_in(path: &OsStr, name: &str) -> Option<PathBuf> {
 /// thread (Claude takes about a quarter second).
 fn check(tool: Tool) -> Connection {
     let path = fresh_path().unwrap_or_default();
-    let Some(program) = find_in(&path, tool.program()) else {
+    let Some(program) = find_in(&path, tool.program) else {
         return Connection::NotInstalled;
     };
 
     let mut command = std::process::Command::new(program);
-    command.args(tool.status_args());
+    command.args(tool.status_args);
 
     // The same fresh PATH a chat gets, so an npm tool finds node even when node was
     // installed after the app opened.
@@ -342,11 +332,12 @@ fn check(tool: Tool) -> Connection {
 /// Read a status answer. Claude answers in JSON ("loggedIn": true or false).
 /// Codex prints "Not logged in" and fails when it isn't signed in.
 fn read_status(tool: Tool, succeeded: bool, answer: &str) -> Connection {
-    let signed_in = match tool {
-        Tool::Claude => answer
+    let signed_in = if tool == CLAUDE {
+        answer
             .replace(char::is_whitespace, "")
-            .contains("\"loggedIn\":true"),
-        Tool::Codex => succeeded,
+            .contains("\"loggedIn\":true")
+    } else {
+        succeeded
     };
 
     if signed_in {
@@ -363,11 +354,11 @@ fn chat_command(test_program: Option<String>, tool: Tool, model: &str) -> Vec<St
         return program.split_whitespace().map(String::from).collect();
     }
 
-    let words = match tool {
-        Tool::Claude => ["claude", "--model", &model.to_lowercase()].map(String::from),
-        Tool::Codex => ["codex", "-m", model].map(String::from),
-    };
-    words.to_vec()
+    // Claude wants its names in lowercase ("fable"); OpenAI's already are.
+    let model = model.to_lowercase();
+    [tool.program, tool.model_flag, &model]
+        .map(String::from)
+        .to_vec()
 }
 
 /// What the setup box prints above its prompt. It never asks anyone to type a key on a
@@ -783,16 +774,9 @@ struct LiveChat {
     setup: bool,
 }
 
-/// What a new box shows on its top line, and how it starts.
-struct BoxStart {
-    name: SharedString,
-    model: &'static str,
-    shown: bool,
-    setup: bool,
-}
-
 impl LiveChat {
-    fn new(id: u64, start: BoxStart, hidden: Hidden) -> Self {
+    /// A new chat starts hidden and is a normal chat, not the setup box.
+    fn new(id: u64, name: SharedString, model: &'static str, hidden: Hidden) -> Self {
         // No scrollback until scrolling exists, so Ghostty's screen is the whole view.
         let size = TerminalOptions {
             cols: COLS,
@@ -802,7 +786,7 @@ impl LiveChat {
         let terminal = Terminal::new(size).expect("could not start Ghostty's engine");
 
         let row = Chat {
-            name: start.name,
+            name,
             status: Status::Working,
             last: SharedString::default(),
         };
@@ -810,7 +794,7 @@ impl LiveChat {
         Self {
             id,
             row,
-            model: start.model,
+            model,
             terminal,
             keys: Encoder::new().expect("could not start Ghostty's key encoder"),
             hidden,
@@ -819,8 +803,8 @@ impl LiveChat {
             screen: Vec::new(),
             cols: COLS,
             rows: ROWS,
-            shown: start.shown,
-            setup: start.setup,
+            shown: false,
+            setup: false,
         }
     }
 
@@ -1056,16 +1040,13 @@ impl AiConsole {
         cx: &mut Context<Self>,
     ) {
         let words = chat_command(std::env::var("AICONSOLE_CMD").ok(), tool, model);
+        let name = folder_name(&folder).into();
 
         // Claude's welcome box stays hidden until the first key. Codex asks its own
         // start-up questions, so its screen shows right away.
-        let start = BoxStart {
-            name: folder_name(&folder).into(),
-            model,
-            shown: tool == Tool::Codex,
-            setup: false,
-        };
-        self.open_box(&words, &folder, start, cx);
+        if let Some(chat) = self.open_box(&words, &folder, name, model, cx) {
+            chat.shown = tool == CODEX;
+        }
     }
 
     /// The setup box: PowerShell in the home folder, with the guide on top.
@@ -1080,39 +1061,39 @@ impl AiConsole {
         let home = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
             .unwrap_or_default();
-        let start = BoxStart {
-            name: "Setup".into(),
-            model: "PowerShell",
-            shown: true,
-            setup: true,
-        };
-        self.open_box(&setup_command(), &home, start, cx);
+        let words = setup_command();
+        if let Some(chat) = self.open_box(&words, &home, "Setup".into(), "PowerShell", cx) {
+            chat.shown = true;
+            chat.setup = true;
+        }
     }
 
-    /// Start a program in a new box in the grid and send the keys there.
+    /// Start a program in a new box in the grid and send the keys there. The new chat
+    /// comes back so the caller can change how it starts; None when it couldn't start.
     fn open_box(
         &mut self,
         words: &[String],
         folder: &Path,
-        start: BoxStart,
+        name: SharedString,
+        model: &'static str,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<&mut LiveChat> {
         self.picking = None;
         if self.chats.len() >= MAX_CHATS {
-            return;
+            return None;
         }
 
         let (hidden, output) = match start_hidden_terminal(words, folder) {
             Ok(started) => started,
             Err(problem) => {
                 self.problem = Some(problem.into());
-                return;
+                return None;
             }
         };
 
         let id = self.next_id;
         self.next_id += 1;
-        self.chats.push(LiveChat::new(id, start, hidden));
+        self.chats.push(LiveChat::new(id, name, model, hidden));
         self.focused = Some(id);
         self.problem = None;
 
@@ -1157,6 +1138,8 @@ impl AiConsole {
             }
         })
         .detach();
+
+        self.chats.last_mut()
     }
 
     /// The × on a box: end that chat, and hand the keys to the newest one left.
@@ -1372,8 +1355,9 @@ impl AiConsole {
     /// Every tool's models, then "Connect tools…" to open the setup box.
     fn model_picker(&self, folder: &Path, cx: &mut Context<Self>) -> Div {
         let groups: Vec<_> = TOOLS
-            .iter()
-            .map(|&tool| self.model_group(tool, folder, cx))
+            .into_iter()
+            .zip(self.connections)
+            .map(|(tool, connection)| self.model_group(tool, connection, folder, cx))
             .collect();
 
         let connect = button("connect", "Connect tools…").on_click(cx.listener(
@@ -1396,21 +1380,26 @@ impl AiConsole {
     }
 
     /// One tool's models. A tool that isn't connected shows them grayed out, with the reason.
-    fn model_group(&self, tool: Tool, folder: &Path, cx: &mut Context<Self>) -> Div {
-        let connection = self.connections[tool as usize];
+    fn model_group(
+        &self,
+        tool: Tool,
+        connection: Connection,
+        folder: &Path,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let ready = connection == Connection::Connected;
 
         let heading = match connection.label() {
-            "" => tool.name().to_string(),
-            reason => format!("{} · {reason}", tool.name()),
+            "" => tool.name.to_string(),
+            reason => format!("{} · {reason}", tool.name),
         };
 
         let rows: Vec<_> = tool
-            .models()
+            .models
             .iter()
             .enumerate()
             .map(|(index, &model)| {
-                let row = button((tool.program(), index), model);
+                let row = button((tool.program, index), model);
                 if !ready {
                     return row.text_color(rgb(0x484f58));
                 }
@@ -1641,13 +1630,13 @@ mod tests {
 
     #[test]
     fn chat_command_uses_the_model() {
-        let fable = chat_command(None, Tool::Claude, "Fable");
+        let fable = chat_command(None, CLAUDE, "Fable");
         assert_eq!(fable, ["claude", "--model", "fable"]);
 
-        let astra = chat_command(None, Tool::Codex, "gpt-6-astra");
+        let astra = chat_command(None, CODEX, "gpt-6-astra");
         assert_eq!(astra, ["codex", "-m", "gpt-6-astra"]);
 
-        let test = chat_command(Some("pwsh -NoLogo".into()), Tool::Codex, "gpt-6-astra");
+        let test = chat_command(Some("pwsh -NoLogo".into()), CODEX, "gpt-6-astra");
         assert_eq!(test, ["pwsh", "-NoLogo"]);
     }
 
@@ -1656,12 +1645,12 @@ mod tests {
         // Claude's answers, shaped like `claude auth status` printed them on 2026-12-07.
         let signed_in = "{\n  \"loggedIn\": true,\n  \"authMethod\": \"claude.ai\"\n}";
         let signed_out = "{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}";
-        assert_eq!(read_status(Tool::Claude, true, signed_in), Connection::Connected);
-        assert_eq!(read_status(Tool::Claude, true, signed_out), Connection::NotSignedIn);
+        assert_eq!(read_status(CLAUDE, true, signed_in), Connection::Connected);
+        assert_eq!(read_status(CLAUDE, true, signed_out), Connection::NotSignedIn);
 
         // Codex printed "Not logged in" and failed on 2026-12-07.
-        assert_eq!(read_status(Tool::Codex, false, "Not logged in"), Connection::NotSignedIn);
-        assert_eq!(read_status(Tool::Codex, true, "Logged in"), Connection::Connected);
+        assert_eq!(read_status(CODEX, false, "Not logged in"), Connection::NotSignedIn);
+        assert_eq!(read_status(CODEX, true, "Logged in"), Connection::Connected);
     }
 
     #[test]
