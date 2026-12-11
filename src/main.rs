@@ -5,6 +5,10 @@
 // (an async channel) when the program prints, and the window wakes up, feeds that chat's
 // Ghostty engine, and draws. On open, the app asks each tool whether it is signed in; when
 // none is, a setup box (PowerShell plus a short guide) opens so the person can connect one.
+// Claude's hooks (and Codex's notify) run `aiconsole notify`, which tells the app what each
+// chat is doing, so its sidebar row shows Working, Needs you or Done with Claude's last
+// words. When the window is in the background, a Windows popup (toast) says so, and
+// clicking it brings the window up on that chat.
 //
 // Contents (search for the number, like "// 2.", to jump there):
 //   1. Sidebar
@@ -16,8 +20,10 @@
 //   7. One chat
 //   8. Grid
 //   9. Window
-//   10. Start up
-//   11. Tests
+//   10. Hooks
+//   11. Toasts
+//   12. Start up
+//   13. Tests
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -25,21 +31,29 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use async_channel::Receiver;
+use async_channel::{Receiver, Sender};
 use ghostty_vt::key::{self, Action, Encoder, Key, Mods};
+use ghostty_vt::{mouse, paste};
 use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
 use ghostty_vt::screen::CellWide;
 use ghostty_vt::style::RgbColor;
+use ghostty_vt::terminal::{Mode, ScrollViewport};
 use ghostty_vt::{Event, Terminal, TerminalOptions};
 use gpui::{
     AnyElement, App, Application, Bounds, Context, Div, ElementId, FocusHandle, FontStyle,
-    FontWeight, KeyDownEvent, Keystroke, PathPromptOptions, SharedString, Stateful,
-    StrikethroughStyle, StyledText, TextRun, TitlebarOptions, UnderlineStyle, Window, WindowBounds,
-    WindowOptions, div, font, prelude::*, px, rgb, size,
+    FontWeight, KeyDownEvent, Keystroke, PathPromptOptions, ScrollWheelEvent, SharedString,
+    Stateful, StrikethroughStyle, StyledText, TextRun, TitlebarOptions, UnderlineStyle, Window,
+    WindowBounds, WindowOptions, div, font, prelude::*, px, rgb, size,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use windows::Data::Xml::Dom::XmlDocument;
+use windows::Foundation::TypedEventHandler;
+use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+use windows::core::{HSTRING, IInspectable};
 
 /// A new chat starts at this size; the grid then fits it to its box.
 const COLS: u16 = 120;
@@ -63,29 +77,51 @@ const SIDEBAR_CLOSED: f32 = 48.;
 
 // 1. Sidebar
 
-/// Where a chat is at, as its sidebar row shows it.
-#[derive(Clone, Copy)]
+/// Where a chat is at, as its sidebar row shows it. The hooks set most of these (see 10).
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Status {
+    /// Waiting for a first message, or stopped with Escape.
+    Ready,
     Working,
-    #[allow(dead_code, reason = "the hooks in step 4 set it")]
     NeedsYou,
     Done,
+    /// The program closed.
+    Ended,
 }
 
 impl Status {
     fn label(self) -> &'static str {
         match self {
+            Status::Ready => "Ready",
             Status::Working => "Working",
             Status::NeedsYou => "Needs you",
             Status::Done => "Done",
+            Status::Ended => "Ended",
         }
     }
 
     fn color(self) -> u32 {
         match self {
+            Status::Ready => 0x8b949e,
             Status::Working => 0x6cb6ff,
             Status::NeedsYou => 0xf5c542,
             Status::Done => 0x7ee787,
+            Status::Ended => 0x484f58,
+        }
+    }
+
+    /// Some keys change the status where no hook would:
+    /// Escape stops Claude or Codex in the middle of a turn, and no hook says so.
+    /// Enter or an answer's number answers a "Needs you" question, so the chat gets back
+    /// to work. Arrows and typing a note only move around in the question.
+    /// Codex has no hook for a new message, so its Enter means it starts working.
+    fn after_key(self, key: &str, codex: bool) -> Status {
+        let answers = key == "enter" || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit());
+        match (self, key) {
+            (Status::Working | Status::NeedsYou, "escape") => Status::Ready,
+            (Status::NeedsYou, _) if answers => Status::Working,
+            (_, "enter") if codex => Status::Working,
+            _ => self,
         }
     }
 }
@@ -118,13 +154,14 @@ fn chat_row(chat: &Chat, focused: bool) -> Div {
         .child(chat.name.clone())
         .child(status);
 
-    // The last thing Claude said comes from the hooks in step 4.
+    // The last thing Claude said comes from the hooks, two lines at most.
     if chat.last.is_empty() {
         return row;
     }
 
     let last = div()
         .text_sm()
+        .line_clamp(2)
         .text_color(rgb(0x8b949e))
         .child(chat.last.clone());
 
@@ -170,14 +207,19 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
 
 // 2. Folder list
 
-/// The folder list: %APPDATA%\AIConsole\folders.txt, one folder per line.
-/// Anyone can write it by hand, and the "Other folder…" row adds to it.
-fn folders_file() -> PathBuf {
-    let settings = std::env::var_os("APPDATA")
+/// The app's settings folder: %APPDATA%\AIConsole.
+fn settings_folder() -> PathBuf {
+    let app_data = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_default();
 
-    settings.join("AIConsole").join("folders.txt")
+    app_data.join("AIConsole")
+}
+
+/// The folder list: %APPDATA%\AIConsole\folders.txt, one folder per line.
+/// Anyone can write it by hand, and the "Other folder…" row adds to it.
+fn folders_file() -> PathBuf {
+    settings_folder().join("folders.txt")
 }
 
 /// Read the folder list. No file yet means no folders yet.
@@ -347,18 +389,30 @@ fn read_status(tool: Tool, succeeded: bool, answer: &str) -> Connection {
     }
 }
 
-/// The command a new chat runs, as words. AICONSOLE_CMD swaps the tool for another
-/// program (like pwsh while testing), and then the model is left off.
-fn chat_command(test_program: Option<String>, tool: Tool, model: &str) -> Vec<String> {
+/// The command a new chat runs, as words: the tool, its model, and the hook that tells the
+/// app what the chat is doing (`app` is this app's own path, see 10). AICONSOLE_CMD swaps
+/// the tool for another program (like pwsh while testing), and then the rest is left off.
+fn chat_command(test_program: Option<String>, tool: Tool, model: &str, app: &str) -> Vec<String> {
     if let Some(program) = test_program {
         return program.split_whitespace().map(String::from).collect();
     }
 
     // Claude wants its names in lowercase ("fable"); OpenAI's already are.
     let model = model.to_lowercase();
-    [tool.program, tool.model_flag, &model]
+    let mut words: Vec<String> = [tool.program, tool.model_flag, &model]
         .map(String::from)
-        .to_vec()
+        .to_vec();
+
+    if tool == CLAUDE {
+        let hooks = claude_hooks_file().display().to_string();
+        words.extend(["--settings".into(), hooks]);
+    } else {
+        // Codex runs its notify program after each turn. Single quotes keep double quotes
+        // out of the words, because Windows mangles those on the way to a program.
+        words.extend(["-c".into(), format!("notify=['{app}','notify']")]);
+    }
+
+    words
 }
 
 /// What the setup box prints above its prompt. It never asks anyone to type a key on a
@@ -416,9 +470,11 @@ enum Ring {
 
 /// Start a program in a hidden terminal, plus a thread that reads everything it prints
 /// and a thread that waits for it to end. Both ring the doorbell (the channel).
+/// `env` is extra settings for the program, like which chat it is (see 10).
 fn start_hidden_terminal(
     words: &[String],
     folder: &Path,
+    env: &[(&str, String)],
 ) -> Result<(Hidden, Receiver<Ring>), String> {
     // A folder in the list may have been moved or deleted since. The hidden terminal
     // would quietly start in the home folder instead, so Claude could edit the wrong files.
@@ -445,6 +501,9 @@ fn start_hidden_terminal(
     let mut command = CommandBuilder::new(program);
     command.args(args);
     command.cwd(folder);
+    for (name, value) in env {
+        command.env(name, value);
+    }
 
     let mut program = pair
         .slave
@@ -761,33 +820,46 @@ struct LiveChat {
     id: u64,
     row: Chat,
     model: &'static str,
+    /// The tool it runs. None is the setup box, where the person connects their tools.
+    tool: Option<Tool>,
     terminal: Terminal,
     keys: Encoder,
+    mouse: mouse::Encoder,
     hidden: Hidden,
     reader: ScreenReader,
     screen: Vec<ScreenRow>,
     cols: u16,
     rows: u16,
+    /// One letter's size in pixels, for mouse events.
+    cell_px: (u32, u32),
     /// A new Claude chat shows only its top line. Its screen shows from the first key on.
     shown: bool,
-    /// The setup box, where the person connects their tools.
-    setup: bool,
+    /// Part of a row the mouse wheel moved but didn't scroll yet (touchpads move in bits).
+    scroll_left: f32,
+    /// The chat's last toast. Windows tells it about a click only while it is kept.
+    toast: Option<ToastNotification>,
 }
 
 impl LiveChat {
-    /// A new chat starts hidden and is a normal chat, not the setup box.
-    fn new(id: u64, name: SharedString, model: &'static str, hidden: Hidden) -> Self {
-        // No scrollback until scrolling exists, so Ghostty's screen is the whole view.
+    /// A new chat starts hidden and ready for its first message.
+    fn new(
+        id: u64,
+        name: SharedString,
+        model: &'static str,
+        tool: Option<Tool>,
+        hidden: Hidden,
+    ) -> Self {
+        // Ghostty's own default keeps about 10 MB of what scrolls off the top.
         let size = TerminalOptions {
             cols: COLS,
             rows: ROWS,
-            max_scrollback: 0,
+            ..TerminalOptions::default()
         };
         let terminal = Terminal::new(size).expect("could not start Ghostty's engine");
 
         let row = Chat {
             name,
-            status: Status::Working,
+            status: Status::Ready,
             last: SharedString::default(),
         };
 
@@ -795,16 +867,21 @@ impl LiveChat {
             id,
             row,
             model,
+            tool,
             terminal,
             keys: Encoder::new().expect("could not start Ghostty's key encoder"),
+            mouse: mouse::Encoder::new().expect("could not start Ghostty's mouse encoder"),
             hidden,
             // The screen fills in when the program first prints.
             reader: ScreenReader::new(),
             screen: Vec::new(),
             cols: COLS,
             rows: ROWS,
+            // The real size comes with the first fit to a box.
+            cell_px: (8, ROW_HEIGHT as u32),
             shown: false,
-            setup: false,
+            scroll_left: 0.,
+            toast: None,
         }
     }
 
@@ -836,6 +913,7 @@ impl LiveChat {
         }
         self.cols = cols;
         self.rows = rows;
+        self.cell_px = cell_px;
 
         let _ = self.terminal.resize(cols, rows, cell_px.0, cell_px.1);
         let pty_size = PtySize {
@@ -849,9 +927,105 @@ impl LiveChat {
     }
 
     fn send_key(&mut self, keystroke: &Keystroke) {
+        self.jump_to_newest();
         let bytes = key_bytes(&mut self.keys, &self.terminal, keystroke);
         let _ = self.hidden.writer.write_all(&bytes);
         self.shown = true;
+
+        // Claude sends no hook when he answers No, so the row goes back to Ready here.
+        let key = keystroke.key.as_str();
+        if self.row.status == Status::NeedsYou && answers_no(&self.screen, key) {
+            self.row.status = Status::Ready;
+            return;
+        }
+        let codex = self.tool == Some(CODEX);
+        self.row.status = self.row.status.after_key(key, codex);
+    }
+
+    /// Send pasted text. When the program asks for it (Claude and Codex do), the text is
+    /// wrapped in markers, so its line breaks don't each send a message.
+    fn paste(&mut self, text: &str) {
+        self.jump_to_newest();
+        let bracketed = self.terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
+
+        // Ghostty also takes out control codes that could act like typed keys.
+        let mut data = text.as_bytes().to_vec();
+        let mut bytes = vec![0; data.len() + 16];
+        if let Ok(len) = paste::encode(&mut data, bracketed, &mut bytes) {
+            let _ = self.hidden.writer.write_all(&bytes[..len]);
+        }
+        self.shown = true;
+    }
+
+    /// The mouse wheel moves back through what scrolled off the top.
+    fn scroll(&mut self, pixels: f32) {
+        self.scroll_left += pixels / ROW_HEIGHT;
+        let rows = self.scroll_left.trunc();
+        self.scroll_left -= rows;
+        if rows == 0. {
+            return;
+        }
+
+        // Claude draws its own full screen and keeps its own history, so it asks for the
+        // mouse, and the wheel goes to it: one wheel click per row, up or down.
+        if self.terminal.is_mouse_tracking().unwrap_or(false) {
+            let bytes = self.wheel_bytes(rows > 0., rows.abs() as usize);
+            let _ = self.hidden.writer.write_all(&bytes);
+            return;
+        }
+
+        // gpui counts a wheel turn up as more; Ghostty counts up as less.
+        self.terminal
+            .scroll_viewport(ScrollViewport::Delta(-rows as isize));
+        self.screen = self.reader.read(&self.terminal);
+    }
+
+    /// Wheel clicks as the program asked to hear them, pointed at the middle of its screen.
+    fn wheel_bytes(&mut self, up: bool, clicks: usize) -> Vec<u8> {
+        let (cell_w, cell_h) = self.cell_px;
+        let width = u32::from(self.cols) * cell_w;
+        let height = u32::from(self.rows) * cell_h;
+        self.mouse
+            .set_options_from_terminal(&self.terminal)
+            .set_size(mouse::EncoderSize {
+                screen_width: width,
+                screen_height: height,
+                cell_width: cell_w,
+                cell_height: cell_h,
+                padding_top: 0,
+                padding_bottom: 0,
+                padding_right: 0,
+                padding_left: 0,
+            });
+
+        let mut bytes = Vec::new();
+        let Ok(mut event) = mouse::Event::new() else {
+            return bytes;
+        };
+        let button = if up { mouse::Button::Four } else { mouse::Button::Five };
+        let middle = mouse::Position { x: width as f32 / 2., y: height as f32 / 2. };
+        event
+            .set_action(mouse::Action::Press)
+            .set_button(Some(button))
+            .set_position(middle);
+
+        for _ in 0..clicks {
+            let _ = self.mouse.encode_to_vec(&event, &mut bytes);
+        }
+        bytes
+    }
+
+    /// Whether the box shows older lines instead of the newest ones.
+    fn scrolled_up(&self) -> bool {
+        !self.terminal.is_viewport_active().unwrap_or(true)
+    }
+
+    /// Typing or pasting jumps back to the newest lines, like other terminals.
+    fn jump_to_newest(&mut self) {
+        if self.scrolled_up() {
+            self.terminal.scroll_viewport(ScrollViewport::Bottom);
+            self.screen = self.reader.read(&self.terminal);
+        }
     }
 
     /// Claude's screen, once the chat has had its first key; empty before that.
@@ -878,6 +1052,23 @@ fn asks_a_question(screen: &[ScreenRow]) -> bool {
     screen
         .iter()
         .any(|row| row.text.contains("Enter to confirm"))
+}
+
+/// Whether a key answers Claude's question with No. Claude numbers its answers ("3. No")
+/// and marks the one Enter picks with ❯.
+// This matches Claude's wording, so if Claude rewords it, update this text.
+fn answers_no(screen: &[ScreenRow], key: &str) -> bool {
+    screen.iter().any(|row| {
+        let text = row.text.trim();
+        let picked = text.starts_with('❯');
+        let answer = text.trim_start_matches('❯').trim_start();
+
+        let Some((number, label)) = answer.split_once(". ") else {
+            return false;
+        };
+        let chosen = if key == "enter" { picked } else { number == key };
+        chosen && (label == "No" || label.starts_with("No,"))
+    })
 }
 
 impl Drop for LiveChat {
@@ -952,10 +1143,17 @@ struct AiConsole {
     focus: FocusHandle,
     /// Whether each tool (in TOOLS order) is signed in, from the last check.
     connections: [Connection; 2],
+    /// Where hooks reach the app (see 10). None when it couldn't listen.
+    port: Option<u16>,
+    /// A toast rings this with its chat's id when it is clicked.
+    clicked: Sender<u64>,
 }
 
 impl AiConsole {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (clicked, clicks) = async_channel::unbounded();
+        let hooks = listen_for_hooks();
+
         let mut console = Self {
             chats: Vec::new(),
             next_id: 0,
@@ -965,9 +1163,71 @@ impl AiConsole {
             sidebar_open: true,
             focus: cx.focus_handle(),
             connections: [Connection::Checking; 2],
+            port: hooks.as_ref().map(|(port, _)| *port),
+            clicked,
         };
+
+        if let Err(err) = write_claude_hooks(&claude_hooks_file(), &app_path()) {
+            let problem = format!("Could not save Claude's hook settings: {err}");
+            console.problem = Some(problem.into());
+        }
+
+        // The hooks' doorbell: news about a chat updates its row.
+        if let Some((_, news)) = hooks {
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok((chat, json)) = news.recv().await {
+                    let _ = this.update_in(cx, |console, window, cx| {
+                        console.hook_news(chat, &json, window);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+
+        // A click on a toast brings the window up, with the keys going to that chat.
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(chat) = clicks.recv().await {
+                let _ = this.update_in(cx, |console, window, cx| {
+                    if console.chats.iter().any(|live| live.id == chat) {
+                        console.focused = Some(chat);
+                        console.picking = None;
+                    }
+                    window.activate_window();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
         console.check_tools(true, cx);
         console
+    }
+
+    /// A hook said what a chat is doing: update its row. When the window is in the
+    /// background and the chat needs him or is done, a toast says so.
+    fn hook_news(&mut self, chat: u64, json: &str, window: &Window) {
+        let Some((status, words)) = read_hook(json) else {
+            return;
+        };
+        let Some(live) = self.chats.iter_mut().find(|live| live.id == chat) else {
+            return;
+        };
+
+        live.row.status = status;
+        if let Some(words) = words {
+            live.row.last = short(&words).into();
+        }
+
+        if window.is_window_active() {
+            return;
+        }
+        let title = match status {
+            Status::NeedsYou => format!("{} needs you", live.row.name),
+            Status::Done => format!("{} is done", live.row.name),
+            _ => return,
+        };
+        live.toast = show_toast(&title, &live.row.last, chat, self.clicked.clone()).ok();
     }
 
     /// Ask every tool whether it is signed in, off the window thread. On the check at
@@ -1039,12 +1299,13 @@ impl AiConsole {
         model: &'static str,
         cx: &mut Context<Self>,
     ) {
-        let words = chat_command(std::env::var("AICONSOLE_CMD").ok(), tool, model);
+        let test_program = std::env::var("AICONSOLE_CMD").ok();
+        let words = chat_command(test_program, tool, model, &app_path());
         let name = folder_name(&folder).into();
 
         // Claude's welcome box stays hidden until the first key. Codex asks its own
         // start-up questions, so its screen shows right away.
-        if let Some(chat) = self.open_box(&words, &folder, name, model, cx) {
+        if let Some(chat) = self.open_box(&words, &folder, name, model, Some(tool), cx) {
             chat.shown = tool == CODEX;
         }
     }
@@ -1052,7 +1313,7 @@ impl AiConsole {
     /// The setup box: PowerShell in the home folder, with the guide on top.
     /// There is only ever one; asking again just sends the keys to it.
     fn start_setup(&mut self, cx: &mut Context<Self>) {
-        if let Some(setup) = self.chats.iter().find(|chat| chat.setup) {
+        if let Some(setup) = self.chats.iter().find(|chat| chat.tool.is_none()) {
             self.focused = Some(setup.id);
             self.picking = None;
             return;
@@ -1062,9 +1323,9 @@ impl AiConsole {
             .map(PathBuf::from)
             .unwrap_or_default();
         let words = setup_command();
-        if let Some(chat) = self.open_box(&words, &home, "Setup".into(), "PowerShell", cx) {
+        let name = "Setup".into();
+        if let Some(chat) = self.open_box(&words, &home, name, "PowerShell", None, cx) {
             chat.shown = true;
-            chat.setup = true;
         }
     }
 
@@ -1076,6 +1337,7 @@ impl AiConsole {
         folder: &Path,
         name: SharedString,
         model: &'static str,
+        tool: Option<Tool>,
         cx: &mut Context<Self>,
     ) -> Option<&mut LiveChat> {
         self.picking = None;
@@ -1083,7 +1345,15 @@ impl AiConsole {
             return None;
         }
 
-        let (hidden, output) = match start_hidden_terminal(words, folder) {
+        // The chat's hooks tell the app which chat they are about, and where the app is.
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut env = vec![("AICONSOLE_CHAT", id.to_string())];
+        if let Some(port) = self.port {
+            env.push(("AICONSOLE_PORT", port.to_string()));
+        }
+
+        let (hidden, output) = match start_hidden_terminal(words, folder, &env) {
             Ok(started) => started,
             Err(problem) => {
                 self.problem = Some(problem.into());
@@ -1091,9 +1361,7 @@ impl AiConsole {
             }
         };
 
-        let id = self.next_id;
-        self.next_id += 1;
-        self.chats.push(LiveChat::new(id, name, model, hidden));
+        self.chats.push(LiveChat::new(id, name, model, tool, hidden));
         self.focused = Some(id);
         self.problem = None;
 
@@ -1121,12 +1389,12 @@ impl AiConsole {
                     };
                     chat.feed(&bytes);
                     if ended {
-                        chat.row.status = Status::Done;
+                        chat.row.status = Status::Ended;
                     }
                     cx.notify();
 
                     // Typing exit in the setup box closes it, like the ×.
-                    if ended && chat.setup {
+                    if ended && chat.tool.is_none() {
                         console.close_chat(id, cx);
                         return false;
                     }
@@ -1145,7 +1413,10 @@ impl AiConsole {
     /// The × on a box: end that chat, and hand the keys to the newest one left.
     /// Closing the setup box checks the tools again, so a new sign-in shows without a restart.
     fn close_chat(&mut self, id: u64, cx: &mut Context<Self>) {
-        let was_setup = self.chats.iter().any(|chat| chat.id == id && chat.setup);
+        let was_setup = self
+            .chats
+            .iter()
+            .any(|chat| chat.id == id && chat.tool.is_none());
         self.chats.retain(|chat| chat.id != id);
 
         if self.focused == Some(id) {
@@ -1157,7 +1428,7 @@ impl AiConsole {
         }
     }
 
-    fn key_down(&mut self, keystroke: &Keystroke) {
+    fn key_down(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
         // While picking, keys go to no chat. Escape backs out.
         if self.picking.is_some() {
             if keystroke.key == "escape" {
@@ -1167,10 +1438,19 @@ impl AiConsole {
         }
 
         let focused = self.focused;
-        let chat = self.chats.iter_mut().find(|chat| Some(chat.id) == focused);
-        if let Some(chat) = chat {
-            chat.send_key(keystroke);
+        let Some(chat) = self.chats.iter_mut().find(|chat| Some(chat.id) == focused) else {
+            return;
+        };
+
+        // Ctrl+V pastes text, like in Windows Terminal. (Claude pastes pictures with Alt+V.)
+        if keystroke.modifiers.control && keystroke.key == "v" {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                chat.paste(&text);
+            }
+            return;
         }
+
+        chat.send_key(keystroke);
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1280,10 +1560,11 @@ impl AiConsole {
             }));
 
         // A long name ends in "…" so it never pushes the × out of the box.
-        let title = div()
-            .flex_1()
-            .truncate()
-            .child(format!("{} · {}", chat.row.name, chat.model));
+        let mut words = format!("{} · {}", chat.row.name, chat.model);
+        if chat.scrolled_up() {
+            words.push_str(" · scrolled up");
+        }
+        let title = div().flex_1().truncate().child(words);
 
         let header = div()
             .h(px(HEADER))
@@ -1311,6 +1592,13 @@ impl AiConsole {
             .on_click(cx.listener(move |console, _, window, cx| {
                 console.focused = Some(id);
                 window.focus(&console.focus);
+                cx.notify();
+            }))
+            .on_scroll_wheel(cx.listener(move |console, event: &ScrollWheelEvent, _, cx| {
+                let pixels = event.delta.pixel_delta(px(ROW_HEIGHT)).y;
+                if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
+                    chat.scroll(f32::from(pixels));
+                }
                 cx.notify();
             }))
     }
@@ -1480,7 +1768,7 @@ impl Render for AiConsole {
             .text_color(rgb(TEXT))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|console, event: &KeyDownEvent, _window, cx| {
-                console.key_down(&event.keystroke);
+                console.key_down(&event.keystroke, cx);
                 // The app used the key, so Windows doesn't also act on it
                 // (Alt+Space would open the window menu, Alt+letters would beep).
                 cx.stop_propagation();
@@ -1497,9 +1785,209 @@ impl Render for AiConsole {
     }
 }
 
-// 10. Start up
+// 10. Hooks
+
+// Claude runs a hook on each event: a new message, a question for him, a finished turn.
+// Every hook runs this app again as `aiconsole notify`, which passes Claude's news (JSON)
+// on to the running app over a local connection. The app gives each chat's terminal two
+// settings: AICONSOLE_CHAT (which chat it is) and AICONSOLE_PORT (where the app listens).
+// Codex has no hooks for every event, only "notify" after each turn.
+
+/// Claude's hook settings for every chat: %APPDATA%\AIConsole\claude-hooks.json.
+fn claude_hooks_file() -> PathBuf {
+    settings_folder().join("claude-hooks.json")
+}
+
+/// This app's own path with forward slashes. Claude runs hooks in Git Bash, which reads
+/// a backslash as an escape.
+fn app_path() -> String {
+    std::env::current_exe()
+        .map(|exe| exe.display().to_string().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+/// Write Claude's hook settings. It's written fresh each start, so it names this copy.
+/// The hooks run in the background ("async"), so Claude never waits on them.
+fn write_claude_hooks(file: &Path, app: &str) -> std::io::Result<()> {
+    let command = format!("\"{app}\" notify");
+    let hook = serde_json::json!([{
+        "hooks": [{ "type": "command", "command": command, "async": true }]
+    }]);
+    let settings = serde_json::json!({
+        "hooks": {
+            "UserPromptSubmit": hook,
+            "PermissionRequest": hook,
+            "Notification": hook,
+            "Stop": hook,
+        }
+    });
+
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(file, settings.to_string())
+}
+
+/// `aiconsole notify`: pass a hook's news to the app. Claude sends it on stdin; Codex adds
+/// it as the last word. With no app to reach it just ends, so Claude never shows an error.
+fn notify(last_word: Option<String>) {
+    let chat = std::env::var("AICONSOLE_CHAT");
+    let port = std::env::var("AICONSOLE_PORT").map(|port| port.parse::<u16>());
+    let (Ok(chat), Ok(Ok(port))) = (chat, port) else {
+        return;
+    };
+
+    // Codex's last word is the news. Reading stdin there would wait forever.
+    let json = match last_word {
+        Some(word) if word.starts_with('{') => word,
+        _ => {
+            let mut text = String::new();
+            let _ = std::io::stdin().read_to_string(&mut text);
+            text
+        }
+    };
+
+    if let Ok(mut app) = TcpStream::connect(("127.0.0.1", port)) {
+        let _ = write!(app, "{chat}\n{json}");
+    }
+}
+
+/// Listen for hooks on a free port on this PC only. Each hook connects once and sends
+/// its chat's id on the first line, then the news.
+fn listen_for_hooks() -> Option<(u16, Receiver<(u64, String)>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let (doorbell, news) = async_channel::unbounded();
+
+    std::thread::spawn(move || {
+        for hook in listener.incoming().flatten() {
+            // A hook that never finishes sending must not stop the ones after it.
+            let _ = hook.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut text = String::new();
+            let _ = hook.take(1 << 20).read_to_string(&mut text);
+
+            let Some((chat, json)) = text.split_once('\n') else {
+                continue;
+            };
+            let Ok(chat) = chat.parse() else {
+                continue;
+            };
+            if doorbell.send_blocking((chat, json.to_string())).is_err() {
+                break;
+            }
+        }
+    });
+
+    Some((port, news))
+}
+
+/// What a hook's news means: the chat's new status, and maybe new words for its row.
+/// None means it changes nothing.
+fn read_hook(json: &str) -> Option<(Status, Option<String>)> {
+    let news: serde_json::Value = serde_json::from_str(json).ok()?;
+    let field = |name: &str| news.get(name).and_then(serde_json::Value::as_str);
+
+    // Claude names its event in hook_event_name, Codex in type.
+    let event = field("hook_event_name").or_else(|| field("type"))?;
+    let words = |name: &str| field(name).map(String::from);
+
+    match event {
+        "UserPromptSubmit" => Some((Status::Working, None)),
+        "PermissionRequest" => {
+            let tool = field("tool_name").unwrap_or("a tool");
+            Some((Status::NeedsYou, Some(format!("Wants to use {tool}"))))
+        }
+        "Notification" => {
+            // Claude notifies about permission too, but 6 seconds after PermissionRequest,
+            // so that one is skipped. It also notifies after a minute of quiet and after a
+            // sign in, which don't need him. The rest (like a question from a tool) count.
+            let kind = field("notification_type").unwrap_or_default();
+            if matches!(kind, "permission_prompt" | "idle_prompt" | "auth_success") {
+                return None;
+            }
+            Some((Status::NeedsYou, words("message")))
+        }
+        "Stop" => Some((Status::Done, words("last_assistant_message"))),
+        "agent-turn-complete" => Some((Status::Done, words("last-assistant-message"))),
+        _ => None,
+    }
+}
+
+/// The start of a message on one line, without the stars and backticks Claude marks code
+/// and bold with, short enough for a sidebar row and a toast.
+fn short(words: &str) -> String {
+    let flat = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = flat.replace(['*', '`'], "");
+
+    if flat.chars().count() <= 200 {
+        return flat;
+    }
+    flat.chars().take(199).collect::<String>() + "…"
+}
+
+// 11. Toasts
+
+/// The name Windows shows on the app's toasts. Windows only shows toasts from a name saved
+/// in the person's own settings (no admin needed), the way installers do it.
+const APP_ID: &str = "AIConsole";
+
+/// Save the app's name for toasts. Saving it again each start changes nothing.
+fn register_for_toasts() -> windows::core::Result<()> {
+    let path = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
+    let key = windows_registry::CURRENT_USER.create(path)?;
+    key.set_string("DisplayName", APP_ID)
+}
+
+/// What a toast says, in the layout Windows reads: a title line and one line under it.
+fn toast_xml(title: &str, body: &str) -> String {
+    let escape = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+
+    format!(
+        "<toast><visual><binding template=\"ToastGeneric\">\
+         <text>{}</text><text>{}</text></binding></visual></toast>",
+        escape(title),
+        escape(body)
+    )
+}
+
+/// Pop up a toast. Clicking it rings `clicked` with the chat's id.
+fn show_toast(
+    title: &str,
+    body: &str,
+    chat: u64,
+    clicked: Sender<u64>,
+) -> windows::core::Result<ToastNotification> {
+    let page = XmlDocument::new()?;
+    page.LoadXml(&HSTRING::from(toast_xml(title, body)))?;
+    let toast = ToastNotification::CreateToastNotification(&page)?;
+
+    let on_click = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
+        let _ = clicked.try_send(chat);
+        Ok(())
+    });
+    toast.Activated(&on_click)?;
+
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)?;
+    Ok(toast)
+}
+
+// 12. Start up
 
 fn main() {
+    // A hook running this app to pass on Claude's news, not a person opening it.
+    let mut words = std::env::args().skip(1);
+    if words.next().as_deref() == Some("notify") {
+        notify(words.last());
+        return;
+    }
+
+    // Without it the toasts don't show, but everything else still works.
+    let _ = register_for_toasts();
+
     Application::new().run(|cx: &mut App| {
         // Closing the window ends the app.
         cx.on_window_closed(|cx| {
@@ -1520,7 +2008,7 @@ fn main() {
         };
 
         cx.open_window(options, |window, cx| {
-            let console = cx.new(AiConsole::new);
+            let console = cx.new(|cx| AiConsole::new(window, cx));
             let focus = console.read(cx).focus.clone();
             window.focus(&focus);
             console
@@ -1530,7 +2018,7 @@ fn main() {
     });
 }
 
-// 11. Tests
+// 13. Tests
 
 #[cfg(test)]
 mod tests {
@@ -1625,19 +2113,168 @@ mod tests {
     #[test]
     fn missing_folder_is_refused() {
         let gone = std::env::temp_dir().join("aiconsole-no-such-folder");
-        assert!(start_hidden_terminal(&["pwsh".into()], &gone).is_err());
+        assert!(start_hidden_terminal(&["pwsh".into()], &gone, &[]).is_err());
     }
 
     #[test]
-    fn chat_command_uses_the_model() {
-        let fable = chat_command(None, CLAUDE, "Fable");
-        assert_eq!(fable, ["claude", "--model", "fable"]);
+    fn chat_command_uses_the_model_and_hooks() {
+        let app = "C:/Apps/aiconsole.exe";
 
-        let astra = chat_command(None, CODEX, "gpt-6-astra");
-        assert_eq!(astra, ["codex", "-m", "gpt-6-astra"]);
+        let fable = chat_command(None, CLAUDE, "Fable", app);
+        assert_eq!(fable[..4], ["claude", "--model", "fable", "--settings"]);
+        assert!(fable[4].ends_with(r"AIConsole\claude-hooks.json"), "{}", fable[4]);
 
-        let test = chat_command(Some("pwsh -NoLogo".into()), CODEX, "gpt-6-astra");
+        let astra = chat_command(None, CODEX, "gpt-6-astra", app);
+        let notify = "notify=['C:/Apps/aiconsole.exe','notify']";
+        assert_eq!(astra, ["codex", "-m", "gpt-6-astra", "-c", notify]);
+
+        let test = chat_command(Some("pwsh -NoLogo".into()), CODEX, "gpt-6-astra", app);
         assert_eq!(test, ["pwsh", "-NoLogo"]);
+    }
+
+    #[test]
+    fn hook_news_is_read() {
+        // Claude's Stop news, cut down from what it sent a test hook on 2026-12-10.
+        let stop = r#"{"session_id":"79c2","hook_event_name":"Stop",
+            "stop_hook_active":false,"last_assistant_message":"hello there"}"#;
+        assert_eq!(read_hook(stop), Some((Status::Done, Some("hello there".into()))));
+
+        let prompt = r#"{"hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+        assert_eq!(read_hook(prompt), Some((Status::Working, None)));
+
+        // Asking permission needs him, the moment Claude asks (a real hook, trimmed).
+        let ask = r#"{"hook_event_name":"PermissionRequest","tool_name":"Write"}"#;
+        let asked = Some("Wants to use Write".into());
+        assert_eq!(read_hook(ask), Some((Status::NeedsYou, asked)));
+
+        // The same ask again as a notice 6 seconds later, and a minute of quiet: no news.
+        let late = r#"{"hook_event_name":"Notification","notification_type":"permission_prompt",
+            "message":"Claude needs your permission"}"#;
+        assert_eq!(read_hook(late), None);
+        let quiet = r#"{"hook_event_name":"Notification","notification_type":"idle_prompt"}"#;
+        assert_eq!(read_hook(quiet), None);
+
+        // Other notices, like a tool asking him something, need him.
+        let question = r#"{"hook_event_name":"Notification",
+            "notification_type":"elicitation_dialog","message":"Pick a branch"}"#;
+        let picked = Some("Pick a branch".into());
+        assert_eq!(read_hook(question), Some((Status::NeedsYou, picked)));
+
+        // Codex's notify, shaped like its docs show it.
+        let codex = r#"{"type":"agent-turn-complete","last-assistant-message":"All set"}"#;
+        assert_eq!(read_hook(codex), Some((Status::Done, Some("All set".into()))));
+
+        assert_eq!(read_hook("not json"), None);
+        assert_eq!(read_hook(r#"{"hook_event_name":"SessionStart"}"#), None);
+    }
+
+    #[test]
+    fn hooks_reach_the_app() {
+        let (port, news) = listen_for_hooks().unwrap();
+
+        // What `aiconsole notify` sends: the chat's id, then the news.
+        let mut hook = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(hook, "7\n{{\"hook_event_name\":\"Stop\"}}").unwrap();
+        drop(hook);
+
+        let heard = news.recv_blocking().unwrap();
+        assert_eq!(heard, (7, "{\"hook_event_name\":\"Stop\"}".to_string()));
+    }
+
+    #[test]
+    fn claude_hook_settings_run_notify() {
+        let name = format!("aiconsole-hooks-{}.json", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        write_claude_hooks(&file, "C:/Apps/aiconsole.exe").unwrap();
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for event in ["UserPromptSubmit", "PermissionRequest", "Notification", "Stop"] {
+            let hook = &settings["hooks"][event][0]["hooks"][0];
+            assert_eq!(hook["command"], "\"C:/Apps/aiconsole.exe\" notify", "{event}");
+            assert_eq!(hook["async"], true, "{event}");
+        }
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn scrolling_shows_older_lines() {
+        let size = TerminalOptions { cols: 20, rows: 3, ..TerminalOptions::default() };
+        let mut terminal = Terminal::new(size).unwrap();
+        let mut reader = ScreenReader::new();
+        for n in 1..=10 {
+            terminal.vt_write(format!("{n}\r\n").as_bytes());
+        }
+
+        // The newest lines are 9, 10 and the empty prompt row.
+        assert_eq!(reader.read(&terminal)[0].text.trim_end(), "9");
+
+        // Two rows up shows 7 at the top.
+        terminal.scroll_viewport(ScrollViewport::Delta(-2));
+        assert_eq!(reader.read(&terminal)[0].text.trim_end(), "7");
+    }
+
+    #[test]
+    fn a_no_answer_is_spotted() {
+        let mut terminal = Terminal::new(TerminalOptions::default()).unwrap();
+        let mut reader = ScreenReader::new();
+
+        // The permission question, as Claude drew it on 2026-12-10.
+        let question = [
+            "Do you want to create a.txt?",
+            "\u{276f} 1. Yes",
+            "  2. Yes, and switch to accept edits for this session (shift+tab)",
+            "  3. No",
+            "  4. Notes about it (a made-up answer that only starts like No)",
+        ];
+        terminal.vt_write(question.join("\r\n").as_bytes());
+        let screen = reader.read(&terminal);
+
+        assert!(answers_no(&screen, "3"));
+        assert!(!answers_no(&screen, "1"));
+        assert!(!answers_no(&screen, "4"));
+
+        // Enter takes the marked answer: Yes first, then No after the arrow moves there.
+        assert!(!answers_no(&screen, "enter"));
+        let moved = "\x1b[2J\x1b[H  1. Yes\r\n\u{276f} 3. No";
+        terminal.vt_write(moved.as_bytes());
+        assert!(answers_no(&reader.read(&terminal), "enter"));
+    }
+
+    #[test]
+    fn keys_change_the_status() {
+        // Escape stops a turn; any other key answers a question.
+        assert_eq!(Status::Working.after_key("escape", false), Status::Ready);
+        assert_eq!(Status::NeedsYou.after_key("escape", false), Status::Ready);
+        assert_eq!(Status::NeedsYou.after_key("enter", false), Status::Working);
+        assert_eq!(Status::NeedsYou.after_key("1", false), Status::Working);
+
+        // Moving through the answers, or typing a note, doesn't answer yet.
+        assert_eq!(Status::NeedsYou.after_key("down", false), Status::NeedsYou);
+        assert_eq!(Status::NeedsYou.after_key("a", false), Status::NeedsYou);
+
+        // Claude's Enter waits for its hook; Codex's Enter starts work.
+        assert_eq!(Status::Done.after_key("enter", false), Status::Done);
+        assert_eq!(Status::Done.after_key("enter", true), Status::Working);
+        assert_eq!(Status::Ready.after_key("a", true), Status::Ready);
+    }
+
+    #[test]
+    fn messages_are_shortened() {
+        assert_eq!(short("**Done.** Fixed `main.rs`\n\nand  more"), "Done. Fixed main.rs and more");
+
+        let long = "word ".repeat(100);
+        let cut = short(&long);
+        assert_eq!(cut.chars().count(), 200);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn toast_text_is_escaped() {
+        let xml = toast_xml("AIConsole needs you", "use <b> & go");
+        assert!(xml.contains("<text>AIConsole needs you</text>"), "{xml}");
+        assert!(xml.contains("<text>use &lt;b&gt; &amp; go</text>"), "{xml}");
     }
 
     #[test]
@@ -1667,7 +2304,7 @@ mod tests {
         assert_eq!(picked, dir.join("aiconsole-fake.cmd"));
 
         // The script is what portable-pty would take by the bare name; the .cmd must run.
-        let started = start_hidden_terminal(&[script.display().to_string()], &dir);
+        let started = start_hidden_terminal(&[script.display().to_string()], &dir, &[]);
         assert!(started.is_ok(), "{:?}", started.err());
     }
 

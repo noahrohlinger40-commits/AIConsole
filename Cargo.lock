@@ -52,6 +52,9 @@ dependencies = [
  "ghostty-vt",
  "gpui",
  "portable-pty",
+ "serde_json",
+ "windows 0.61.3",
+ "windows-registry 0.5.3",
 ]
 
 [[package]]
