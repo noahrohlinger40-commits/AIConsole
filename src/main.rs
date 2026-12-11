@@ -126,19 +126,12 @@ impl Status {
     }
 }
 
-/// One row in the sidebar: name, status, and the last thing Claude said.
-struct Chat {
-    name: SharedString,
-    status: Status,
-    last: SharedString,
-}
-
 fn row_background(focused: bool) -> u32 {
     if focused { 0x30363d } else { 0x21262d }
 }
 
 /// The open sidebar shows each chat as a row.
-fn chat_row(chat: &Chat, focused: bool) -> Div {
+fn chat_row(chat: &LiveChat, focused: bool) -> Div {
     let status = div()
         .text_sm()
         .text_color(rgb(chat.status.color()))
@@ -169,7 +162,7 @@ fn chat_row(chat: &Chat, focused: bool) -> Div {
 }
 
 /// The closed sidebar shows each chat as a dot in its status color, over its first letter.
-fn chat_dot(chat: &Chat, focused: bool) -> Div {
+fn chat_dot(chat: &LiveChat, focused: bool) -> Div {
     let dot = div()
         .w(px(10.))
         .h(px(10.))
@@ -323,11 +316,6 @@ impl Connection {
 fn fresh_path() -> Option<OsString> {
     let fresh = CommandBuilder::new_default_prog();
     fresh.get_env("PATH").map(OsStr::to_os_string)
-}
-
-/// Find a program on the fresh PATH.
-fn find_program(name: &str) -> Option<PathBuf> {
-    find_in(&fresh_path()?, name)
 }
 
 /// Find a program in a PATH list the way a terminal does: most installers make name.exe,
@@ -495,9 +483,10 @@ fn start_hidden_terminal(
         return Err("There is no program to start.".into());
     };
 
-    // Start it by the full path find_program picks. Given the bare name, portable-pty would
+    // Start it by the full path find_in picks. Given the bare name, portable-pty would
     // take npm's shell script (a file named just "codex") and Windows would refuse it.
-    let program = find_program(name).map_or_else(|| name.into(), PathBuf::into_os_string);
+    let found = fresh_path().and_then(|path| find_in(&path, name));
+    let program = found.map_or_else(|| name.into(), PathBuf::into_os_string);
     let mut command = CommandBuilder::new(program);
     command.args(args);
     command.cwd(folder);
@@ -818,7 +807,10 @@ fn single_char(text: &str) -> Option<char> {
 struct LiveChat {
     /// Stays the same when other chats close, unlike the chat's place in the list.
     id: u64,
-    row: Chat,
+    /// Its sidebar row: the folder's name, where it's at, and the last thing Claude said.
+    name: SharedString,
+    status: Status,
+    last: SharedString,
     model: &'static str,
     /// The tool it runs. None is the setup box, where the person connects their tools.
     tool: Option<Tool>,
@@ -828,8 +820,6 @@ struct LiveChat {
     hidden: Hidden,
     reader: ScreenReader,
     screen: Vec<ScreenRow>,
-    cols: u16,
-    rows: u16,
     /// One letter's size in pixels, for mouse events.
     cell_px: (u32, u32),
     /// A new Claude chat shows only its top line. Its screen shows from the first key on.
@@ -857,15 +847,11 @@ impl LiveChat {
         };
         let terminal = Terminal::new(size).expect("could not start Ghostty's engine");
 
-        let row = Chat {
+        Self {
+            id,
             name,
             status: Status::Ready,
             last: SharedString::default(),
-        };
-
-        Self {
-            id,
-            row,
             model,
             tool,
             terminal,
@@ -875,8 +861,6 @@ impl LiveChat {
             // The screen fills in when the program first prints.
             reader: ScreenReader::new(),
             screen: Vec::new(),
-            cols: COLS,
-            rows: ROWS,
             // The real size comes with the first fit to a box.
             cell_px: (8, ROW_HEIGHT as u32),
             shown: false,
@@ -908,11 +892,9 @@ impl LiveChat {
 
     /// Fit the terminal to its box. Claude hears the new size and redraws to fit.
     fn fit(&mut self, cols: u16, rows: u16, cell_px: (u32, u32)) {
-        if (cols, rows) == (self.cols, self.rows) {
+        if self.terminal.cols().ok() == Some(cols) && self.terminal.rows().ok() == Some(rows) {
             return;
         }
-        self.cols = cols;
-        self.rows = rows;
         self.cell_px = cell_px;
 
         let _ = self.terminal.resize(cols, rows, cell_px.0, cell_px.1);
@@ -934,12 +916,12 @@ impl LiveChat {
 
         // Claude sends no hook when he answers No, so the row goes back to Ready here.
         let key = keystroke.key.as_str();
-        if self.row.status == Status::NeedsYou && answers_no(&self.screen, key) {
-            self.row.status = Status::Ready;
+        if self.status == Status::NeedsYou && answers_no(&self.screen, key) {
+            self.status = Status::Ready;
             return;
         }
         let codex = self.tool == Some(CODEX);
-        self.row.status = self.row.status.after_key(key, codex);
+        self.status = self.status.after_key(key, codex);
     }
 
     /// Send pasted text. When the program asks for it (Claude and Codex do), the text is
@@ -983,8 +965,8 @@ impl LiveChat {
     /// Wheel clicks as the program asked to hear them, pointed at the middle of its screen.
     fn wheel_bytes(&mut self, up: bool, clicks: usize) -> Vec<u8> {
         let (cell_w, cell_h) = self.cell_px;
-        let width = u32::from(self.cols) * cell_w;
-        let height = u32::from(self.rows) * cell_h;
+        let width = u32::from(self.terminal.cols().unwrap_or(COLS)) * cell_w;
+        let height = u32::from(self.terminal.rows().unwrap_or(ROWS)) * cell_h;
         self.mouse
             .set_options_from_terminal(&self.terminal)
             .set_size(mouse::EncoderSize {
@@ -1214,20 +1196,20 @@ impl AiConsole {
             return;
         };
 
-        live.row.status = status;
+        live.status = status;
         if let Some(words) = words {
-            live.row.last = short(&words).into();
+            live.last = short(&words).into();
         }
 
         if window.is_window_active() {
             return;
         }
         let title = match status {
-            Status::NeedsYou => format!("{} needs you", live.row.name),
-            Status::Done => format!("{} is done", live.row.name),
+            Status::NeedsYou => format!("{} needs you", live.name),
+            Status::Done => format!("{} is done", live.name),
             _ => return,
         };
-        live.toast = show_toast(&title, &live.row.last, chat, self.clicked.clone()).ok();
+        live.toast = show_toast(&title, &live.last, chat, self.clicked.clone()).ok();
     }
 
     /// Ask every tool whether it is signed in, off the window thread. On the check at
@@ -1389,7 +1371,7 @@ impl AiConsole {
                     };
                     chat.feed(&bytes);
                     if ended {
-                        chat.row.status = Status::Ended;
+                        chat.status = Status::Ended;
                     }
                     cx.notify();
 
@@ -1482,9 +1464,9 @@ impl AiConsole {
                 let id = chat.id;
                 let focused = self.focused == Some(id);
                 let look = if open {
-                    chat_row(&chat.row, focused)
+                    chat_row(chat, focused)
                 } else {
-                    chat_dot(&chat.row, focused)
+                    chat_dot(chat, focused)
                 };
 
                 look.id(("chat", id as usize))
@@ -1560,7 +1542,7 @@ impl AiConsole {
             }));
 
         // A long name ends in "…" so it never pushes the × out of the box.
-        let mut words = format!("{} · {}", chat.row.name, chat.model);
+        let mut words = format!("{} · {}", chat.name, chat.model);
         if chat.scrolled_up() {
             words.push_str(" · scrolled up");
         }
@@ -2310,8 +2292,9 @@ mod tests {
 
     #[test]
     fn programs_are_found_on_path() {
-        assert!(find_program("powershell").is_some());
-        assert!(find_program("aiconsole-no-such-tool").is_none());
+        let path = fresh_path().unwrap();
+        assert!(find_in(&path, "powershell").is_some());
+        assert!(find_in(&path, "aiconsole-no-such-tool").is_none());
     }
 
     #[test]
