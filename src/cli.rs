@@ -19,6 +19,7 @@ use std::time::Duration;
 use gpui::{Context, Keystroke};
 use serde_json::{Value, json};
 
+use super::browser::{self, Later};
 use super::{
     AiConsole, CLAUDE, CODEX, MAX_CHATS, Status, TOOLS, Tool, chat_command, settings_folder,
     shell_command, short,
@@ -46,8 +47,9 @@ pub fn serve(first: String, rest: BufReader<TcpStream>, calls: async_channel::Se
         }
 
         // The window thread may be busy for a moment; a stuck one gets an error, not a hang.
+        // A browser command may wait up to a minute for its page (see 15.7).
         let text = answer
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(60))
             .unwrap_or_else(|_| failure(&Value::Null, "the app did not answer"));
         if writeln!(rest.get_mut(), "{text}").is_err() {
             return;
@@ -111,11 +113,11 @@ fn answer(
     }
 }
 
-fn failure(id: &Value, message: &str) -> String {
+pub(crate) fn failure(id: &Value, message: &str) -> String {
     json!({ "id": id, "ok": false, "error": message }).to_string()
 }
 
-fn success(id: &Value, result: Value) -> String {
+pub(crate) fn success(id: &Value, result: Value) -> String {
     json!({ "id": id, "ok": true, "result": result }).to_string()
 }
 
@@ -152,10 +154,20 @@ impl AiConsole {
     /// Answer one request on the window thread.
     pub fn api_call(&mut self, call: Call, cx: &mut Context<Self>) {
         let token = self.token.clone();
+
+        // A browser command may answer later, when its page does (see 15.7).
+        let id = parse_request(&call.line).map(|(id, ..)| id).unwrap_or_default();
+        let mut later = Some(Later { id, reply: call.reply.clone() });
+
         let reply = answer(&call.line, &token, |method, params| {
-            self.run_method(method, params, cx)
+            match method.strip_prefix("browser.") {
+                Some(name) => self.browser_method(name, params, &mut later, cx),
+                None => self.run_method(method, params, cx),
+            }
         });
-        let _ = call.reply.send(reply);
+        if later.is_some() {
+            let _ = call.reply.send(reply);
+        }
         cx.notify();
     }
 
@@ -405,9 +417,9 @@ pub fn is_command(word: &str) -> bool {
     COMMANDS.contains(&word)
 }
 
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 14] = [
     "ping", "list", "new", "focus", "close", "send", "send-key", "read-screen", "notify",
-    "set-status", "list-workspaces", "new-workspace", "select-workspace",
+    "set-status", "list-workspaces", "new-workspace", "select-workspace", "browser",
 ];
 
 /// Turn a command line into a method and its params. `chat` is the pane's own chat,
@@ -420,6 +432,9 @@ pub fn build_call(
     let Some((command, rest)) = args.split_first() else {
         return Err("no command".into());
     };
+    if command == "browser" {
+        return browser::build_call(rest, chat, folder);
+    }
 
     // `--name value` pairs, `--json` alone, and everything else is a plain word.
     let mut flags = serde_json::Map::new();
@@ -482,6 +497,9 @@ pub fn build_call(
 
 /// A result as plain text for the person at the console.
 pub fn render(method: &str, result: &Value) -> String {
+    if method.starts_with("browser.") {
+        return browser::render(method, result);
+    }
     match method {
         "system.ping" => "pong".into(),
         "chat.new" => format!("chat {}", result["chat"]),
@@ -524,7 +542,7 @@ pub fn render(method: &str, result: &Value) -> String {
 /// Send one request and read the answer line.
 fn ask(port: u16, token: &str, method: &str, params: &Value) -> Result<Value, String> {
     let mut stream = connect(port).map_err(|err| format!("could not reach the app: {err}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(65)));
 
     let request = json!({ "id": 1, "token": token, "method": method, "params": params });
     writeln!(stream, "{request}").map_err(|err| err.to_string())?;

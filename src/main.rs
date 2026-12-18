@@ -28,11 +28,13 @@
 //   12. Start up
 //   13. Tests
 //   14. Commands, the CLI and the shims (cli.rs)
+//   15. Browser panes (browser.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod browser;
 mod cli;
 
 use std::cell::Cell;
@@ -1050,6 +1052,8 @@ enum Shortcut {
     JumpToUnread,
     /// Open or close the notifications panel.
     Notifications,
+    /// A browser split beside the focused pane (see 15).
+    OpenBrowser,
 }
 
 /// The app's shortcut for a key, if it is one. These are caught before the program in the
@@ -1089,6 +1093,7 @@ fn shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-shift-b" => Shortcut::ToggleSidebar,
         "ctrl-shift-u" => Shortcut::JumpToUnread,
         "ctrl-shift-i" => Shortcut::Notifications,
+        "ctrl-shift-l" => Shortcut::OpenBrowser,
         _ => return None,
     };
     Some(action)
@@ -2033,6 +2038,8 @@ struct AiConsole {
     notes_open: bool,
     /// Whether the window is in front, kept up to date by the window's own news.
     window_active: bool,
+    /// The browser panes (see 15). They share the chats' ids and the workspaces' layouts.
+    web: browser::Browsers,
 }
 
 impl AiConsole {
@@ -2062,6 +2069,7 @@ impl AiConsole {
             notes: Vec::new(),
             notes_open: false,
             window_active: window.is_window_active(),
+            web: browser::Browsers::new(window, cx),
         };
 
         // Coming to the front reads the chat that has the keys: redraw to clear its ring.
@@ -2529,6 +2537,11 @@ impl AiConsole {
             Shortcut::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Shortcut::JumpToUnread => self.jump_to_unread(),
             Shortcut::Notifications => self.notes_open = !self.notes_open,
+            Shortcut::OpenBrowser => {
+                if let Err(problem) = self.open_browser(self.focused, "") {
+                    self.problem = Some(problem.into());
+                }
+            }
         }
     }
 
@@ -2673,6 +2686,7 @@ impl AiConsole {
     /// Closing the setup box checks the tools again, so a new sign-in shows without a restart.
     fn close_chat(&mut self, id: u64, cx: &mut Context<Self>) {
         self.chats.retain(|chat| chat.id != id);
+        self.web.close(id);
         for workspace in &mut self.workspaces {
             workspace.remove(id);
         }
@@ -2714,6 +2728,11 @@ impl AiConsole {
             return;
         }
 
+        // A browser pane takes its own keys (see 15).
+        if self.browser_key(keystroke, cx) {
+            return;
+        }
+
         let focused = self.focused;
         let Some(chat) = self.chats.iter_mut().find(|chat| Some(chat.id) == focused) else {
             return;
@@ -2750,6 +2769,12 @@ impl AiConsole {
         let new_terminal = self.add_button("new-terminal", terminal_label, cx, |console, cx| {
             console.open_terminal(None, cx);
         });
+        let browser_label = if open { "+ Browser" } else { "◎" };
+        let new_browser = self.add_button("new-browser", browser_label, cx, |console, _| {
+            if let Err(problem) = console.open_browser(console.focused, "") {
+                console.problem = Some(problem.into());
+            }
+        });
         let new_workspace = button("new-workspace", "+ Workspace").on_click(cx.listener(
             |console, _, window, cx| {
                 console.new_workspace(cx);
@@ -2779,7 +2804,8 @@ impl AiConsole {
                 .text_sm()
                 .child(new_terminal.flex_1())
                 .child(new_workspace.flex_1());
-            div().flex().flex_col().gap_2().child(first).child(second)
+            let third = div().flex().text_sm().child(new_browser.flex_1());
+            div().flex().flex_col().gap_2().child(first).child(second).child(third)
         } else {
             // Less padding, so ">_" fits on one line in the narrow sidebar.
             div()
@@ -2789,6 +2815,7 @@ impl AiConsole {
                 .child(toggle)
                 .child(new_chat)
                 .child(new_terminal.px_1())
+                .child(new_browser.px_1())
         };
 
         let width = if open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
@@ -2953,6 +2980,9 @@ impl AiConsole {
         let boxes: Vec<_> = drawn
             .iter()
             .filter_map(|&(id, place)| {
+                if let Some(browser) = self.web.get(id) {
+                    return Some(self.browser_box(browser, place, cx));
+                }
                 let chat = self.chats.iter().find(|chat| chat.id == id)?;
                 Some(self.chat_box(chat, place, cx))
             })
@@ -3360,6 +3390,11 @@ impl Render for AiConsole {
             }
         }
 
+        // Pages show only in panes drawn now, when nothing is drawn over them (see 15).
+        let covered = self.notes_open || self.picking.is_some();
+        let shown: Vec<u64> = drawn.iter().map(|&(id, _)| id).filter(|_| !covered).collect();
+        self.web.before_draw(window, &shown, self.focused);
+
         // The right side: a picker while setting up a chat, else the workspace's panes.
         let right: AnyElement = match &self.picking {
             Some(Picking::Folder(folders)) => self.folder_picker(folders, cx).into_any_element(),
@@ -3383,7 +3418,6 @@ impl Render for AiConsole {
             .overflow_y_scroll()
             .flex_1()
             .h_full()
-            .bg(rgb(BACKGROUND))
             .font_family(FONT)
             .text_size(px(FONT_SIZE))
             .text_color(rgb(TEXT))
@@ -3398,10 +3432,12 @@ impl Render for AiConsole {
             .children(problem)
             .child(right);
 
+        // The background goes under everything, around the pages (see 15).
         div()
             .relative()
             .flex()
             .size_full()
+            .child(self.web.background())
             .child(self.sidebar(cx))
             .child(panel)
             .children(self.notes_open.then(|| self.notes_panel(cx)))
