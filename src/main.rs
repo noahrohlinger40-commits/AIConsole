@@ -115,9 +115,11 @@ impl Status {
     /// Enter or an answer's number answers a "Needs you" question, so the chat gets back
     /// to work. Arrows and typing a note only move around in the question.
     /// Codex has no hook for a new message, so its Enter means it starts working.
+    /// A program that ended can't start again, so no key changes Ended.
     fn after_key(self, key: &str, codex: bool) -> Status {
         let answers = key == "enter" || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit());
         match (self, key) {
+            (Status::Ended, _) => Status::Ended,
             (Status::Working | Status::NeedsYou, "escape" | "ctrl-c") => Status::Ready,
             (Status::NeedsYou, _) if answers => Status::Working,
             (_, "enter") if codex => Status::Working,
@@ -2249,6 +2251,9 @@ mod tests {
         assert_eq!(Status::Done.after_key("enter", false), Status::Done);
         assert_eq!(Status::Done.after_key("enter", true), Status::Working);
         assert_eq!(Status::Ready.after_key("a", true), Status::Ready);
+
+        // A program that ended stays ended, even when Enter goes to its box.
+        assert_eq!(Status::Ended.after_key("enter", true), Status::Ended);
     }
 
     #[test]
