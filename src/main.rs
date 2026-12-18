@@ -153,7 +153,8 @@ fn chat_row(chat: &LiveChat, focused: bool) -> Div {
         .bg(rgb(row_background(focused)))
         .text_color(rgb(0xe6edf3))
         .child(chat.name.clone())
-        .child(status);
+        .child(status)
+        .children(row_details(&chat.info));
 
     // The last thing Claude said comes from the hooks, two lines at most.
     if chat.last.is_empty() {
@@ -466,6 +467,8 @@ struct Hidden {
     writer: Box<dyn Write + Send>,
     /// Ends the program when its chat is closed.
     killer: Box<dyn ChildKiller + Send + Sync>,
+    /// The program's process id, for finding the servers it started (see 12b).
+    pid: Option<u32>,
 }
 
 /// What the doorbell carries.
@@ -539,6 +542,7 @@ fn start_hidden_terminal(
         .map_err(|err| format!("Could not start {name} in {}: {err}", folder.display()))?;
     drop(pair.slave);
     let killer = program.clone_killer();
+    let pid = program.process_id();
 
     let mut reader = pair
         .master
@@ -582,6 +586,7 @@ fn start_hidden_terminal(
         pty: pair.master,
         writer,
         killer,
+        pid,
     };
     Ok((hidden, output))
 }
@@ -991,6 +996,8 @@ struct LiveChat {
     /// The cell the mouse went down on, while the button is held.
     pressed: Option<(usize, usize)>,
     selection: Option<Selection>,
+    /// The folder, git branch and ports its sidebar row shows (see 12b).
+    info: RowInfo,
 }
 
 impl LiveChat {
@@ -1009,6 +1016,8 @@ impl LiveChat {
             ..TerminalOptions::default()
         };
         let terminal = Terminal::new(size).expect("could not start Ghostty's engine");
+
+        let info = RowInfo::new(hidden.pid);
 
         Self {
             id,
@@ -1032,6 +1041,7 @@ impl LiveChat {
             screen_at: Rc::default(),
             pressed: None,
             selection: None,
+            info,
         }
     }
 
@@ -1042,8 +1052,17 @@ impl LiveChat {
         // Some programs ask the terminal questions ("where is the cursor?") and wait for
         // the answer, so Ghostty's replies go straight back to the program.
         for event in self.terminal.events() {
-            if let Event::PtyWrite(reply) = event {
-                let _ = self.hidden.writer.write_all(&reply);
+            match event {
+                Event::PtyWrite(reply) => {
+                    let _ = self.hidden.writer.write_all(&reply);
+                }
+                // A prompt that sends OSC 7 tells us where the chat is now.
+                Event::PwdChanged(uri) => {
+                    if let Some(folder) = osc7_folder(&uri) {
+                        self.info.folder = folder;
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -1466,6 +1485,7 @@ impl AiConsole {
         })
         .detach();
 
+        console.watch_details(cx);
         console.check_tools(true, cx);
         console
     }
@@ -1498,6 +1518,45 @@ impl AiConsole {
             _ => return,
         };
         live.toast = show_toast(&title, &live.last, chat, self.clicked.clone()).ok();
+    }
+
+    /// One background task for every chat: every few seconds, look up each live chat's git
+    /// branch and listening ports off the window thread, then update the rows that changed.
+    fn watch_details(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                // Chats that ended need no more looking.
+                let Ok(targets) = this.update(cx, |console, _| {
+                    let live = console.chats.iter().filter(|chat| chat.status != Status::Ended);
+                    live.map(|chat| (chat.id, chat.info.pid, chat.info.folder.clone()))
+                        .collect::<Vec<_>>()
+                }) else {
+                    return;
+                };
+
+                let found = cx
+                    .background_executor()
+                    .spawn(async move { look_up_details(targets) })
+                    .await;
+
+                let _ = this.update(cx, |console, cx| {
+                    let mut changed = false;
+                    for (id, git, ports) in found {
+                        let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id)
+                        else {
+                            continue;
+                        };
+                        changed |= chat.info.set(git, ports);
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+
+                cx.background_executor().timer(DETAILS_EVERY).await;
+            }
+        })
+        .detach();
     }
 
     /// Ask every tool whether it is signed in, off the window thread. On the check at
@@ -1631,7 +1690,9 @@ impl AiConsole {
             }
         };
 
-        self.chats.push(LiveChat::new(id, name, model, tool, hidden));
+        let mut chat = LiveChat::new(id, name, model, tool, hidden);
+        chat.info.folder = folder.to_path_buf();
+        self.chats.push(chat);
         self.focused = Some(id);
         self.problem = None;
 
@@ -2310,6 +2371,270 @@ fn main() {
     });
 }
 
+// 12b. Row details: folder, git branch and listening ports
+
+/// How often the details are looked up again.
+const DETAILS_EVERY: Duration = Duration::from_secs(3);
+
+/// What a chat's sidebar row shows under its name, besides its status.
+#[derive(Default)]
+struct RowInfo {
+    /// The program's process id. Its children count too.
+    pid: Option<u32>,
+    /// Starts as the chat's folder, and follows OSC 7 if a shell sends it.
+    folder: PathBuf,
+    /// None when the folder isn't a git repo or git isn't installed.
+    branch: Option<String>,
+    dirty: bool,
+    ports: Vec<u16>,
+}
+
+impl RowInfo {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid, ..Self::default() }
+    }
+
+    /// Take a fresh look-up. True when the row would look different.
+    fn set(&mut self, git: Option<(String, bool)>, ports: Vec<u16>) -> bool {
+        let (branch, dirty) = match git {
+            Some((branch, dirty)) => (Some(branch), dirty),
+            None => (None, false),
+        };
+        let same = self.branch == branch && self.dirty == dirty && self.ports == ports;
+        self.branch = branch;
+        self.dirty = dirty;
+        self.ports = ports;
+        !same
+    }
+}
+
+/// The compact muted line under a chat's name: "folder  branch*  :3000 :5173".
+/// Long text is cut with an ellipsis. None when there is nothing to show.
+fn row_details(info: &RowInfo) -> Option<Div> {
+    let mut parts = Vec::new();
+
+    if !info.folder.as_os_str().is_empty() {
+        parts.push(folder_name(&info.folder));
+    }
+    if let Some(branch) = &info.branch {
+        parts.push(format!("{branch}{}", if info.dirty { "*" } else { "" }));
+    }
+    if !info.ports.is_empty() {
+        let ports: Vec<String> = info.ports.iter().map(|port| format!(":{port}")).collect();
+        parts.push(ports.join(" "));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+
+    let line = div()
+        .text_xs()
+        .text_color(rgb(0x6e7681))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .child(parts.join("  "));
+    Some(line)
+}
+
+/// One chat's look-up: its id, its git state, its ports.
+type Found = (u64, Option<(String, bool)>, Vec<u16>);
+
+/// Look up the git state and the listening ports of every chat, in one pass.
+fn look_up_details(targets: Vec<(u64, Option<u32>, PathBuf)>) -> Vec<Found> {
+    let family = process_pairs();
+    let listening = listening_ports();
+
+    let mut found = Vec::new();
+    for (id, pid, folder) in targets {
+        let git = git_state(&folder);
+        let ports = pid.map_or_else(Vec::new, |pid| ports_of(pid, &family, &listening));
+        found.push((id, git, ports));
+    }
+    found
+}
+
+/// The branch and whether anything is uncommitted, for a folder. None when git is missing
+/// or the folder isn't a repo. The window must never flash, so git runs with no console.
+fn git_state(folder: &Path) -> Option<(String, bool)> {
+    use std::os::windows::process::CommandExt;
+
+    let output = std::process::Command::new("git")
+        .args(["--no-optional-locks", "-C"])
+        .arg(folder)
+        .args(["status", "--porcelain=v2", "--branch"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    parse_git_status(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Read `git status --porcelain=v2 --branch`. A detached head shows its short commit.
+fn parse_git_status(text: &str) -> Option<(String, bool)> {
+    let mut head = None;
+    let mut oid = "";
+    let mut dirty = false;
+
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("# branch.head ") {
+            head = Some(name);
+        } else if let Some(id) = line.strip_prefix("# branch.oid ") {
+            oid = id;
+        } else if !line.starts_with('#') && !line.is_empty() {
+            dirty = true;
+        }
+    }
+
+    let branch = match head? {
+        "(detached)" => oid.chars().take(7).collect(),
+        name => name.to_string(),
+    };
+    Some((branch, dirty))
+}
+
+/// The folder in an OSC 7 report (`file://host/C:/Users/me/My%20Folder`).
+fn osc7_folder(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path = &rest[rest.find('/')?..];
+
+    // Undo %20 and the like.
+    let bytes = path.as_bytes();
+    let mut raw = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        match (bytes[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(byte)) => {
+                raw.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                raw.push(byte);
+                i += 1;
+            }
+        }
+    }
+
+    // "/C:/Users" is C:\Users on Windows.
+    let text = String::from_utf8(raw).ok()?;
+    let text = text.strip_prefix('/').filter(|t| t.as_bytes().get(1) == Some(&b':'));
+    let text = text?.replace('/', "\\");
+    Some(PathBuf::from(text))
+}
+
+/// Every running process as (id, parent id), from one snapshot.
+fn process_pairs() -> Vec<(u32, u32)> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut pairs = Vec::new();
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return pairs;
+    };
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+
+    let _ = unsafe { CloseHandle(snapshot) };
+    pairs
+}
+
+/// The process and everything it started, children and grandchildren and so on.
+fn with_descendants(root: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
+    let mut found = vec![root];
+    let mut next = 0;
+
+    // Each new process is a parent to look for. A process can't be its own parent.
+    while next < found.len() {
+        let parent = found[next];
+        next += 1;
+        for &(pid, its_parent) in pairs {
+            if its_parent == parent && pid != parent && !found.contains(&pid) {
+                found.push(pid);
+            }
+        }
+    }
+    found
+}
+
+/// Every TCP port in the LISTEN state, with the process id that owns it.
+fn listening_ports() -> Vec<(u32, u16)> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let mut found = Vec::new();
+
+    for family in [AF_INET.0 as u32, AF_INET6.0 as u32] {
+        // The first call says how big the table is; it can grow before the second.
+        let mut size = 0u32;
+        let mut buf = Vec::new();
+        for _ in 0..4 {
+            buf.resize(size as usize, 0u8);
+            let pointer = (!buf.is_empty()).then(|| buf.as_mut_ptr().cast());
+            let error = unsafe {
+                GetExtendedTcpTable(pointer, &mut size, false, family, TCP_TABLE_OWNER_PID_LISTENER, 0)
+            };
+            if error == 0 {
+                break;
+            }
+            buf.clear();
+        }
+        if buf.len() < 4 {
+            continue;
+        }
+
+        // A count, then that many rows. The port sits in the low 16 bits, bytes swapped.
+        let count = u32::from_ne_bytes(buf[..4].try_into().unwrap_or_default()) as usize;
+        let rows = &buf[4..];
+        let port_of = |port: u32| u16::from_be(port as u16);
+
+        for i in 0..count {
+            if family == AF_INET.0 as u32 {
+                let size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                let Some(bytes) = rows.get(i * size..(i + 1) * size) else { break };
+                let row: MIB_TCPROW_OWNER_PID = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+                found.push((row.dwOwningPid, port_of(row.dwLocalPort)));
+            } else {
+                let size = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+                let Some(bytes) = rows.get(i * size..(i + 1) * size) else { break };
+                let row: MIB_TCP6ROW_OWNER_PID = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+                found.push((row.dwOwningPid, port_of(row.dwLocalPort)));
+            }
+        }
+    }
+    found
+}
+
+/// The listening ports of a process and its children, lowest first, each once.
+fn ports_of(root: u32, pairs: &[(u32, u32)], listening: &[(u32, u16)]) -> Vec<u16> {
+    let family = with_descendants(root, pairs);
+    let mut ports: Vec<u16> = listening
+        .iter()
+        .filter(|(pid, _)| family.contains(pid))
+        .map(|&(_, port)| port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 // 13. Tests
 
 #[cfg(test)]
@@ -2821,5 +3146,62 @@ mod tests {
         let notify = "[notify=['C:/Program Files/My App/aiconsole.exe','notify']]";
         assert!(text.contains(notify), "{text}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_status_gives_branch_and_dirty() {
+        let clean = "# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n";
+        assert_eq!(parse_git_status(clean), Some(("main".into(), false)));
+
+        let dirty = "# branch.oid abc\n# branch.head dev\n1 .M N... 100644 100644 100644 a b src/x.rs\n";
+        assert_eq!(parse_git_status(dirty), Some(("dev".into(), true)));
+
+        let untracked = "# branch.oid abc\n# branch.head main\n? new.txt\n";
+        assert_eq!(parse_git_status(untracked), Some(("main".into(), true)));
+
+        let detached = "# branch.oid 0123456789abcdef\n# branch.head (detached)\n";
+        assert_eq!(parse_git_status(detached), Some(("0123456".into(), false)));
+
+        assert_eq!(parse_git_status(""), None);
+    }
+
+    #[test]
+    fn git_state_of_a_real_folder_and_a_plain_one() {
+        let plain = std::env::temp_dir().join(format!("aic-plain-{}", std::process::id()));
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(git_state(&plain), None);
+        std::fs::remove_dir_all(&plain).unwrap();
+
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(git_state(here).is_some());
+    }
+
+    #[test]
+    fn osc7_gives_a_windows_folder() {
+        assert_eq!(
+            osc7_folder("file://PC/C:/Users/me/My%20Folder"),
+            Some(PathBuf::from("C:\\Users\\me\\My Folder"))
+        );
+        assert_eq!(osc7_folder("file:///D:/x"), Some(PathBuf::from("D:\\x")));
+        assert_eq!(osc7_folder("https://example.com/C:/x"), None);
+        assert_eq!(osc7_folder("file://host/home/me"), None);
+    }
+
+    #[test]
+    fn descendants_follow_children_of_children() {
+        let pairs = [(2, 1), (3, 2), (4, 3), (5, 9), (6, 6)];
+        let mut family = with_descendants(1, &pairs);
+        family.sort_unstable();
+        assert_eq!(family, vec![1, 2, 3, 4]);
+        assert_eq!(with_descendants(6, &pairs), vec![6]);
+    }
+
+    #[test]
+    fn a_listener_in_this_process_is_found() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let found = ports_of(std::process::id(), &process_pairs(), &listening_ports());
+        assert!(found.contains(&port), "{port} not in {found:?}");
     }
 }
