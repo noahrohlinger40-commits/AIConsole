@@ -859,6 +859,18 @@ fn key_bytes(encoder: &mut Encoder, terminal: &Terminal, keystroke: &Keystroke) 
 
     // gpui on Windows gives the space bar no text, so it is filled in here.
     // Ctrl+Space keeps no text, so Ghostty sends its own control byte.
+    // Ghostty sends nothing for these Ctrl keys, so they get their control byte here:
+    // Ctrl+[ is Escape, Ctrl+Shift+2 is Ctrl+@ (zero), Ctrl+- is the undo byte.
+    if keystroke.modifiers.control && !keystroke.modifiers.alt {
+        let shift = keystroke.modifiers.shift;
+        match (keystroke.key.as_str(), shift) {
+            ("[", false) => return vec![0x1b],
+            ("2", true) => return vec![0],
+            ("-", _) => return vec![0x1f],
+            _ => {}
+        }
+    }
+
     let text = match keystroke.key.as_str() {
         "space" if !keystroke.modifiers.control => Some(" ".to_string()),
         _ => keystroke.key_char.clone(),
@@ -889,9 +901,27 @@ fn ghostty_key(name: &str) -> Key {
         let code = match c {
             'a'..='z' => Key::A as i32 + (c as i32 - 'a' as i32),
             '0'..='9' => Key::Digit0 as i32 + (c as i32 - '0' as i32),
+            '`' => Key::Backquote as i32,
+            '\\' => Key::Backslash as i32,
+            '[' => Key::BracketLeft as i32,
+            ']' => Key::BracketRight as i32,
+            ',' => Key::Comma as i32,
+            '=' => Key::Equal as i32,
+            '-' => Key::Minus as i32,
+            '.' => Key::Period as i32,
+            '\'' => Key::Quote as i32,
+            ';' => Key::Semicolon as i32,
+            '/' => Key::Slash as i32,
             _ => return Key::Unidentified,
         };
         return Key::try_from(code).unwrap_or(Key::Unidentified);
+    }
+
+    // F1 to F12 are in a row in Ghostty's list.
+    if let Some(number) = name.strip_prefix('f').and_then(|n| n.parse::<i32>().ok())
+        && (1..=12).contains(&number)
+    {
+        return Key::try_from(Key::F1 as i32 + number - 1).unwrap_or(Key::Unidentified);
     }
 
     match name {
@@ -2415,6 +2445,36 @@ mod tests {
             b"\x03"
         );
         assert_eq!(key_bytes(&mut encoder, &terminal, &press("up")), b"\x1b[A");
+    }
+
+
+    #[test]
+    fn every_used_key_has_its_bytes() {
+        let terminal = Terminal::new(TerminalOptions::default()).unwrap();
+        let mut encoder = Encoder::new().unwrap();
+        let mut bytes = |text: &str| {
+            let keystroke = Keystroke::parse(text).unwrap();
+            key_bytes(&mut encoder, &terminal, &keystroke)
+        };
+
+        // Function keys, as Windows Terminal sends them.
+        assert_eq!(bytes("f1"), b"\x1bOP");
+        assert_eq!(bytes("f5"), b"\x1b[15~");
+        assert_eq!(bytes("f12"), b"\x1b[24~");
+
+        // Ctrl with punctuation.
+        assert_eq!(bytes("ctrl-["), b"\x1b");
+        assert_eq!(bytes("ctrl-]"), b"\x1d");
+        assert_eq!(bytes("ctrl-\\"), b"\x1c");
+        assert_eq!(bytes("ctrl-/"), b"\x1f");
+        assert_eq!(bytes("ctrl-shift-2"), b"\0");
+
+        // Keys Claude Code leans on.
+        assert_eq!(bytes("shift-tab"), b"\x1b[Z");
+        assert_eq!(bytes("alt-enter"), b"\x1b\r");
+        assert_eq!(bytes("ctrl-j"), b"\n");
+        assert_eq!(bytes("alt-v"), b"\x1bv");
+        assert_eq!(bytes("ctrl-up"), b"\x1b[1;5A");
     }
 
     #[test]
