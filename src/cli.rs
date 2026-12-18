@@ -20,7 +20,7 @@ use gpui::{Context, Div, Keystroke, div, prelude::*, px, relative, rgb};
 use serde_json::{Value, json};
 
 use super::{
-    AiConsole, CLAUDE, CODEX, MAX_CHATS, Node, Status, TOOLS, Tool, chat_command,
+    AiConsole, CLAUDE, CODEX, Dir, MAX_CHATS, Node, Status, TOOLS, Tool, chat_command,
     settings_folder, shell_command, short,
 };
 
@@ -262,6 +262,11 @@ impl AiConsole {
                 Ok(json!({}))
             }
 
+            // Tabs and equal splits (see 14.1b).
+            "surface.list" | "pane.surfaces" | "surface.new" | "surface.rename"
+            | "surface.move" | "surface.reorder" | "surface.drag_to_split"
+            | "workspace.equalize" => self.surface_call(method, params, cx),
+
             _ => self.cmux_method(method, params, cx),
         }
     }
@@ -286,12 +291,11 @@ impl AiConsole {
         let chats = self.chats.iter().map(|chat| {
             json!({
                 "id": chat.id,
-                "name": chat.name.as_ref(),
+                "name": chat.label().as_ref(),
                 "folder": chat.info.folder.display().to_string(),
                 "status": chat.status.label(),
                 "focused": self.focused == Some(chat.id),
-                "workspace": self.workspaces.iter().find(|w| w.panes().contains(&chat.id))
-                    .map(|workspace| workspace.id),
+                "workspace": self.workspace_of(chat.id).map(|index| self.workspaces[index].id),
             })
         });
         Value::Array(chats.collect())
@@ -302,7 +306,7 @@ impl AiConsole {
     }
 
     /// A new chat in the workspace on screen: a model starts Claude or Codex, a command
-    /// starts that program, and neither starts a plain terminal, as Ctrl+Shift+T does
+    /// starts that program, and neither starts a plain terminal, as + Terminal does
     /// (where a typed `claude` goes through the shim).
     fn chat_new(&mut self, params: &Value, cx: &mut Context<Self>) -> Result<Value, String> {
         let folder = PathBuf::from(text_param(params, "folder")?);
@@ -342,6 +346,156 @@ impl AiConsole {
             return Err(why.unwrap_or_else(|| "could not start the chat".into()));
         }
         Ok(json!({ "chat": id }))
+    }
+}
+
+// 14.1b Tabs (cmux's surfaces)
+//
+// A surface is a tab in a pane (see 8d), named by its chat's id, so the chat methods
+// (focus, close, send, read-screen, flash, the sidebar) take a surface, and normalize turns
+// cmux's surface.focus and the like into them. A pane is named by any tab in it, and is
+// listed by the tab it shows. Left off, the surface is the tab that has the keys.
+
+/// A parameter that was given and isn't null.
+fn given<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
+    params.get(name).filter(|value| !value.is_null())
+}
+
+impl AiConsole {
+    fn surface_call(
+        &mut self,
+        method: &str,
+        params: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        match method {
+            "surface.list" => {
+                let index = self.workspace_at(params)?;
+                Ok(self.surface_rows(self.workspaces[index].chats()))
+            }
+
+            "pane.surfaces" => {
+                let (index, pane) = self.place_of(self.pane_param(params)?)?;
+                Ok(self.surface_rows(self.workspaces[index].tabs_of(pane)))
+            }
+
+            // A plain terminal as a new tab, like Ctrl+Shift+T in that pane.
+            "surface.new" => {
+                let pane = self.pane_param(params)?;
+                self.focus_chat(pane);
+                let made = self.new_tab(cx);
+                Ok(json!({ "surface": self.started(made)? }))
+            }
+
+            // An empty title gives the tab back its terminal's title.
+            "surface.rename" => {
+                let id = self.surface_param(params, "chat")?;
+                let title = text_param(params, "title")?;
+                self.rename_tab(id, title.trim());
+                Ok(json!({}))
+            }
+
+            "surface.move" => {
+                let id = self.surface_param(params, "chat")?;
+                let pane = self.surface_param(params, "pane")?;
+                let before = match given(params, "before") {
+                    Some(_) => Some(number_param(params, "before")?),
+                    None => None,
+                };
+                let (index, _) = self.place_of(id)?;
+                if !self.workspaces[index].move_tab(id, pane, before) {
+                    return Err("it can't move there".into());
+                }
+                self.focus_chat(id);
+                Ok(json!({}))
+            }
+
+            "surface.reorder" => {
+                let id = self.surface_param(params, "chat")?;
+                let to = usize::try_from(number_param(params, "index")?).unwrap_or(usize::MAX);
+                let (index, _) = self.place_of(id)?;
+                if !self.workspaces[index].reorder_tab(id, to) {
+                    return Err("its pane has no other tabs".into());
+                }
+                Ok(json!({}))
+            }
+
+            // Move a tab out into a new pane beside `pane` (its own pane when left off).
+            "surface.drag_to_split" => {
+                let id = self.surface_param(params, "chat")?;
+                let pane = match given(params, "pane") {
+                    Some(_) => self.surface_param(params, "pane")?,
+                    None => id,
+                };
+                let dir = direction_named(text_param(params, "direction")?)?;
+                let (index, _) = self.place_of(id)?;
+                if !self.workspaces[index].split_tab(id, pane, dir) {
+                    return Err("it can't split off there".into());
+                }
+                self.focus_chat(id);
+                Ok(json!({}))
+            }
+
+            "workspace.equalize" => {
+                let index = self.workspace_at(params)?;
+                self.workspaces[index].equalize();
+                Ok(json!({}))
+            }
+
+            _ => Err(format!("unknown method: {method}")),
+        }
+    }
+
+    /// The surface a parameter names, or the one that has the keys when it is left off.
+    fn surface_param(&self, params: &Value, name: &str) -> Result<u64, String> {
+        let id = match given(params, name) {
+            Some(_) => number_param(params, name)?,
+            None => self.focused.ok_or("no surface has the keys")?,
+        };
+        self.place_of(id).map(|_| id)
+    }
+
+    /// The pane a request names by any of its tabs: `pane`, else `chat`, else the one that
+    /// has the keys.
+    fn pane_param(&self, params: &Value) -> Result<u64, String> {
+        let name = if given(params, "pane").is_some() { "pane" } else { "chat" };
+        self.surface_param(params, name)
+    }
+
+    /// The workspace (by its place in the list) and the pane (by its shown tab) of a surface.
+    fn place_of(&self, id: u64) -> Result<(usize, u64), String> {
+        self.workspaces
+            .iter()
+            .enumerate()
+            .find_map(|(index, workspace)| Some((index, workspace.shown_of(id)?)))
+            .ok_or_else(|| format!("no surface {id}"))
+    }
+
+    /// The id of a terminal a request opened, or why it didn't open.
+    fn started(&self, made: Option<u64>) -> Result<u64, String> {
+        let why = self.problem.as_ref().map(ToString::to_string);
+        made.ok_or_else(|| why.unwrap_or_else(|| "could not start the terminal".into()))
+    }
+
+    /// One row per surface: its id, name, pane, place among the pane's tabs, and state.
+    fn surface_rows(&self, ids: Vec<u64>) -> Value {
+        let rows = ids.into_iter().filter_map(|id| {
+            let chat = self.chats.iter().find(|chat| chat.id == id)?;
+            let (index, pane) = self.place_of(id).ok()?;
+            let tabs = self.workspaces[index].tabs_of(id);
+
+            Some(json!({
+                "id": id,
+                "title": chat.label().as_ref(),
+                "workspace": self.workspaces[index].id,
+                "pane": pane,
+                "index": tabs.iter().position(|&tab| tab == id),
+                "shown": pane == id,
+                "focused": self.focused == Some(id),
+                "unread": chat.unread,
+            }))
+        });
+        Value::Array(rows.collect())
     }
 }
 
@@ -409,18 +563,25 @@ fn connect(port: u16) -> std::io::Result<TcpStream> {
 const HELP: &[(&str, &str, &str)] = &[
     ("ping", "", "check that the app answers"),
     ("capabilities", "", "list the methods the app understands"),
-    ("identify", "", "say which workspace and pane this is, and which has the keys"),
-    ("tree", "", "show every workspace with its split layout and panes"),
-    ("list", "", "list every pane"),
-    ("list-panels", "", "same as list"),
-    ("list-panes", "[--workspace N]", "list the panes of a workspace"),
+    ("identify", "", "say which workspace, pane and tab this is, and which has the keys"),
+    ("tree", "", "show every workspace with its split layout, panes and tabs"),
+    ("list", "", "list every tab of every workspace"),
+    ("list-panels", "[--workspace N]", "list the tabs (surfaces) of a workspace"),
+    ("list-panes", "[--workspace N]", "list the panes of a workspace, with their tabs"),
+    ("list-pane-surfaces", "[--pane N]", "list the tabs of a pane"),
     ("new", "[--folder F] [--model M] [--command C]", "start a pane"),
     ("new-split", "left|right|up|down [--command C]", "split this pane and start a terminal"),
-    ("focus", "[N]", "give a pane the keys"),
+    ("new-surface", "[--pane N]", "open a terminal as a new tab in a pane"),
+    ("focus", "[N]", "show a tab and give it the keys"),
     ("focus-pane", "[N]", "same as focus"),
     ("focus-panel", "[N]", "same as focus"),
-    ("close", "[--chat N]", "close a pane"),
+    ("close", "[--chat N]", "close a tab; its pane's last tab closes the pane"),
     ("close-surface", "[--chat N]", "same as close"),
+    ("rename-tab", "TITLE [--surface N]", "name a tab; no title gives back its own"),
+    ("move-surface", "--pane N [--before N] [--surface N]", "move a tab into another pane"),
+    ("reorder-surface", "--index N [--surface N]", "move a tab to a place in its pane"),
+    ("drag-surface-to-split", "left|right|up|down [--pane N]", "move a tab out to a new pane"),
+    ("equalize-splits", "[--workspace N]", "give every pane the same room"),
     ("send", "[--paste] TEXT", "type text into a pane"),
     ("paste", "TEXT", "paste text into a pane"),
     ("send-key", "KEY", "press a key in a pane, like enter or ctrl+c"),
@@ -569,13 +730,25 @@ pub fn build_call(
             .ok_or("which workspace? use --workspace N")
     };
     let rest_words = || words.iter().skip(1).copied().collect::<Vec<_>>().join(" ");
+    let word = || words.first().map(|word| json!(word));
+    // A tab a tab command moves: named by --chat, --surface or --panel, as --pane says
+    // where it goes.
+    let surface = || {
+        ["chat", "surface", "panel"]
+            .iter()
+            .find_map(|name| flag(name))
+            .or_else(|| chat.map(|chat| json!(chat)))
+    };
 
     let (method, params) = match command.as_str() {
         "ping" => ("system.ping", json!({})),
         "capabilities" => ("system.capabilities", json!({})),
         "identify" => ("system.identify", json!({ "chat": own() })),
         "tree" => ("system.tree", json!({ "chat": own() })),
-        "list" | "list-panels" => ("chat.list", json!({})),
+        "list" => ("chat.list", json!({})),
+        "list-panels" => {
+            ("surface.list", json!({ "workspace": flag("workspace"), "chat": own() }))
+        }
         "list-panes" => ("pane.list", json!({ "workspace": flag("workspace"), "chat": own() })),
         "new" => {
             let folder = flag("folder").unwrap_or_else(|| json!(folder));
@@ -669,6 +842,35 @@ pub fn build_call(
             let params = json!({ "workspace": flag("workspace"), "chat": own(), "name": name });
             ("workspace.rename", params)
         }
+
+        // Tabs (cmux's surfaces). A surface left off is the pane's own, else the app takes
+        // the one that has the keys. A plain word fills the one value a command needs.
+        "list-pane-surfaces" => ("pane.surfaces", json!({ "pane": flag("pane"), "chat": own() })),
+        "new-surface" => ("surface.new", json!({ "pane": flag("pane"), "chat": own() })),
+        "rename-tab" => {
+            let title = flag("title").unwrap_or_else(|| json!(said));
+            ("surface.rename", json!({ "chat": surface(), "title": title }))
+        }
+        "move-surface" => {
+            let pane = flag("pane").or_else(word).ok_or("which pane? use --pane N")?;
+            let params = json!({ "chat": surface(), "pane": pane, "before": flag("before") });
+            ("surface.move", params)
+        }
+        "reorder-surface" => {
+            let index = flag("index").or_else(word).ok_or("which place? use --index N")?;
+            ("surface.reorder", json!({ "chat": surface(), "index": index }))
+        }
+        "drag-surface-to-split" => {
+            let direction = words.first().copied().unwrap_or_default();
+            direction_named(direction)?;
+            let params = json!({
+                "chat": surface(), "pane": flag("pane"), "direction": direction,
+            });
+            ("surface.drag_to_split", params)
+        }
+        "equalize-splits" => {
+            ("workspace.equalize", json!({ "workspace": flag("workspace"), "chat": own() }))
+        }
         other => return Err(format!("unknown command: {other}")),
     };
     Ok((method, compact(params), want_json))
@@ -689,12 +891,36 @@ pub fn render(method: &str, result: &Value) -> String {
                     let field = |name: &str| chat[name].as_str().unwrap_or_default().to_string();
                     let id = &chat["id"];
                     let (name, status, folder) = (field("name"), field("status"), field("folder"));
-                    format!("{mark} {id}  {name}  {status}  {folder}")
+                    let line = format!("{mark} {id}  {name}  {status}  {folder}");
+
+                    let tabs = chat["tabs"].as_array().map(Vec::as_slice).unwrap_or_default();
+                    if tabs.len() < 2 {
+                        return line;
+                    }
+                    let tabs: Vec<String> = tabs.iter().map(ToString::to_string).collect();
+                    format!("{line}  tabs {}", tabs.join(","))
                 })
                 .collect();
             lines.join("\n")
         }
         "workspace.new" => format!("workspace {}", result["workspace"]),
+        "surface.new" => format!("surface {}", result["surface"]),
+        "surface.list" | "pane.surfaces" => {
+            let rows = result.as_array().map(Vec::as_slice).unwrap_or_default();
+            let lines: Vec<String> = rows
+                .iter()
+                .map(|tab| {
+                    let mark = if tab["focused"] == true { "*" } else { " " };
+                    let title = tab["title"].as_str().unwrap_or_default();
+                    let place = tab["index"].as_u64().unwrap_or_default() + 1;
+                    let hidden = if tab["shown"] == true { "" } else { " (hidden)" };
+                    let (id, pane, unread) = (&tab["id"], &tab["pane"], &tab["unread"]);
+                    let tab = format!("tab {place}{hidden}");
+                    format!("{mark} {id}  {title}  pane {pane}  {tab}  {unread} unread")
+                })
+                .collect();
+            lines.join("\n")
+        }
         "workspace.list" => {
             workspace_lines(result.as_array().map(Vec::as_slice).unwrap_or_default())
         }
@@ -703,7 +929,10 @@ pub fn render(method: &str, result: &Value) -> String {
         "system.identify" => {
             let place = |who: &Value| match who.is_null() {
                 true => "none".to_string(),
-                false => format!("workspace {}  pane {}", who["workspace"], who["surface"]),
+                false => format!(
+                    "workspace {}  pane {}  surface {}",
+                    who["workspace"], who["pane"], who["surface"]
+                ),
             };
             format!("focused  {}\ncaller   {}", place(&result["focused"]), place(&result["caller"]))
         }
@@ -769,11 +998,25 @@ fn tree_node(node: &Value, panes: &[Value], caller: &Value, depth: usize, out: &
 
     if let Some(id) = node.get("pane") {
         let pane = panes.iter().find(|pane| pane["id"] == *id).unwrap_or(&Value::Null);
-        let focus = if pane["focused"] == true { " [focused]" } else { "" };
-        let here = if caller["surface"] == *id { " <- you" } else { "" };
-        let name = pane["name"].as_str().unwrap_or_default();
-        let status = pane["status"].as_str().unwrap_or_default();
-        out.push(format!("{pad}pane {id}  {name}  {status}{focus}{here}"));
+        let words = |tab: &Value| {
+            let focus = if tab["focused"] == true { " [focused]" } else { "" };
+            let here = if caller["surface"] == tab["id"] { " <- you" } else { "" };
+            let name = tab["name"].as_str().unwrap_or_default();
+            let status = tab["status"].as_str().unwrap_or_default();
+            format!("{name}  {status}{focus}{here}")
+        };
+
+        // A pane with more than one tab gets a line for each, the shown one marked.
+        let tabs = pane["tabs"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if tabs.len() < 2 {
+            out.push(format!("{pad}pane {id}  {}", words(pane)));
+            return;
+        }
+        out.push(format!("{pad}pane {id}  {} tabs", tabs.len()));
+        for tab in tabs {
+            let shown = if tab["id"] == *id { " [shown]" } else { "" };
+            out.push(format!("{pad}  tab {}  {}{shown}", tab["id"], words(tab)));
+        }
     } else if node.get("split").is_some() {
         out.push(format!("{pad}split {}", node["split"].as_str().unwrap_or_default()));
         tree_node(&node["first"], panes, caller, depth + 1, out);
@@ -1018,6 +1261,9 @@ const METHODS: &[&str] = &[
     "chat.list", "chat.new", "chat.focus", "chat.close", "chat.send_text", "chat.paste",
     "chat.send_key", "chat.read_screen", "status.set",
     "pane.list", "pane.focus", "pane.close", "pane.split", "pane.trigger_flash",
+    "pane.surfaces", "surface.list", "surface.focus", "surface.new", "surface.close",
+    "surface.rename", "surface.move", "surface.reorder", "surface.split",
+    "surface.drag_to_split", "surface.send_text", "surface.send_key", "workspace.equalize",
     "notify", "notification.create", "notification.list", "notification.clear",
     "notification.mark_read", "notification.jump_to_unread",
     "sidebar.set_status", "sidebar.clear_status", "sidebar.list_status",
@@ -1028,18 +1274,26 @@ const METHODS: &[&str] = &[
 ];
 
 /// cmux's names for a method or a param, as ours: `workspace.create` is `workspace.new`,
-/// and `workspace_id` or `surface_id` in params name the workspace or the pane.
+/// and `workspace_id` or `surface_id` in params name the workspace or the tab (`chat`).
 fn normalize(method: &str, params: &Value) -> (String, Value) {
     let method = match method {
         "workspace.create" => "workspace.new",
         "notification.create" => "notify",
-        "pane.focus" => "chat.focus",
-        "pane.close" => "chat.close",
+        "pane.focus" | "surface.focus" => "chat.focus",
+        "pane.close" | "surface.close" => "chat.close",
+        "surface.send_text" => "chat.send_text",
+        "surface.send_key" => "chat.send_key",
+        "surface.split" => "pane.split",
         other => other,
     };
 
     let mut params = params.clone();
     if let Some(map) = params.as_object_mut() {
+        // A pane is named by any of its tabs, so `pane_id` names a tab too when no other
+        // is given; surface.move takes both.
+        if let Some(pane) = map.get("pane_id").cloned() {
+            map.entry("pane").or_insert(pane);
+        }
         let names = [
             ("workspace_id", "workspace"), ("surface_id", "chat"),
             ("panel_id", "chat"), ("pane_id", "chat"),
@@ -1053,13 +1307,13 @@ fn normalize(method: &str, params: &Value) -> (String, Value) {
     (method.to_string(), params)
 }
 
-/// The side a split goes: (across, before). Right and down are after the pane.
-fn direction_named(name: &str) -> Result<(bool, bool), String> {
+/// The side a split goes.
+fn direction_named(name: &str) -> Result<Dir, String> {
     match name {
-        "right" => Ok((true, false)),
-        "left" => Ok((true, true)),
-        "down" => Ok((false, false)),
-        "up" => Ok((false, true)),
+        "right" => Ok(Dir::Right),
+        "left" => Ok(Dir::Left),
+        "down" => Ok(Dir::Down),
+        "up" => Ok(Dir::Up),
         _ => Err("direction must be left, right, up or down".into()),
     }
 }
@@ -1307,12 +1561,16 @@ impl AiConsole {
                 Ok(json!({}))
             }
 
+            // One row per pane, by the tab it shows, with its tabs in order.
             "pane.list" => {
-                let id = self.workspaces[self.workspace_at(params)?].id;
-                let all = self.chat_list();
-                let rows = all.as_array().map(Vec::as_slice).unwrap_or_default();
-                let mine = rows.iter().filter(|row| row["workspace"] == json!(id)).cloned();
-                Ok(Value::Array(mine.collect()))
+                let workspace = &self.workspaces[self.workspace_at(params)?];
+                let rows = workspace.panes().into_iter().filter_map(|pane| {
+                    let chat = self.chats.iter().find(|chat| chat.id == pane)?;
+                    let mut row = self.pane_json(chat);
+                    row["tabs"] = json!(workspace.tabs_of(pane));
+                    Some(row)
+                });
+                Ok(Value::Array(rows.collect()))
             }
             "pane.split" => self.pane_split(params, cx),
             "pane.trigger_flash" => {
@@ -1423,15 +1681,18 @@ impl AiConsole {
     }
 
     fn workspace_of(&self, chat: u64) -> Option<usize> {
-        self.workspaces.iter().position(|workspace| workspace.panes().contains(&chat))
+        self.workspaces.iter().position(|workspace| workspace.chats().contains(&chat))
     }
 
-    /// Which workspace and pane have the keys, and which pane asked.
+    /// Which workspace, pane and tab have the keys, and which tab asked.
     fn identify(&self, params: &Value) -> Result<Value, String> {
         let caller = self.opt_chat(params)?;
         let place = |chat: u64| {
-            let workspace = self.workspace_of(chat).map(|index| self.workspaces[index].id);
-            json!({ "workspace": workspace, "surface": chat })
+            let (workspace, pane) = match self.place_of(chat) {
+                Ok((index, pane)) => (Some(self.workspaces[index].id), Some(pane)),
+                Err(_) => (None, None),
+            };
+            json!({ "workspace": workspace, "pane": pane, "surface": chat })
         };
 
         Ok(json!({
@@ -1445,7 +1706,7 @@ impl AiConsole {
     fn pane_json(&self, chat: &super::LiveChat) -> Value {
         json!({
             "id": chat.id,
-            "name": chat.name.as_ref(),
+            "name": chat.label().as_ref(),
             "status": chat.status.label(),
             "focused": self.focused == Some(chat.id),
             "unread": chat.unread,
@@ -1454,19 +1715,27 @@ impl AiConsole {
         })
     }
 
-    /// Every workspace with its split layout and panes, and which pane asked.
+    /// Every workspace with its split layout, its panes and their tabs, and which tab asked.
     fn tree(&self, params: &Value) -> Result<Value, String> {
         let identity = self.identify(params)?;
         let workspaces = self.workspaces.iter().enumerate().map(|(index, workspace)| {
-            let panes = workspace.panes();
-            let panes = self.chats.iter().filter(|chat| panes.contains(&chat.id));
+            let json_of = |id: u64| {
+                let chat = self.chats.iter().find(|chat| chat.id == id)?;
+                Some(self.pane_json(chat))
+            };
+            let panes = workspace.panes().into_iter().filter_map(|pane| {
+                let mut row = json_of(pane)?;
+                let tabs = workspace.tabs_of(pane).into_iter().filter_map(json_of);
+                row["tabs"] = Value::Array(tabs.collect());
+                Some(row)
+            });
             json!({
                 "id": workspace.id,
                 "name": workspace.title().as_ref(),
                 "active": index == self.active,
                 "zoomed": workspace.zoomed,
                 "layout": workspace.as_splits().map(|node| layout_json(&node)),
-                "panes": panes.map(|chat| self.pane_json(chat)).collect::<Vec<_>>(),
+                "panes": panes.collect::<Vec<_>>(),
             })
         });
         Ok(json!({ "caller": identity["caller"], "workspaces": workspaces.collect::<Vec<_>>() }))
@@ -1505,7 +1774,7 @@ impl AiConsole {
     fn sidebar_state(&self, params: &Value) -> Result<Value, String> {
         let index = self.workspace_at(params)?;
         let workspace = &self.workspaces[index];
-        let ids = workspace.panes();
+        let ids = workspace.chats();
 
         let panes = self.chats.iter().filter(|chat| ids.contains(&chat.id)).map(|chat| {
             let mut pane = self.pane_json(chat);
@@ -1521,12 +1790,13 @@ impl AiConsole {
     /// Split a pane toward `direction` and start a terminal in the new half, in whichever
     /// workspace holds the pane, without bringing that workspace on screen.
     fn pane_split(&mut self, params: &Value, cx: &mut Context<Self>) -> Result<Value, String> {
-        let (across, before) = direction_named(text_param(params, "direction")?)?;
+        let dir = direction_named(text_param(params, "direction")?)?;
         let target = match self.opt_chat(params)? {
             Some(chat) => chat,
             None => self.focused.ok_or("no pane to split")?,
         };
-        let index = self.workspace_of(target).ok_or_else(|| format!("no chat {target}"))?;
+        // A hidden tab splits the pane that holds it.
+        let (index, target) = self.place_of(target)?;
         if self.workspaces[index].panes().len() >= MAX_CHATS {
             return Err(format!("this workspace already has {MAX_CHATS} panes"));
         }
@@ -1536,7 +1806,7 @@ impl AiConsole {
         let (was_active, was_focused) = (self.active, self.focused);
         self.active = index;
         self.focused = Some(target);
-        let made = self.open_terminal_at(Some((across, before)), cx);
+        let made = self.open_terminal_at(Some((dir.across(), !dir.forward())), cx);
 
         let command = params.get("command").and_then(Value::as_str);
         if let (Some(id), Some(command)) = (made, command)
@@ -1552,8 +1822,7 @@ impl AiConsole {
             self.workspaces[index].focused = made;
         }
 
-        let why = self.problem.as_ref().map(ToString::to_string);
-        let id = made.ok_or_else(|| why.unwrap_or_else(|| "could not start the pane".into()))?;
+        let id = self.started(made)?;
         Ok(json!({ "chat": id, "workspace": self.workspaces[index].id }))
     }
 }
@@ -1682,6 +1951,107 @@ mod tests {
         let missing = build("select-workspace", None).unwrap_err();
         assert_eq!(missing, "which workspace? use --workspace N");
         assert!(is_command("select-workspace"));
+    }
+
+    #[test]
+    fn tab_commands_become_requests() {
+        let line = |text: &str| -> Vec<String> { text.split(' ').map(String::from).collect() };
+        let build = |text: &str, chat: Option<&str>| build_call(&line(text), chat, r"C:\here");
+
+        // cmux's names. A surface is a tab, named like any chat; a surface left off is the
+        // pane's own, else the app takes the one with the keys.
+        let (method, params, _) = build("list-panels", Some("7")).unwrap();
+        assert_eq!((method, params), ("surface.list", json!({ "chat": "7" })));
+        let (method, params, _) = build("focus-panel --panel 4", None).unwrap();
+        assert_eq!((method, params), ("chat.focus", json!({ "chat": "4" })));
+        let (method, params, _) = build("rename-tab --title build", Some("7")).unwrap();
+        assert_eq!(params, json!({ "chat": "7", "title": "build" }));
+        assert_eq!(method, "surface.rename");
+        let (_, params, _) = build("rename-tab my build", None).unwrap();
+        assert_eq!(params, json!({ "title": "my build" }));
+        let (method, params, _) = build("close-surface", Some("7")).unwrap();
+        assert_eq!((method, params), ("chat.close", json!({ "chat": "7" })));
+
+        // --pane says where a tab goes, so it never names the tab that moves.
+        let (method, params, _) = build("move-surface --pane 2", Some("5")).unwrap();
+        let want = json!({ "chat": "5", "pane": "2" });
+        assert_eq!((method, params), ("surface.move", want));
+        let (_, params, _) = build("move-surface --surface 5 --pane 2 --before 3", None).unwrap();
+        assert_eq!(params, json!({ "chat": "5", "pane": "2", "before": "3" }));
+        let (_, params, _) = build("reorder-surface 0", Some("3")).unwrap();
+        assert_eq!(params, json!({ "chat": "3", "index": "0" }));
+        let (method, params, _) = build("drag-surface-to-split up --pane 2", Some("3")).unwrap();
+        let want = json!({ "chat": "3", "pane": "2", "direction": "up" });
+        assert_eq!((method, params), ("surface.drag_to_split", want));
+        assert!(build("drag-surface-to-split in", Some("3")).is_err());
+        let (method, params, _) = build("list-pane-surfaces --pane 4", None).unwrap();
+        assert_eq!((method, params), ("pane.surfaces", json!({ "pane": "4", "chat": "4" })));
+        assert_eq!(build("equalize-splits", None).unwrap().0, "workspace.equalize");
+        assert_eq!(build("new-surface", None).unwrap().0, "surface.new");
+
+        // A split goes to any of four sides of the pane, whichever tab names it.
+        let (method, params, _) = build("new-split left", Some("3")).unwrap();
+        let want = json!({ "chat": "3", "direction": "left" });
+        assert_eq!((method, params), ("pane.split", want));
+
+        // cmux's socket names for tabs reach the chat methods; pane_id names a pane.
+        assert_eq!(normalize("surface.focus", &json!({})).0, "chat.focus");
+        assert_eq!(normalize("surface.close", &json!({})).0, "chat.close");
+        assert_eq!(normalize("surface.split", &json!({})).0, "pane.split");
+        let (method, params) = normalize("surface.send_text", &json!({ "surface_id": 4 }));
+        assert_eq!((method.as_str(), params), ("chat.send_text", json!({ "chat": 4 })));
+        let both = json!({ "surface_id": 4, "pane_id": 2 });
+        assert_eq!(normalize("surface.move", &both).1, json!({ "chat": 4, "pane": 2 }));
+        let pane = normalize("pane.focus", &json!({ "pane_id": 2 })).1;
+        assert_eq!(pane, json!({ "chat": 2, "pane": 2 }));
+
+        // `send --surface` reaches the same chat as --chat.
+        let (_, params, _) = build("send --surface 6 ls", None).unwrap();
+        assert_eq!(params, json!({ "chat": "6", "text": "ls" }));
+
+        assert_eq!(build("move-surface", None).unwrap_err(), "which pane? use --pane N");
+        assert!(is_command("list-pane-surfaces") && is_command("drag-surface-to-split"));
+    }
+
+    #[test]
+    fn tab_lists_read_as_plain_text() {
+        let tabs = json!([
+            { "id": 4, "title": "build", "pane": 4, "index": 0, "shown": true,
+              "focused": true, "unread": 0 },
+            { "id": 9, "title": "tests", "pane": 4, "index": 1, "shown": false,
+              "focused": false, "unread": 2 },
+        ]);
+        let text = render("pane.surfaces", &tabs);
+        let first = "* 4  build  pane 4  tab 1  0 unread";
+        let want = format!("{first}\n  9  tests  pane 4  tab 2 (hidden)  2 unread");
+        assert_eq!(text, want);
+        assert_eq!(render("surface.new", &json!({ "surface": 12 })), "surface 12");
+
+        // A pane lists its tabs after its line; a pane with one tab reads as before.
+        let panes = json!([
+            { "id": 4, "name": "build", "status": "Ready", "folder": "C:\\b", "focused": true,
+              "tabs": [1, 4, 9] },
+            { "id": 2, "name": "git", "status": "Ready", "folder": "C:\\b", "focused": false,
+              "tabs": [2] },
+        ]);
+        let want = "* 4  build  Ready  C:\\b  tabs 1,4,9\n  2  git  Ready  C:\\b";
+        assert_eq!(render("pane.list", &panes), want);
+
+        // The tree gives a pane with tabs a line per tab, the shown one and the caller marked.
+        let tab = |id: u64, name: &str| {
+            json!({ "id": id, "name": name, "status": "Ready", "focused": id == 4 })
+        };
+        let tree = json!({
+            "caller": { "workspace": 0, "pane": 4, "surface": 9 },
+            "workspaces": [{
+                "id": 0, "name": "w", "active": true, "layout": { "pane": 4 },
+                "panes": [{ "id": 4, "name": "build", "status": "Ready", "focused": true,
+                    "tabs": [tab(4, "build"), tab(9, "tests")] }],
+            }],
+        });
+        let want = "workspace 0 \"w\" [active]\n  pane 4  2 tabs\n    \
+                    tab 4  build  Ready [focused] [shown]\n    tab 9  tests  Ready <- you";
+        assert_eq!(render("system.tree", &tree), want);
     }
 
     #[test]
@@ -1999,10 +2369,12 @@ mod tests {
         assert_eq!(order(false, false), (vec![1, 2], json!("down")));
         assert_eq!(order(false, true), (vec![2, 1], json!("down")));
 
-        assert_eq!(direction_named("left"), Ok((true, true)));
-        assert_eq!(direction_named("up"), Ok((false, true)));
-        assert_eq!(direction_named("right"), Ok((true, false)));
-        assert_eq!(direction_named("down"), Ok((false, false)));
+        // Left and up put the new pane before (`!forward`), across or stacked.
+        let side = |name| direction_named(name).map(|dir| (dir.across(), !dir.forward()));
+        assert_eq!(side("left"), Ok((true, true)));
+        assert_eq!(side("up"), Ok((false, true)));
+        assert_eq!(side("right"), Ok((true, false)));
+        assert_eq!(side("down"), Ok((false, false)));
         assert!(direction_named("in").is_err());
     }
 
@@ -2033,9 +2405,10 @@ mod tests {
         assert_eq!(render("system.tree", &tree), want);
 
         let who = json!({
-            "focused": { "workspace": 0, "surface": 2 }, "caller": null,
+            "focused": { "workspace": 0, "pane": 2, "surface": 5 }, "caller": null,
         });
-        assert_eq!(render("system.identify", &who), "focused  workspace 0  pane 2\ncaller   none");
+        let want = "focused  workspace 0  pane 2  surface 5\ncaller   none";
+        assert_eq!(render("system.identify", &who), want);
 
         let notes = json!([{
             "index": 0, "chat": 3, "title": "Done", "body": "all green",

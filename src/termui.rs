@@ -13,7 +13,7 @@ const CONFIG_EVERY: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub struct TermUi {
     /// Each workspace's font zoom in points, by workspace id (cmux zooms per workspace).
-    zooms: HashMap<u64, f32>,
+    pub zooms: HashMap<u64, f32>,
     /// The palette while it is open (see 17).
     pub palette: Option<crate::palette::PaletteState>,
     /// The config files' times at the last load.

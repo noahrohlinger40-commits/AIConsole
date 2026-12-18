@@ -2,8 +2,9 @@
 //
 // Like cmux, the app writes what is open to %APPDATA%\AIConsole\session.json and opens it
 // again on the next start: the window's place and size, the sidebar, the workspaces, each
-// workspace's grid or split tree (with zoom and focus), and each pane's kind, folder, name
-// and, for a shell, its scrollback text (best effort, capped). A Claude or Codex pane also
+// workspace's grid or split tree (with zoom, focus and font zoom), each pane's tabs (see 8d),
+// and each tab's kind, folder, name, title, the name given by hand and, for a shell, its
+// scrollback text (best effort, capped). A Claude or Codex pane also
 // remembers the agent's session id from its hooks, so it starts again as
 // `claude --resume <id>` or `codex resume <id>`, and so does an agent typed in a plain
 // shell. A shell starts fresh in its saved folder.
@@ -15,6 +16,7 @@
 //
 // To save a new kind of pane or add a field to one, change `pane_to_json`, `pane_from_json`
 // (the file), `pane_save` and `restore_pane` (the app). Nothing else knows what a pane holds.
+// A pane here is one terminal, so one tab; a pane of the layout is a `TabsSave`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -64,17 +66,19 @@ pub struct WorkspaceSave {
     /// The zoomed and the focused pane, by their place in `layout.panes()`.
     pub zoomed: Option<usize>,
     pub focused: Option<usize>,
+    /// Its font zoom in points (see 15b); 0 is none.
+    pub zoom: f32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum LayoutSave {
-    Grid(Vec<PaneSave>),
+    Grid(Vec<TabsSave>),
     Splits(NodeSave),
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum NodeSave {
-    Pane(PaneSave),
+    Pane(TabsSave),
     Split {
         across: bool,
         share: f32,
@@ -101,11 +105,21 @@ pub struct PaneSave {
     /// The agent that ran in it last, by its tool's program ("claude") and its session id.
     pub agent: Option<(String, String)>,
     pub scrollback: Option<String>,
+    /// Its tab's name from its terminal's title, and the one given by hand.
+    pub title: Option<String>,
+    pub renamed: Option<String>,
+}
+
+/// One pane of the layout: its tabs in order, and which one it shows.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TabsSave {
+    pub tabs: Vec<PaneSave>,
+    pub shown: usize,
 }
 
 impl LayoutSave {
     /// Every pane, in the order `Layout` lists them.
-    pub fn panes(&self) -> Vec<&PaneSave> {
+    pub fn panes(&self) -> Vec<&TabsSave> {
         match self {
             LayoutSave::Grid(panes) => panes.iter().collect(),
             LayoutSave::Splits(node) => node.panes(),
@@ -114,7 +128,7 @@ impl LayoutSave {
 }
 
 impl NodeSave {
-    fn panes(&self) -> Vec<&PaneSave> {
+    fn panes(&self) -> Vec<&TabsSave> {
         match self {
             NodeSave::Pane(pane) => vec![pane],
             NodeSave::Split { first, second, .. } => {
@@ -148,6 +162,12 @@ fn pane_to_json(pane: &PaneSave) -> Value {
     if let Some(text) = &pane.scrollback {
         json["scrollback"] = json!(text);
     }
+    if let Some(title) = &pane.title {
+        json["title"] = json!(title);
+    }
+    if let Some(renamed) = &pane.renamed {
+        json["renamed"] = json!(renamed);
+    }
     json
 }
 
@@ -174,12 +194,44 @@ fn pane_from_json(json: &Value) -> Option<PaneSave> {
         name: text("name").unwrap_or_default(),
         agent,
         scrollback: text("scrollback"),
+        title: text("title"),
+        renamed: text("renamed"),
     })
+}
+
+/// A pane with one tab is written as that tab alone, as before tabs; one with more is
+/// `{"tabs": [...], "shown": n}`.
+fn tabs_to_json(pane: &TabsSave) -> Value {
+    match pane.tabs.as_slice() {
+        [tab] => pane_to_json(tab),
+        tabs => {
+            let tabs: Vec<Value> = tabs.iter().map(pane_to_json).collect();
+            json!({ "tabs": tabs, "shown": pane.shown })
+        }
+    }
+}
+
+/// A pane's tabs; one without a tab list (an older file) is one tab. A tab that can't be
+/// read is dropped, and a pane with none left is None.
+fn tabs_from_json(json: &Value) -> Option<TabsSave> {
+    let Some(list) = json.get("tabs").and_then(Value::as_array) else {
+        let tab = pane_from_json(json)?;
+        return Some(TabsSave { tabs: vec![tab], shown: 0 });
+    };
+
+    let read: Vec<Option<PaneSave>> = list.iter().map(pane_from_json).collect();
+    let shown = json.get("shown").and_then(Value::as_u64).unwrap_or(0) as usize;
+
+    // The shown tab keeps its place among the tabs that could be read.
+    let shown = read.iter().take(shown).flatten().count();
+    let tabs: Vec<PaneSave> = read.into_iter().flatten().collect();
+    let shown = shown.min(tabs.len().checked_sub(1)?);
+    Some(TabsSave { tabs, shown })
 }
 
 fn node_to_json(node: &NodeSave) -> Value {
     match node {
-        NodeSave::Pane(pane) => json!({ "pane": pane_to_json(pane) }),
+        NodeSave::Pane(pane) => json!({ "pane": tabs_to_json(pane) }),
         NodeSave::Split {
             across,
             share,
@@ -197,7 +249,7 @@ fn node_to_json(node: &NodeSave) -> Value {
 /// A split with one unreadable side becomes the other side.
 fn node_from_json(json: &Value) -> Option<NodeSave> {
     if let Some(pane) = json.get("pane") {
-        return pane_from_json(pane).map(NodeSave::Pane);
+        return tabs_from_json(pane).map(NodeSave::Pane);
     }
 
     let first = json.get("first").and_then(node_from_json);
@@ -219,7 +271,7 @@ fn node_from_json(json: &Value) -> Option<NodeSave> {
 fn workspace_to_json(workspace: &WorkspaceSave) -> Value {
     let layout = match &workspace.layout {
         LayoutSave::Grid(panes) => {
-            json!({ "grid": panes.iter().map(pane_to_json).collect::<Vec<_>>() })
+            json!({ "grid": panes.iter().map(tabs_to_json).collect::<Vec<_>>() })
         }
         LayoutSave::Splits(node) => json!({ "splits": node_to_json(node) }),
     };
@@ -228,6 +280,7 @@ fn workspace_to_json(workspace: &WorkspaceSave) -> Value {
         "folder": workspace.folder,
         "zoomed": workspace.zoomed,
         "focused": workspace.focused,
+        "zoom": workspace.zoom,
         "layout": layout,
     })
 }
@@ -236,7 +289,7 @@ fn workspace_from_json(json: &Value) -> Option<WorkspaceSave> {
     let layout = json.get("layout")?;
     let layout = match (layout.get("grid"), layout.get("splits")) {
         (Some(panes), _) => {
-            let panes = panes.as_array()?.iter().filter_map(pane_from_json);
+            let panes = panes.as_array()?.iter().filter_map(tabs_from_json);
             LayoutSave::Grid(panes.collect())
         }
         (None, Some(node)) => LayoutSave::Splits(node_from_json(node)?),
@@ -254,6 +307,7 @@ fn workspace_from_json(json: &Value) -> Option<WorkspaceSave> {
         layout,
         zoomed: index("zoomed"),
         focused: index("focused"),
+        zoom: json.get("zoom").and_then(Value::as_f64).unwrap_or(0.) as f32,
     })
 }
 
@@ -509,27 +563,40 @@ impl AiConsole {
     }
 
     fn workspace_save(&self, workspace: &Workspace, on_screen: bool) -> WorkspaceSave {
-        // The setup box and any pane that can't be saved are left out of the layout.
+        // The setup box and any tab that can't be saved are left out of the layout.
         let mut kept = workspace.clone();
         let mut saves = std::collections::HashMap::new();
-        for id in workspace.panes() {
+        for id in workspace.chats() {
             match self.pane_save(id) {
                 Some(save) => {
                     saves.insert(id, save);
                 }
-                None => kept.remove(id),
+                None => {
+                    kept.remove(id);
+                }
             }
         }
 
+        // Zoom and focus name a pane by its shown tab, which a removed tab may have changed.
         let order = kept.panes();
-        let place = |id: Option<u64>| id.and_then(|id| order.iter().position(|&p| p == id));
+        let place = |id: Option<u64>| {
+            let shown = kept.shown_of(id?)?;
+            order.iter().position(|&pane| pane == shown)
+        };
         let focused = if on_screen {
             self.focused
         } else {
             workspace.focused
         };
 
-        let pane = |id: u64| saves[&id].clone();
+        // A pane is named by its shown tab; its save holds every tab.
+        let pane = |id: u64| {
+            let tabs = kept.tabs_of(id);
+            TabsSave {
+                shown: tabs.iter().position(|&tab| tab == id).unwrap_or(0),
+                tabs: tabs.iter().map(|tab| saves[tab].clone()).collect(),
+            }
+        };
         let layout = match &kept.layout {
             Layout::Grid(ids) => LayoutSave::Grid(ids.iter().map(|&id| pane(id)).collect()),
             Layout::Splits(node) => LayoutSave::Splits(node_save(node, &pane)),
@@ -541,6 +608,7 @@ impl AiConsole {
             layout,
             zoomed: place(kept.zoomed),
             focused: place(focused),
+            zoom: self.term.zooms.get(&workspace.id).copied().unwrap_or(0.),
         }
     }
 
@@ -570,6 +638,8 @@ impl AiConsole {
             name: chat.name.to_string(),
             agent,
             scrollback,
+            title: chat.title.as_ref().map(ToString::to_string),
+            renamed: chat.renamed.as_ref().map(ToString::to_string),
         })
     }
 
@@ -599,10 +669,9 @@ impl AiConsole {
             valid_id(id).then(|| (tool, id.clone()))
         });
 
-        if pane.kind == Kind::Shell {
+        let (chat, agent) = if pane.kind == Kind::Shell {
             let (words, shell) = shell_command();
             let chat = self.open_box(&words, &folder, name.into(), shell, None, cx)?;
-            chat.shown = true;
 
             if let Some(text) = &pane.scrollback {
                 chat.feed(&scrollback_bytes(text));
@@ -613,31 +682,34 @@ impl AiConsole {
             if let Some(line) = typed.and_then(|(tool, id)| resume_line(*tool, id)) {
                 let _ = std::io::Write::write_all(&mut chat.hidden.writer, line.as_bytes());
             }
-            chat.agent = agent;
-            return Some(chat.id);
-        }
-
-        let tool = if pane.kind == Kind::Claude {
-            CLAUDE
+            (chat, agent)
         } else {
-            CODEX
+            let tool = if pane.kind == Kind::Claude {
+                CLAUDE
+            } else {
+                CODEX
+            };
+            let model = tool
+                .models
+                .iter()
+                .find(|model| model.eq_ignore_ascii_case(&pane.model))
+                .unwrap_or(&tool.models[0]);
+
+            let test_program = std::env::var("AICONSOLE_CMD").ok();
+            let mut words = chat_command(test_program, tool, model, &super::app_path());
+            let agent = agent.filter(|(saved, _)| *saved == tool);
+            if let Some((_, id)) = agent.as_ref().filter(|_| resume) {
+                words = resume_words(tool, words, id);
+            }
+
+            let chat = self.open_box(&words, &folder, name.into(), model, Some(tool), cx)?;
+            (chat, agent)
         };
-        let model = tool
-            .models
-            .iter()
-            .find(|model| model.eq_ignore_ascii_case(&pane.model))
-            .unwrap_or(&tool.models[0]);
 
-        let test_program = std::env::var("AICONSOLE_CMD").ok();
-        let mut words = chat_command(test_program, tool, model, &super::app_path());
-        let agent = agent.filter(|(saved, _)| *saved == tool);
-        if let Some((_, id)) = agent.as_ref().filter(|_| resume) {
-            words = resume_words(tool, words, id);
-        }
-
-        let chat = self.open_box(&words, &folder, name.into(), model, Some(tool), cx)?;
         chat.shown = true;
         chat.agent = agent;
+        chat.title = pane.title.clone().map(Into::into);
+        chat.renamed = pane.renamed.clone().map(Into::into);
         Some(chat.id)
     }
 
@@ -661,13 +733,27 @@ impl AiConsole {
             workspace.name = saved.name.clone().map(Into::into);
             self.workspaces.push(workspace);
             self.active = self.workspaces.len() - 1;
+            if saved.zoom != 0. {
+                self.term.zooms.insert(id, saved.zoom);
+            }
 
-            // Panes start in the saved order. One that can't start gets an id no pane has,
+            // Panes start in the saved order, each pane's first tab tiling and the rest
+            // joining it as tabs. A pane none of whose tabs start gets an id no pane has,
             // and is taken out of the layout after.
             let mut ids = Vec::new();
             for (n, pane) in saved.layout.panes().into_iter().enumerate() {
-                let started = self.restore_pane(pane, resume, cx);
-                ids.push(started.unwrap_or(u64::MAX - n as u64));
+                let (mut first, mut shown) = (None, None);
+                for (at, tab) in pane.tabs.iter().enumerate() {
+                    self.opening_tab = first;
+                    let started = self.restore_pane(tab, resume, cx);
+                    self.opening_tab = None;
+
+                    first = first.or(started);
+                    if at == pane.shown {
+                        shown = started;
+                    }
+                }
+                ids.push(shown.or(first).unwrap_or(u64::MAX - n as u64));
             }
 
             let mut taken = ids.iter().copied();
@@ -733,7 +819,7 @@ impl AiConsole {
     }
 }
 
-fn node_save(node: &Node, pane: &dyn Fn(u64) -> PaneSave) -> NodeSave {
+fn node_save(node: &Node, pane: &dyn Fn(u64) -> TabsSave) -> NodeSave {
     match node {
         Node::Pane(id) => NodeSave::Pane(pane(*id)),
         Node::Split {
@@ -810,6 +896,8 @@ mod tests {
             name: "work".into(),
             agent: None,
             scrollback: Some(text.into()),
+            title: None,
+            renamed: None,
         }
     }
 
@@ -821,7 +909,24 @@ mod tests {
             name: "site".into(),
             agent: Some(("claude".into(), id.into())),
             scrollback: None,
+            title: None,
+            renamed: None,
         }
+    }
+
+    /// A pane with one tab.
+    fn one(tab: PaneSave) -> TabsSave {
+        TabsSave { tabs: vec![tab], shown: 0 }
+    }
+
+    /// A pane with three tabs, the middle one shown: a Claude chat, a shell its program
+    /// titled, and a shell named by hand.
+    fn three_tabs() -> TabsSave {
+        let mut titled = shell("C:\\a", "make");
+        titled.title = Some("build".into());
+        let mut renamed = shell("C:\\a", "");
+        renamed.renamed = Some("logs".into());
+        TabsSave { tabs: vec![claude("C:\\a", "z"), titled, renamed], shown: 1 }
     }
 
     /// Two workspaces: a grid of two, and splits (a right split, then the right half split
@@ -830,12 +935,12 @@ mod tests {
         let split = NodeSave::Split {
             across: true,
             share: 0.3,
-            first: Box::new(NodeSave::Pane(claude("C:\\a", "abc-123"))),
+            first: Box::new(NodeSave::Pane(one(claude("C:\\a", "abc-123")))),
             second: Box::new(NodeSave::Split {
                 across: false,
                 share: 0.65,
-                first: Box::new(NodeSave::Pane(shell("D:\\b c", "line 1\nline é2"))),
-                second: Box::new(NodeSave::Pane(shell("D:\\", "x"))),
+                first: Box::new(NodeSave::Pane(one(shell("D:\\b c", "line 1\nline é2")))),
+                second: Box::new(NodeSave::Pane(three_tabs())),
             }),
         };
         Session {
@@ -852,9 +957,10 @@ mod tests {
                 WorkspaceSave {
                     name: None,
                     folder: "C:\\a".into(),
-                    layout: LayoutSave::Grid(vec![shell("C:\\a", "hi"), claude("C:\\a", "z")]),
+                    layout: LayoutSave::Grid(vec![one(shell("C:\\a", "hi")), three_tabs()]),
                     zoomed: None,
                     focused: Some(1),
+                    zoom: 0.,
                 },
                 WorkspaceSave {
                     name: Some("Docs".into()),
@@ -862,6 +968,7 @@ mod tests {
                     layout: LayoutSave::Splits(split),
                     zoomed: Some(2),
                     focused: Some(0),
+                    zoom: 2.,
                 },
             ],
         }
@@ -930,7 +1037,7 @@ mod tests {
         // The browser pane this version can't open is dropped; everything else is kept.
         assert_eq!(
             back.workspaces[0].layout,
-            LayoutSave::Grid(vec![shell("C:\\a", "hi")])
+            LayoutSave::Grid(vec![one(shell("C:\\a", "hi"))])
         );
         assert_eq!(back.workspaces[1], two_workspaces().workspaces[1]);
     }
@@ -944,8 +1051,39 @@ mod tests {
         });
         assert_eq!(
             node_from_json(&json),
-            Some(NodeSave::Pane(shell("C:\\", "")))
+            Some(NodeSave::Pane(one(shell("C:\\", ""))))
         );
+    }
+
+    #[test]
+    fn tabs_their_names_and_the_font_zoom_are_written_and_read() {
+        let session = two_workspaces();
+        let json: Value = serde_json::from_str(&session.to_json()).unwrap();
+
+        // A pane with one tab is written as before tabs; one with more lists them.
+        let grid = &json["workspaces"][0]["layout"]["grid"];
+        assert_eq!(grid[0]["kind"], "shell");
+        assert_eq!(grid[1]["shown"], 1);
+        assert_eq!(grid[1]["tabs"][1]["title"], "build");
+        assert_eq!(grid[1]["tabs"][2]["renamed"], "logs");
+        assert_eq!(json["workspaces"][1]["zoom"], 2.);
+        assert_eq!(Session::from_json(&session.to_json()).unwrap(), session);
+
+        // A file from before tabs: each pane is one tab, and there is no font zoom.
+        let old = json!({ "version": 1, "workspaces": [{ "folder": "C:\\a", "layout": {
+            "grid": [pane_to_json(&shell("C:\\a", "hi"))] } }] });
+        let back = Session::from_json(&old.to_string()).unwrap();
+        assert_eq!(back.workspaces[0].layout, LayoutSave::Grid(vec![one(shell("C:\\a", "hi"))]));
+        assert_eq!(back.workspaces[0].zoom, 0.);
+
+        // An unreadable tab is dropped and the shown one keeps its place; a pane with no
+        // readable tab is dropped.
+        let mut pane = tabs_to_json(&three_tabs());
+        pane["tabs"][0] = json!({ "kind": "browser" });
+        let back = tabs_from_json(&pane).unwrap();
+        assert_eq!(back.tabs.len(), 2);
+        assert_eq!(back.tabs[back.shown].title.as_deref(), Some("build"));
+        assert_eq!(tabs_from_json(&json!({ "tabs": [{ "kind": "browser" }] })), None);
     }
 
     #[test]

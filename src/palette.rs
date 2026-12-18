@@ -73,7 +73,7 @@ pub fn filter(entries: Vec<Entry>, query: &str) -> Vec<Entry> {
     scored.into_iter().map(|(_, entry)| entry).collect()
 }
 
-/// "ctrl-shift-n" as "Ctrl+Shift+N".
+/// "ctrl-shift-n" as "Ctrl+Shift+N", and gpui's "ctrl-}" as the keys pressed, Ctrl+Shift+].
 fn show_keys(keys: &str) -> String {
     let mut shown = Vec::new();
     let mut rest = keys;
@@ -84,6 +84,19 @@ fn show_keys(keys: &str) -> String {
             shown.push(modifier.trim_end_matches('-').to_string());
             rest = after;
         }
+    }
+
+    // gpui names a shifted key by the letter it types (see `shortcut`).
+    let unshifted = match rest {
+        "}" => Some("]"),
+        "{" => Some("["),
+        "+" => Some("="),
+        "<" => Some(","),
+        _ => None,
+    };
+    if let Some(key) = unshifted {
+        shown.push("shift".into());
+        rest = key;
     }
     shown.push(rest.to_string());
     shown
@@ -118,12 +131,13 @@ impl AiConsole {
                 pick: Pick::Workspace(workspace.id),
             });
 
-            for pane in workspace.panes() {
+            // Every tab, hidden ones too: picking one shows it.
+            for pane in workspace.chats() {
                 let Some(chat) = self.chats.iter().find(|chat| chat.id == pane) else {
                     continue;
                 };
                 entries.push(Entry {
-                    title: format!("Pane: {} / {}", workspace.title(), chat.name),
+                    title: format!("Pane: {} / {}", workspace.title(), chat.label()),
                     hint: String::new(),
                     pick: Pick::Pane(pane),
                 });
@@ -335,6 +349,12 @@ mod tests {
         assert_eq!(show_keys("ctrl-shift-n"), "Ctrl+Shift+N");
         assert_eq!(show_keys("ctrl--"), "Ctrl+-");
         assert_eq!(show_keys("alt-shift-left"), "Alt+Shift+Left");
+
+        // gpui's names for shifted keys show as the keys pressed.
+        assert_eq!(show_keys("ctrl-}"), "Ctrl+Shift+]");
+        assert_eq!(show_keys("ctrl-alt-+"), "Ctrl+Alt+Shift+=");
+        assert_eq!(show_keys("ctrl-<"), "Ctrl+Shift+,");
+        assert_eq!(show_keys("ctrl-="), "Ctrl+=");
     }
 
     #[test]
