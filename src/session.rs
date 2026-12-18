@@ -494,7 +494,7 @@ pub fn resume_line(tool: Tool, id: &str) -> Option<String> {
 
 /// Whether agents start again on restore: on unless aiconsole.json turns it off, as in cmux.
 pub fn auto_resume(config: &str) -> bool {
-    serde_json::from_str::<Value>(config)
+    crate::config::read_json(config)
         .ok()
         .and_then(|config| config["terminal"]["autoResumeAgentSessions"].as_bool())
         .unwrap_or(true)
@@ -1199,6 +1199,10 @@ mod tests {
         ));
         assert!(!auto_resume(
             r#"{"terminal":{"autoResumeAgentSessions":false}}"#
+        ));
+        // The file may have comments and trailing commas, like cmux's (see 15).
+        assert!(!auto_resume(
+            "// mine\n{\"terminal\":{\"autoResumeAgentSessions\":false,},}"
         ));
     }
 

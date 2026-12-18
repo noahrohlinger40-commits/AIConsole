@@ -243,9 +243,11 @@ impl AiConsole {
                     .cursor_pointer()
                     .child(div().flex_1().truncate().child(entry.title.clone()))
                     .child(div().text_color(rgb(0x8b949e)).child(entry.hint.clone()))
+                    // The row lies over a pane, which must not take the click too.
                     .on_click(cx.listener(move |console, _, window, cx| {
                         console.run_palette_row(Some(index), cx);
                         window.focus(&console.focus);
+                        cx.stop_propagation();
                         cx.notify();
                     }))
             })

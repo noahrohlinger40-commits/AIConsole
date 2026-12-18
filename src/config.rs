@@ -189,10 +189,9 @@ fn set_color(value: &str, into: &mut Option<u32>) -> bool {
     parse_color(value).map(|color| *into = Some(color)).is_some()
 }
 
-/// The `terminal` section of aiconsole.json as Ghostty config lines. Values may be text,
-/// numbers or true/false; a list gives one line per entry (the palette). The file may have
-/// // comment lines and trailing commas, like cmux's.
-pub fn json_lines(text: &str) -> Result<String, String> {
+/// aiconsole.json read the way cmux reads its own file: // comment lines and trailing
+/// commas are allowed. Every reader of the file goes through this.
+pub fn read_json(text: &str) -> Result<serde_json::Value, String> {
     let mut clean = String::new();
     for line in text.lines().filter(|line| !line.trim_start().starts_with("//")) {
         clean.push_str(line);
@@ -211,7 +210,13 @@ pub fn json_lines(text: &str) -> Result<String, String> {
         .map(|(_, &c)| c)
         .collect();
 
-    let json: serde_json::Value = serde_json::from_str(&clean).map_err(|err| err.to_string())?;
+    serde_json::from_str(&clean).map_err(|err| err.to_string())
+}
+
+/// The `terminal` section of aiconsole.json as Ghostty config lines. Values may be text,
+/// numbers or true/false; a list gives one line per entry (the palette).
+pub fn json_lines(text: &str) -> Result<String, String> {
+    let json = read_json(text)?;
     let Some(section) = json.get("terminal").and_then(|section| section.as_object()) else {
         return Ok(String::new());
     };

@@ -142,10 +142,12 @@ fn number_param(params: &Value, name: &str) -> Result<u64, String> {
 /// The status named on a command line, like "needs-you".
 fn status_named(name: &str) -> Option<Status> {
     match name.to_lowercase().replace([' ', '_'], "-").as_str() {
-        "ready" | "idle" => Some(Status::Ready),
+        "ready" => Some(Status::Ready),
+        "idle" => Some(Status::Idle),
         "working" | "running" => Some(Status::Working),
         "needs-you" | "needs-input" => Some(Status::NeedsYou),
         "done" => Some(Status::Done),
+        "error" => Some(Status::Error),
         _ => None,
     }
 }
@@ -540,7 +542,7 @@ pub fn remove_port_file(settings: &Path) {
 /// The port and token to use: the pane's own AICONSOLE_PORT and AICONSOLE_TOKEN, else the
 /// newest recorded port that still answers. A file left by a crashed app is deleted when
 /// it doesn't.
-fn find_port(settings: &Path) -> Result<(u16, String), String> {
+pub(crate) fn find_port(settings: &Path) -> Result<(u16, String), String> {
     let port = std::env::var("AICONSOLE_PORT").ok().and_then(|port| port.parse().ok());
     if let (Some(port), Ok(token)) = (port, std::env::var("AICONSOLE_TOKEN")) {
         return Ok((port, token));
@@ -1130,7 +1132,7 @@ fn state_text(result: &Value) -> String {
 }
 
 /// Send one request and read the answer line.
-fn ask(port: u16, token: &str, method: &str, params: &Value) -> Result<Value, String> {
+pub(crate) fn ask(port: u16, token: &str, method: &str, params: &Value) -> Result<Value, String> {
     let mut stream = connect(port).map_err(|err| format!("could not reach the app: {err}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(65)));
 
@@ -1191,7 +1193,7 @@ pub fn run(args: &[String]) -> i32 {
 
 /// Where to print. The release app has no console of its own, so it borrows the one it
 /// was started from; with output redirected there is nothing to borrow.
-fn outputs() -> (Box<dyn Write>, Box<dyn Write>) {
+pub(crate) fn outputs() -> (Box<dyn Write>, Box<dyn Write>) {
     #[cfg(windows)]
     {
         use windows::Win32::System::Console::{
@@ -1850,11 +1852,19 @@ impl AiConsole {
         }
 
         // The terminal opens in the workspace on screen, so point that at the pane's own
-        // for a moment.
+        // for a moment. It starts in the workspace's folder, or in `folder` when given.
         let (was_active, was_focused) = (self.active, self.focused);
         self.active = index;
         self.focused = Some(target);
+        let folder = params.get("folder").and_then(Value::as_str).map(PathBuf::from);
+        let folder = folder.filter(|folder| folder.is_dir());
+        let home = folder.map(|folder| {
+            std::mem::replace(&mut self.workspaces[index].folder, folder)
+        });
         let made = self.open_terminal_at(Some((dir.across(), !dir.forward())), cx);
+        if let Some(home) = home {
+            self.workspaces[index].folder = home;
+        }
 
         let command = params.get("command").and_then(Value::as_str);
         if let (Some(id), Some(command)) = (made, command)
@@ -2246,6 +2256,12 @@ mod tests {
         let (method, params) = call("set-status Building --state working", Some("4"));
         assert_eq!(method, "status.set");
         assert_eq!(params, json!({ "chat": "4", "text": "Building", "state": "working" }));
+        // Its states are cmux's agent states, Idle and Error included (see 11b).
+        let (method, params) = call("set-status Rate limited --state error", Some("4"));
+        assert_eq!((method, &params["state"]), ("status.set", &json!("error")));
+        assert_eq!(status_named("error"), Some(Status::Error));
+        assert_eq!(status_named("Idle"), Some(Status::Idle));
+        assert_eq!(status_named("needs_input"), Some(Status::NeedsYou));
 
         let (method, params) = call("set-progress 0.4 --label half", Some("4"));
         assert_eq!(method, "sidebar.set_progress");
