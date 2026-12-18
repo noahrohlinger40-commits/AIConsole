@@ -60,6 +60,20 @@ pub fn serve(first: String, rest: BufReader<TcpStream>, calls: async_channel::Se
     }
 }
 
+/// A new secret for this run of the app: 256 bits from the operating system's random
+/// source, which std seeds every RandomState from. Without it any program on this PC could
+/// type into the chats.
+pub fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+
+    (0..4)
+        .map(|_| {
+            let seed = std::collections::hash_map::RandomState::new();
+            format!("{:016x}", seed.build_hasher().finish())
+        })
+        .collect()
+}
+
 /// Read one request line into its id, method and params.
 pub fn parse_request(line: &str) -> Result<(Value, String, Value), (Value, String)> {
     let request: Value =
@@ -75,10 +89,19 @@ pub fn parse_request(line: &str) -> Result<(Value, String, Value), (Value, Strin
 }
 
 /// The reply line for a request line, given what runs the method.
+/// A request without this run's token is refused before anything runs.
 fn answer(
     line: &str,
+    token: &str,
     run: impl FnOnce(&str, &Value) -> Result<Value, String>,
 ) -> String {
+    let sent = serde_json::from_str::<Value>(line).ok();
+    let heard = sent.as_ref().and_then(|request| request.get("token")?.as_str());
+    if sent.is_some() && heard != Some(token) {
+        let id = sent.as_ref().and_then(|request| request.get("id")).cloned();
+        return failure(&id.unwrap_or_default(), "missing or wrong token");
+    }
+
     match parse_request(line) {
         Err((id, message)) => failure(&id, &message),
         Ok((id, method, params)) => match run(&method, &params) {
@@ -127,7 +150,8 @@ fn status_named(name: &str) -> Option<Status> {
 impl AiConsole {
     /// Answer one request on the window thread.
     pub fn api_call(&mut self, call: Call, window: &Window, cx: &mut Context<Self>) {
-        let reply = answer(&call.line, |method, params| {
+        let token = self.token.clone();
+        let reply = answer(&call.line, &token, |method, params| {
             self.run_method(method, params, window, cx)
         });
         let _ = call.reply.send(reply);
@@ -312,11 +336,13 @@ fn ports_folder(settings: &Path) -> PathBuf {
     settings.join("ports")
 }
 
-/// Record this app's port so a CLI run outside it can find the app.
-pub fn write_port_file(settings: &Path, port: u16) -> std::io::Result<()> {
+/// Record this app's port and token (two lines) so a CLI run outside it can find the app.
+/// The file is in the person's own settings folder, which other users can't read.
+pub fn write_port_file(settings: &Path, port: u16, token: &str) -> std::io::Result<()> {
     let folder = ports_folder(settings);
     std::fs::create_dir_all(&folder)?;
-    std::fs::write(folder.join(format!("{}.txt", std::process::id())), port.to_string())
+    let file = folder.join(format!("{}.txt", std::process::id()));
+    std::fs::write(file, format!("{port}\n{token}"))
 }
 
 pub fn remove_port_file(settings: &Path) {
@@ -324,11 +350,13 @@ pub fn remove_port_file(settings: &Path) {
     let _ = std::fs::remove_file(file);
 }
 
-/// The port to talk to: the pane's own AICONSOLE_PORT, else the newest recorded port that
-/// still answers. A file left by a crashed app is deleted when it doesn't.
-fn find_port(settings: &Path) -> Result<u16, String> {
-    if let Some(port) = std::env::var("AICONSOLE_PORT").ok().and_then(|p| p.parse().ok()) {
-        return Ok(port);
+/// The port and token to use: the pane's own AICONSOLE_PORT and AICONSOLE_TOKEN, else the
+/// newest recorded port that still answers. A file left by a crashed app is deleted when
+/// it doesn't.
+fn find_port(settings: &Path) -> Result<(u16, String), String> {
+    let port = std::env::var("AICONSOLE_PORT").ok().and_then(|port| port.parse().ok());
+    if let (Some(port), Ok(token)) = (port, std::env::var("AICONSOLE_TOKEN")) {
+        return Ok((port, token));
     }
 
     let mut files: Vec<_> = std::fs::read_dir(ports_folder(settings))
@@ -337,11 +365,12 @@ fn find_port(settings: &Path) -> Result<u16, String> {
     files.sort_by_key(|file| file.metadata().and_then(|meta| meta.modified()).ok());
 
     for file in files.iter().rev() {
-        let port = std::fs::read_to_string(file.path())
-            .ok()
-            .and_then(|text| text.trim().parse::<u16>().ok());
+        let text = std::fs::read_to_string(file.path()).unwrap_or_default();
+        let mut lines = text.lines();
+        let port = lines.next().and_then(|port| port.trim().parse::<u16>().ok());
+        let token = lines.next().unwrap_or_default().trim().to_string();
 
-        let alive = port.filter(|&port| connect(port).is_ok());
+        let alive = port.filter(|&port| connect(port).is_ok()).map(|port| (port, token));
         match alive {
             Some(port) => return Ok(port),
             None => {
@@ -456,11 +485,11 @@ pub fn render(method: &str, result: &Value) -> String {
 }
 
 /// Send one request and read the answer line.
-fn ask(port: u16, method: &str, params: &Value) -> Result<Value, String> {
+fn ask(port: u16, token: &str, method: &str, params: &Value) -> Result<Value, String> {
     let mut stream = connect(port).map_err(|err| format!("could not reach the app: {err}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
 
-    let request = json!({ "id": 1, "method": method, "params": params });
+    let request = json!({ "id": 1, "token": token, "method": method, "params": params });
     writeln!(stream, "{request}").map_err(|err| err.to_string())?;
 
     let mut line = String::new();
@@ -480,8 +509,8 @@ pub fn run(args: &[String]) -> i32 {
     let folder = std::env::current_dir().unwrap_or_default().display().to_string();
 
     let outcome = build_call(args, chat.as_deref(), &folder).and_then(|(method, params, json)| {
-        let port = find_port(&settings_folder())?;
-        let result = ask(port, method, &params)?;
+        let (port, token) = find_port(&settings_folder())?;
+        let result = ask(port, &token, method, &params)?;
 
         Ok(if json { result.to_string() } else { render(method, &result) })
     });
@@ -601,8 +630,44 @@ mod tests {
         }
     }
 
+    const TOKEN: &str = "s3cret";
+
+    /// A request line with the right token added.
+    fn signed(line: &str) -> String {
+        match line.strip_prefix('{') {
+            Some(rest) => format!("{{\"token\":\"{TOKEN}\",{rest}"),
+            None => line.to_string(),
+        }
+    }
+
     fn reply(line: &str) -> Value {
-        serde_json::from_str(&answer(line, fake_table)).unwrap()
+        serde_json::from_str(&answer(&signed(line), TOKEN, fake_table)).unwrap()
+    }
+
+    #[test]
+    fn a_missing_or_wrong_token_is_refused() {
+        let ran = std::cell::Cell::new(false);
+        let table = |method: &str, params: &Value| {
+            ran.set(true);
+            fake_table(method, params)
+        };
+        let ping = r#"{"id":9,"method":"system.ping"}"#;
+        let wrong = r#"{"id":9,"token":"guess","method":"system.ping"}"#;
+        let number = r#"{"id":9,"token":5,"method":"system.ping"}"#;
+
+        for line in [ping, wrong, number] {
+            let said: Value = serde_json::from_str(&answer(line, TOKEN, table)).unwrap();
+            assert_eq!(said["ok"], false, "{line}");
+            assert_eq!(said["error"], "missing or wrong token", "{line}");
+            assert_eq!(said["id"], 9);
+        }
+        assert!(!ran.get(), "a refused request must not run anything");
+
+        // The right one runs, and two runs never share a token.
+        let right = signed(ping);
+        assert!(answer(&right, TOKEN, fake_table).contains("pong"));
+        assert_ne!(new_token(), new_token());
+        assert_eq!(new_token().len(), 64);
     }
 
     #[test]
@@ -687,8 +752,8 @@ mod tests {
 
         // A live listener's file is found.
         let (port, ..) = listen_for_hooks().unwrap();
-        write_port_file(&settings, port).unwrap();
-        assert_eq!(find_port(&settings), Ok(port));
+        write_port_file(&settings, port, "tok").unwrap();
+        assert_eq!(find_port(&settings), Ok((port, "tok".to_string())));
 
         remove_port_file(&settings);
         let _ = std::fs::remove_dir_all(&settings);
@@ -701,19 +766,22 @@ mod tests {
         // The window's side: answer each request the way the table does.
         std::thread::spawn(move || {
             while let Ok(call) = calls.recv_blocking() {
-                let _ = call.reply.send(answer(&call.line, fake_table));
+                let _ = call.reply.send(answer(&call.line, TOKEN, fake_table));
             }
         });
 
         // Two requests on one connection, as `ask` and scripts send them.
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        writeln!(stream, r#"{{"id":1,"method":"system.ping"}}"#).unwrap();
-        writeln!(stream, r#"{{"id":2,"method":"bogus"}}"#).unwrap();
+        writeln!(stream, "{}", signed(r#"{"id":1,"method":"system.ping"}"#)).unwrap();
+        writeln!(stream, "{}", signed(r#"{"id":2,"method":"bogus"}"#)).unwrap();
+        writeln!(stream, r#"{{"id":3,"method":"system.ping"}}"#).unwrap();
         let mut lines = BufReader::new(stream).lines();
         let first: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         let second: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(first, json!({ "id": 1, "ok": true, "result": { "pong": true } }));
         assert_eq!(second["error"], "unknown method: bogus");
+        let third: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(third["error"], "missing or wrong token");
 
         // The same listener still takes a hook afterwards.
         let mut hook = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -722,8 +790,12 @@ mod tests {
         assert_eq!(news.recv_blocking().unwrap().0, 4);
 
         // And the CLI's own client gets the same answer.
-        assert_eq!(ask(port, "system.ping", &json!({})), Ok(json!({ "pong": true })));
-        assert_eq!(ask(port, "nope", &json!({})), Err("unknown method: nope".to_string()));
+        let ping = ask(port, TOKEN, "system.ping", &json!({}));
+        assert_eq!(ping, Ok(json!({ "pong": true })));
+        let nope = ask(port, TOKEN, "nope", &json!({}));
+        assert_eq!(nope, Err("unknown method: nope".to_string()));
+        let guess = ask(port, "guess", "system.ping", &json!({}));
+        assert_eq!(guess, Err("missing or wrong token".to_string()));
     }
 
     #[test]

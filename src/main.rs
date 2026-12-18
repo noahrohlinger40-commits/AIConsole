@@ -1426,6 +1426,8 @@ struct AiConsole {
     connections: [Connection; 2],
     /// Where hooks reach the app (see 10). None when it couldn't listen.
     port: Option<u16>,
+    /// This run's secret: a command (see 14) is refused without it.
+    token: String,
     /// A toast rings this with its chat's id when it is clicked.
     clicked: Sender<u64>,
 }
@@ -1445,6 +1447,7 @@ impl AiConsole {
             focus: cx.focus_handle(),
             connections: [Connection::Checking; 2],
             port: hooks.as_ref().map(|(port, ..)| *port),
+            token: cli::new_token(),
             clicked,
         };
 
@@ -1462,7 +1465,7 @@ impl AiConsole {
         // The hooks' doorbell: news about a chat updates its row. A port file lets
         // `aiconsole list` and the rest find this app from outside.
         if let Some((port, news, calls)) = hooks {
-            let _ = cli::write_port_file(&settings_folder(), port);
+            let _ = cli::write_port_file(&settings_folder(), port, &console.token);
 
             cx.spawn_in(window, async move |this, cx| {
                 while let Ok(call) = calls.recv().await {
@@ -1658,6 +1661,7 @@ impl AiConsole {
         let mut env = vec![("AICONSOLE_CHAT", id.to_string())];
         if let Some(port) = self.port {
             env.push(("AICONSOLE_PORT", port.to_string()));
+            env.push(("AICONSOLE_TOKEN", self.token.clone()));
         }
 
         let (hidden, output) = match start_hidden_terminal(words, folder, &env) {
