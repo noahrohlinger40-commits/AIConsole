@@ -203,7 +203,8 @@ impl AiConsole {
                 let chat = self.chat_mut(params)?;
 
                 if let Some(state) = state {
-                    chat.status = status_named(state).ok_or_else(|| format!("unknown state: {state}"))?;
+                    chat.status =
+                        status_named(state).ok_or_else(|| format!("unknown state: {state}"))?;
                 }
                 chat.last = short(text).into();
                 Ok(json!({}))
@@ -407,7 +408,8 @@ pub fn build_call(
         "list" => ("chat.list", json!({})),
         "new" => {
             let folder = flag("folder").unwrap_or_else(|| json!(folder));
-            let params = json!({ "folder": folder, "model": flag("model"), "command": flag("command") });
+            let model = flag("model");
+            let params = json!({ "folder": folder, "model": model, "command": flag("command") });
             ("chat.new", params)
         }
         "focus" => ("chat.focus", json!({ "chat": target()? })),
@@ -443,7 +445,8 @@ pub fn render(method: &str, result: &Value) -> String {
                     let mark = if chat["focused"] == true { "*" } else { " " };
                     let field = |name: &str| chat[name].as_str().unwrap_or_default().to_string();
                     let id = &chat["id"];
-                    format!("{mark} {id}  {}  {}  {}", field("name"), field("status"), field("folder"))
+                    let (name, status, folder) = (field("name"), field("status"), field("folder"));
+                    format!("{mark} {id}  {name}  {status}  {folder}")
                 })
                 .collect();
             lines.join("\n")
@@ -609,7 +612,8 @@ mod tests {
         assert_eq!(ok["result"]["pong"], true);
 
         // The chat can be a number or a number in quotes.
-        let sent = reply(r#"{"id":1,"method":"chat.send_text","params":{"chat":"3","text":"dir"}}"#);
+        let send = r#"{"id":1,"method":"chat.send_text","params":{"chat":"3","text":"dir"}}"#;
+        let sent = reply(send);
         assert_eq!(sent["result"], json!({ "chat": 3, "text": "dir" }));
 
         // Each refusal says why, and keeps the request's id when it has one.
@@ -745,7 +749,8 @@ mod tests {
 
         // The shim under test, and a stand-in for the real claude further down PATH.
         write_shims(&bin, "C:/Apps/aiconsole.exe").unwrap();
-        std::fs::write(real.join("claude.cmd"), "@echo off\r\necho REAL[%~1][%~2][%~3]\r\n").unwrap();
+        let fake = "@echo off\r\necho REAL[%~1][%~2][%~3]\r\n";
+        std::fs::write(real.join("claude.cmd"), fake).unwrap();
 
         // A pane's PATH: the shims first, then the real one, then Windows' own.
         let mut dirs = vec![bin.clone(), real];
