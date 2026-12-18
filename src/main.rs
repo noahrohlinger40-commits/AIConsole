@@ -1,6 +1,8 @@
 // AIConsole: many AI chats, all on screen. The + button asks for a folder (from a list
 // file) and a model (Claude's or OpenAI's), then starts Claude Code or Codex there in its
-// own hidden Windows terminal (ConPTY). Up to 8 chats sit in a grid, and each one's
+// own hidden Windows terminal (ConPTY). + Terminal starts a plain shell the same way.
+// Chats and terminals live in workspaces, listed in the sidebar like cmux; the one on
+// screen shows up to 8 panes in a grid, or in splits made by hand, and each pane's
 // terminal shrinks to fit its box. Each chat has a reader thread that rings its doorbell
 // (an async channel) when the program prints, and the window wakes up, feeds that chat's
 // Ghostty engine, and draws. On open, the app asks each tool whether it is signed in; when
@@ -18,7 +20,7 @@
 //   5. Ghostty screen
 //   6. Keys
 //   7. One chat
-//   8. Grid
+//   8. Workspaces, grid and splits
 //   9. Window
 //   10. Hooks
 //   11. Toasts
@@ -219,21 +221,20 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
 }
 
 /// A small clickable sign on a row or a box's top line, like ✎ or the split signs.
-fn icon(id: impl Into<ElementId>, sign: &'static str) -> Stateful<Div> {
+/// It takes the `hover` color under the mouse (gpui allows only one hover look).
+fn icon(id: impl Into<ElementId>, sign: &'static str, hover: u32) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
         .px_1()
         .cursor_pointer()
         .text_color(rgb(0x8b949e))
-        .hover(|style| style.text_color(rgb(TEXT)))
+        .hover(move |style| style.text_color(rgb(hover)))
         .child(sign)
 }
 
-/// The × that closes something; it turns red under the mouse.
-fn close_icon(id: impl Into<ElementId>) -> Stateful<Div> {
-    icon(id, "×").hover(|style| style.text_color(rgb(0xf85149)))
-}
+/// The × that closes something turns red under the mouse.
+const CLOSE_HOVER: u32 = 0xf85149;
 
 // 2. Folder list
 
@@ -2195,6 +2196,11 @@ impl AiConsole {
         self.open_terminal(None, cx);
     }
 
+    /// Where a workspace is in the list now.
+    fn workspace_index(&self, id: u64) -> Option<usize> {
+        self.workspaces.iter().position(|workspace| workspace.id == id)
+    }
+
     /// Bring a workspace on screen, with the keys going to the pane that last had them.
     fn switch_to(&mut self, index: usize) {
         let (workspaces, active) = (&mut self.workspaces, &mut self.active);
@@ -2563,13 +2569,14 @@ impl AiConsole {
                 .child(new_workspace.flex_1());
             div().flex().flex_col().gap_2().child(first).child(second)
         } else {
+            // Less padding, so ">_" fits on one line in the narrow sidebar.
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
                 .child(toggle)
                 .child(new_chat)
-                .child(new_terminal)
+                .child(new_terminal.px_1())
         };
 
         let width = if open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
@@ -2614,6 +2621,9 @@ impl AiConsole {
     /// shows the title's first letter and a dot per pane. A click on the row brings the
     /// workspace on screen; a click on a pane sends the keys there.
     fn workspace_row(&self, index: usize, workspace: &Workspace, cx: &mut Context<Self>) -> Div {
+        // The clicks find the workspace by its id when they happen: a fast second click
+        // on × must not close the workspace that moved up into this place.
+        let workspace_id = workspace.id;
         let id = workspace.id as usize;
         let open = self.sidebar_open;
         let active = index == self.active;
@@ -2634,24 +2644,30 @@ impl AiConsole {
             .text_color(rgb(TEXT))
             .cursor_pointer()
             .on_click(cx.listener(move |console, _, window, cx| {
-                console.switch_to(index);
+                if let Some(index) = console.workspace_index(workspace_id) {
+                    console.switch_to(index);
+                }
                 window.focus(&console.focus);
                 cx.notify();
             }));
 
         let head = if open {
             head.child(self.workspace_title(workspace))
-                .child(icon(("rename", id), "✎").on_click(cx.listener(
+                .child(icon(("rename", id), "✎", TEXT).on_click(cx.listener(
                     move |console, _, window, cx| {
-                        console.start_rename(index);
+                        if let Some(index) = console.workspace_index(workspace_id) {
+                            console.start_rename(index);
+                        }
                         window.focus(&console.focus);
                         cx.stop_propagation();
                         cx.notify();
                     },
                 )))
-                .child(close_icon(("close-workspace", id)).on_click(cx.listener(
+                .child(icon(("close-workspace", id), "×", CLOSE_HOVER).on_click(cx.listener(
                     move |console, _, window, cx| {
-                        console.close_workspace(index, cx);
+                        if let Some(index) = console.workspace_index(workspace_id) {
+                            console.close_workspace(index, cx);
+                        }
                         window.focus(&console.focus);
                         cx.stop_propagation();
                         cx.notify();
@@ -2788,7 +2804,7 @@ impl AiConsole {
 
         // Each sign acts on this pane, so the keys go to it first.
         let split = |sign, across| {
-            icon((sign, id as usize), sign).on_click(cx.listener(
+            icon((sign, id as usize), sign, TEXT).on_click(cx.listener(
                 move |console: &mut Self, _, window, cx| {
                     console.focus_chat(id);
                     console.open_terminal(Some(across), cx);
@@ -2801,7 +2817,7 @@ impl AiConsole {
         let split_right = split("◫", true);
         let split_down = split("⊟", false);
 
-        let zoom = icon(("zoom", id as usize), "⤢").on_click(cx.listener(
+        let zoom = icon(("zoom", id as usize), "⤢", TEXT).on_click(cx.listener(
             move |console, _, window, cx| {
                 console.focus_chat(id);
                 console.toggle_zoom();
@@ -2811,7 +2827,7 @@ impl AiConsole {
             },
         ));
 
-        let close = close_icon(("close", id as usize)).on_click(cx.listener(
+        let close = icon(("close", id as usize), "×", CLOSE_HOVER).on_click(cx.listener(
             move |console, _, window, cx| {
                 console.close_chat(id, cx);
                 window.focus(&console.focus);
