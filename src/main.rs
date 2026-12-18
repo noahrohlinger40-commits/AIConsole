@@ -161,7 +161,7 @@ fn chat_row(chat: &LiveChat, focused: bool) -> Div {
         .items_center()
         .gap_2()
         .child(status_dot(chat.status))
-        .child(div().flex_1().truncate().child(chat.name.clone()))
+        .child(div().flex_1().truncate().child(chat.label()))
         .children(badge);
 
     let row = div()
@@ -201,7 +201,7 @@ fn status_dot(status: Status) -> Div {
 /// The closed sidebar shows each chat as a dot in its status color, over its first letter.
 fn chat_dot(chat: &LiveChat, focused: bool) -> Div {
     let dot = status_dot(chat.status);
-    let letter: String = chat.name.chars().take(1).collect();
+    let letter: String = chat.label().chars().take(1).collect();
 
     div()
         .flex()
@@ -1050,6 +1050,18 @@ enum Shortcut {
     JumpToUnread,
     /// Open or close the notifications panel.
     Notifications,
+    /// Tabs in a pane (see 8d): a new one, the next or previous, Ctrl+1 is the first (0)
+    /// and Ctrl+9 the last (8), rename, move one place left or right, and move to the pane
+    /// that way.
+    NewTab,
+    NextTab,
+    PreviousTab,
+    Tab(usize),
+    RenameTab,
+    ReorderTab(Dir),
+    MoveTab(Dir),
+    /// Give every pane in the workspace the same room.
+    Equalize,
 }
 
 /// The app's shortcut for a key, if it is one. These are caught before the program in the
@@ -1071,20 +1083,37 @@ fn shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
     if let Some(name) = keys.strip_prefix("alt-") {
         return arrow(name).map(Shortcut::Focus);
     }
+    if let Some(name) = keys.strip_prefix("ctrl-alt-shift-") {
+        return arrow(name).map(Shortcut::MoveTab);
+    }
     let number = keys.strip_prefix("ctrl-alt-").and_then(|n| n.parse::<usize>().ok());
     if let Some(number) = number {
         return (1..=9).contains(&number).then(|| Shortcut::Workspace(number - 1));
     }
+    let number = keys.strip_prefix("ctrl-").and_then(|n| n.parse::<usize>().ok());
+    if let Some(number) = number
+        && (1..=9).contains(&number)
+    {
+        return Some(Shortcut::Tab(number - 1));
+    }
 
     let action = match keys.as_str() {
         "ctrl-shift-n" => Shortcut::NewWorkspace,
-        "ctrl-shift-t" => Shortcut::NewTerminal,
+        "ctrl-shift-t" => Shortcut::NewTab,
+        "ctrl-alt-t" => Shortcut::NewTerminal,
         "ctrl-shift-d" => Shortcut::SplitRight,
         "ctrl-shift-e" => Shortcut::SplitDown,
         "ctrl-shift-enter" => Shortcut::Zoom,
         "ctrl-shift-w" => Shortcut::ClosePane,
-        "ctrl-tab" => Shortcut::NextWorkspace,
-        "ctrl-shift-tab" => Shortcut::PreviousWorkspace,
+        // gpui names Shift+] and Shift+[ by the letters they type.
+        "ctrl-}" => Shortcut::NextWorkspace,
+        "ctrl-{" => Shortcut::PreviousWorkspace,
+        "ctrl-tab" => Shortcut::NextTab,
+        "ctrl-shift-tab" => Shortcut::PreviousTab,
+        "ctrl-alt-r" => Shortcut::RenameTab,
+        "ctrl-alt-{" => Shortcut::ReorderTab(Dir::Left),
+        "ctrl-alt-}" => Shortcut::ReorderTab(Dir::Right),
+        "ctrl-alt-+" => Shortcut::Equalize,
         "ctrl-shift-r" => Shortcut::Rename,
         "ctrl-shift-b" => Shortcut::ToggleSidebar,
         "ctrl-shift-u" => Shortcut::JumpToUnread,
@@ -1132,6 +1161,10 @@ struct LiveChat {
     osc: OscScan,
     /// The folder, git branch and ports its sidebar row shows (see 12b).
     info: RowInfo,
+    /// The title its program gave the terminal (OSC 0 or 2), and the name it was given by
+    /// hand. The tab, the pane's top line and the sidebar row show one of them (see 8d).
+    title: Option<SharedString>,
+    renamed: Option<SharedString>,
 }
 
 impl LiveChat {
@@ -1178,6 +1211,8 @@ impl LiveChat {
             unread: 0,
             osc: OscScan::new(),
             info,
+            title: None,
+            renamed: None,
         }
     }
 
@@ -1200,6 +1235,8 @@ impl LiveChat {
                         self.info.folder = folder;
                     }
                 }
+                // OSC 0 or 2: the program named its terminal.
+                Event::TitleChanged(title) => self.title = tab_title(&title),
                 _ => {}
             }
         }
@@ -1832,6 +1869,8 @@ struct Workspace {
     zoomed: Option<u64>,
     /// The pane that had the keys when another workspace came on screen.
     focused: Option<u64>,
+    /// The tabs of each pane that has more than one, in order (see 8d).
+    tabs: Vec<Vec<u64>>,
 }
 
 impl Workspace {
@@ -1843,6 +1882,7 @@ impl Workspace {
             layout: Layout::Grid(Vec::new()),
             zoomed: None,
             focused: None,
+            tabs: Vec::new(),
         }
     }
 
@@ -1933,8 +1973,13 @@ impl Workspace {
         }
     }
 
-    /// Take a pane out; the part beside it takes its room.
-    fn remove(&mut self, pane: u64) {
+    /// Take a pane out; the part beside it takes its room. A tab of a pane with others only
+    /// leaves its pane; when it was shown, the tab shown in its place comes back.
+    fn remove(&mut self, pane: u64) -> Option<u64> {
+        if let Some(index) = self.tabs.iter().position(|tabs| tabs.contains(&pane)) {
+            return self.remove_tab(index, pane);
+        }
+
         if self.zoomed == Some(pane) {
             self.zoomed = None;
         }
@@ -1954,6 +1999,7 @@ impl Workspace {
                 None => Layout::Grid(Vec::new()),
             },
         };
+        None
     }
 }
 
@@ -1981,6 +2027,230 @@ fn active_after_close(active: usize, closed: usize, left: usize) -> usize {
         active - 1
     } else {
         active.min(left.saturating_sub(1))
+    }
+}
+
+// 8d. Tabs (cmux's surfaces)
+//
+// A pane can hold several tabs, each its own chat, and shows one. The layout names a pane by
+// the tab it shows, so drawing, sizing, focus and zoom only ever see shown tabs. A pane with
+// more than one tab is also listed in Workspace.tabs, its shown tab among the others.
+// Showing another tab swaps the two ids in the layout.
+
+/// What a tab shows for its terminal's title. None for an empty title, or for a bare program
+/// path: Windows titles every new terminal with its program (C:\...\pwsh.exe), which says
+/// nothing about it.
+fn tab_title(title: &str) -> Option<SharedString> {
+    let title: String = title.chars().filter(|c| !c.is_control()).collect();
+    let title = title.trim();
+    let program_path = title.contains('\\') && title.to_lowercase().ends_with(".exe");
+
+    (!title.is_empty() && !program_path).then(|| title.to_string().into())
+}
+
+impl LiveChat {
+    /// Its name on its tab, its pane's top line and its sidebar row: the name given by hand,
+    /// else its terminal's title, else its folder's name.
+    fn label(&self) -> SharedString {
+        let named = self.renamed.clone().or_else(|| self.title.clone());
+        named.unwrap_or_else(|| self.name.clone())
+    }
+}
+
+/// `id`, with `a` and `b` trading places.
+fn swapped(id: u64, a: u64, b: u64) -> u64 {
+    if id == a {
+        b
+    } else if id == b {
+        a
+    } else {
+        id
+    }
+}
+
+impl Node {
+    /// Swap two panes' places. When `b` isn't in it, `a` just takes the name `b`.
+    fn swap(&mut self, a: u64, b: u64) {
+        match self {
+            Node::Pane(id) => *id = swapped(*id, a, b),
+            Node::Split { first, second, .. } => {
+                first.swap(a, b);
+                second.swap(a, b);
+            }
+        }
+    }
+
+    /// cmux's Equalize splits: each split shares its room by how many parts each side has
+    /// that way, so a row of three gets thirds, not a half and two quarters.
+    fn equalize(&mut self) {
+        let Node::Split { across, share, first, second } = self else {
+            return;
+        };
+        let (one, two) = (first.parts(*across), second.parts(*across));
+        *share = one as f32 / (one + two) as f32;
+
+        first.equalize();
+        second.equalize();
+    }
+
+    /// How many parts it has side by side (`across`) or stacked.
+    fn parts(&self, across: bool) -> usize {
+        match self {
+            Node::Split { across: same, first, second, .. } if *same == across => {
+                first.parts(across) + second.parts(across)
+            }
+            _ => 1,
+        }
+    }
+}
+
+impl Layout {
+    fn swap(&mut self, a: u64, b: u64) {
+        match self {
+            Layout::Grid(panes) => panes.iter_mut().for_each(|id| *id = swapped(*id, a, b)),
+            Layout::Splits(node) => node.swap(a, b),
+        }
+    }
+}
+
+impl Workspace {
+    /// The tabs of the pane that holds `chat`, in order: just `chat` when it has no others.
+    fn tabs_of(&self, chat: u64) -> Vec<u64> {
+        let tabs = self.tabs.iter().find(|tabs| tabs.contains(&chat));
+        tabs.cloned().unwrap_or_else(|| vec![chat])
+    }
+
+    /// Every chat in it, pane by pane, each pane's tabs in order.
+    fn chats(&self) -> Vec<u64> {
+        self.panes().into_iter().flat_map(|pane| self.tabs_of(pane)).collect()
+    }
+
+    /// The tab shown by the pane that holds `chat`. None when no pane here holds it.
+    fn shown_of(&self, chat: u64) -> Option<u64> {
+        let panes = self.panes();
+        self.tabs_of(chat).into_iter().find(|tab| panes.contains(tab))
+    }
+
+    /// Hand a pane's place, zoom and remembered focus from one tab to another, both ways.
+    fn swap_ids(&mut self, a: u64, b: u64) {
+        self.layout.swap(a, b);
+        self.zoomed = self.zoomed.map(|id| swapped(id, a, b));
+        self.focused = self.focused.map(|id| swapped(id, a, b));
+    }
+
+    /// Keep a pane's new list of tabs, or none when one tab is left.
+    fn set_tabs(&mut self, tabs: Vec<u64>) {
+        self.tabs.retain(|old| !old.iter().any(|id| tabs.contains(id)));
+        if tabs.len() > 1 {
+            self.tabs.push(tabs);
+        }
+    }
+
+    /// Show `tab` in its pane. The tab it hides comes back.
+    fn show_tab(&mut self, tab: u64) -> Option<u64> {
+        let shown = self.shown_of(tab).filter(|&shown| shown != tab)?;
+        self.swap_ids(shown, tab);
+        Some(shown)
+    }
+
+    /// Put `tab`, in no pane yet, at place `index` among the tabs of the pane that holds
+    /// `pane` (last when past the end), and show it.
+    fn add_tab(&mut self, pane: u64, tab: u64, index: usize) {
+        let Some(shown) = self.shown_of(pane) else {
+            return;
+        };
+        let mut tabs = self.tabs_of(pane);
+        tabs.insert(index.min(tabs.len()), tab);
+
+        self.set_tabs(tabs);
+        self.swap_ids(shown, tab);
+    }
+
+    /// Take `tab` out of the pane listed at `self.tabs[index]` (see remove). When it was
+    /// shown, the tab to its right shows next, or the new last one, as in a browser.
+    fn remove_tab(&mut self, index: usize, tab: u64) -> Option<u64> {
+        let at = self.tabs[index].iter().position(|&id| id == tab)?;
+        let mut tabs = self.tabs.remove(index);
+        tabs.remove(at);
+        let next = tabs[at.min(tabs.len() - 1)];
+        self.set_tabs(tabs);
+
+        // A hidden tab leaves the rest as it was.
+        if !self.panes().contains(&tab) {
+            return None;
+        }
+        self.swap_ids(tab, next);
+        Some(next)
+    }
+
+    /// Move `tab` to place `index` among its pane's tabs. Says whether it has others.
+    fn reorder_tab(&mut self, tab: u64, index: usize) -> bool {
+        let mut tabs = self.tabs_of(tab);
+        if tabs.len() < 2 {
+            return false;
+        }
+        tabs.retain(|&id| id != tab);
+        tabs.insert(index.min(tabs.len()), tab);
+
+        self.set_tabs(tabs);
+        true
+    }
+
+    /// Move `tab` into the pane that holds `to`, just before the tab `before` or last, and
+    /// show it there. In its own pane that only reorders it. Says whether it moved.
+    fn move_tab(&mut self, tab: u64, to: u64, before: Option<u64>) -> bool {
+        let chats = self.chats();
+        if !chats.contains(&tab) || !chats.contains(&to) || before == Some(tab) {
+            return false;
+        }
+
+        let mut tabs = self.tabs_of(to);
+        let same_pane = tabs.contains(&tab);
+        tabs.retain(|&id| id != tab);
+        let index = before.and_then(|before| tabs.iter().position(|&id| id == before));
+        let index = index.unwrap_or(tabs.len());
+
+        if same_pane {
+            let moved = self.reorder_tab(tab, index);
+            self.show_tab(tab);
+            return moved;
+        }
+        self.remove(tab);
+        self.add_tab(to, tab, index);
+        true
+    }
+
+    /// Move `tab` into a new pane beside the pane that holds `to`, toward `dir`: a tab let
+    /// go on a pane's edge. Says whether it moved.
+    fn split_tab(&mut self, tab: u64, to: u64, dir: Dir) -> bool {
+        // A tab that stays in the target pane names it, as the shown one may be `tab`.
+        let stays = self.tabs_of(to).into_iter().find(|&id| id != tab);
+        let leaves_a_pane = self.tabs_of(tab).len() == 1;
+        let full = !leaves_a_pane && self.panes().len() >= MAX_CHATS;
+        let chats = self.chats();
+        let known = chats.contains(&tab) && chats.contains(&to);
+        let Some(stays) = stays.filter(|_| known && !full) else {
+            return false;
+        };
+
+        self.remove(tab);
+        let Some(target) = self.shown_of(stays) else {
+            return false;
+        };
+        self.split(target, tab, dir.across());
+
+        // A split puts the new pane right or below; left and up swap the two.
+        if !dir.forward() {
+            self.layout.swap(target, tab);
+        }
+        true
+    }
+
+    /// Every split shares its room equally (see Node::equalize). A grid already does.
+    fn equalize(&mut self) {
+        if let Layout::Splits(node) = &mut self.layout {
+            node.equalize();
+        }
     }
 }
 
@@ -2033,6 +2303,8 @@ struct AiConsole {
     notes_open: bool,
     /// Whether the window is in front, kept up to date by the window's own news.
     window_active: bool,
+    /// The pane the next new box opens in as a tab (see 9b); None tiles it.
+    opening_tab: Option<u64>,
 }
 
 impl AiConsole {
@@ -2062,6 +2334,7 @@ impl AiConsole {
             notes: Vec::new(),
             notes_open: false,
             window_active: window.is_window_active(),
+            opening_tab: None,
         };
 
         // Coming to the front reads the chat that has the keys: redraw to clear its ring.
@@ -2145,8 +2418,8 @@ impl AiConsole {
         }
 
         let title = match status {
-            Status::NeedsYou => format!("{} needs you", live.name),
-            Status::Done => format!("{} is done", live.name),
+            Status::NeedsYou => format!("{} needs you", live.label()),
+            Status::Done => format!("{} is done", live.label()),
             _ => return,
         };
         let body = live.last.to_string();
@@ -2171,7 +2444,7 @@ impl AiConsole {
 
         let note = Note {
             chat,
-            chat_name: live.name.clone(),
+            chat_name: live.label(),
             title: title.clone().into(),
             body: body.clone().into(),
             at: Instant::now(),
@@ -2185,7 +2458,7 @@ impl AiConsole {
         if self.window_active {
             return;
         }
-        let title = if title.is_empty() { live.name.to_string() } else { title };
+        let title = if title.is_empty() { live.label().to_string() } else { title };
         live.toast = show_toast(&title, &body, chat, self.clicked.clone()).ok();
     }
 
@@ -2208,7 +2481,7 @@ impl AiConsole {
 
     /// How many notices are unread in a workspace's panes, for its sidebar row.
     fn unread_in(&self, workspace: &Workspace) -> u32 {
-        let panes = workspace.panes();
+        let panes = workspace.chats();
         let inside = self.chats.iter().filter(|chat| panes.contains(&chat.id));
         inside.map(|chat| chat.unread).sum()
     }
@@ -2399,13 +2672,14 @@ impl AiConsole {
         self.picking = None;
     }
 
-    /// Send the keys to a chat, bringing its workspace on screen. If another pane of it is
-    /// zoomed, the zoom ends so the chat shows.
+    /// Send the keys to a chat, bringing its workspace on screen and its tab to the front. If
+    /// another pane of it is zoomed, the zoom ends so the chat shows.
     fn focus_chat(&mut self, chat: u64) {
-        let Some(index) = self.workspaces.iter().position(|w| w.panes().contains(&chat)) else {
+        let Some(index) = self.workspaces.iter().position(|w| w.chats().contains(&chat)) else {
             return;
         };
         self.switch_to(index);
+        self.workspaces[index].show_tab(chat);
         self.focused = Some(chat);
 
         let workspace = &mut self.workspaces[index];
@@ -2417,7 +2691,7 @@ impl AiConsole {
     /// Close a workspace and end every program in it. Closing the last one leaves a new,
     /// empty one in the home folder.
     fn close_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
-        for pane in self.workspaces[index].panes() {
+        for pane in self.workspaces[index].chats() {
             self.close_chat(pane, cx);
         }
         self.workspaces.remove(index);
@@ -2462,8 +2736,8 @@ impl AiConsole {
         self.renaming = Some((self.workspaces[index].id, String::new()));
     }
 
-    /// Typing a workspace's new name: Enter keeps it (an empty one changes nothing), and
-    /// Escape drops it.
+    /// Typing a workspace's or a tab's new name: Enter keeps it, and Escape drops it. An
+    /// empty name changes no workspace, and gives a tab back its terminal's title.
     fn rename_key(&mut self, keystroke: &Keystroke) {
         let Some((id, typed)) = &mut self.renaming else {
             return;
@@ -2477,8 +2751,9 @@ impl AiConsole {
                 if let Some(workspace) = workspace
                     && !name.is_empty()
                 {
-                    workspace.name = Some(name.into());
+                    workspace.name = Some(name.clone().into());
                 }
+                self.rename_tab(id, &name);
                 self.renaming = None;
             }
             "escape" => self.renaming = None,
@@ -2529,6 +2804,18 @@ impl AiConsole {
             Shortcut::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Shortcut::JumpToUnread => self.jump_to_unread(),
             Shortcut::Notifications => self.notes_open = !self.notes_open,
+            Shortcut::NewTab => self.new_tab(cx),
+            Shortcut::NextTab => self.step_tab(1),
+            Shortcut::PreviousTab => self.step_tab(-1),
+            Shortcut::Tab(number) => self.pick_tab(number),
+            Shortcut::RenameTab => {
+                if let Some(tab) = self.focused_pane() {
+                    self.start_tab_rename(tab);
+                }
+            }
+            Shortcut::ReorderTab(dir) => self.reorder_focused(dir),
+            Shortcut::MoveTab(dir) => self.move_tab_toward(dir),
+            Shortcut::Equalize => self.workspaces[self.active].equalize(),
         }
     }
 
@@ -2579,8 +2866,10 @@ impl AiConsole {
         cx: &mut Context<Self>,
     ) -> Option<&mut LiveChat> {
         self.picking = None;
+        // A new tab adds no pane, so a workspace with the most panes still takes one.
+        let tab_of = self.opening_tab.take();
         let workspace = &self.workspaces[self.active];
-        if workspace.panes().len() >= MAX_CHATS {
+        if tab_of.is_none() && workspace.panes().len() >= MAX_CHATS {
             return None;
         }
 
@@ -2611,7 +2900,10 @@ impl AiConsole {
             workspace.folder = folder.to_path_buf();
         }
         let (w, h) = self.area;
-        workspace.tile(id, w, h);
+        match tab_of {
+            Some(pane) => workspace.add_tab(pane, id, usize::MAX),
+            None => workspace.tile(id, w, h),
+        }
 
         let mut chat = LiveChat::new(id, name, model, tool, hidden);
         chat.info.folder = folder.to_path_buf();
@@ -2669,16 +2961,22 @@ impl AiConsole {
         self.chats.last_mut()
     }
 
-    /// The × on a box: end that chat, and hand the keys to the last pane left on screen.
-    /// Closing the setup box checks the tools again, so a new sign-in shows without a restart.
+    /// The × on a box: end that chat, and hand the keys to the tab shown in its place, else
+    /// the last pane left on screen. Closing the setup box checks the tools again, so a new
+    /// sign-in shows without a restart.
     fn close_chat(&mut self, id: u64, cx: &mut Context<Self>) {
         self.chats.retain(|chat| chat.id != id);
+        let mut shown = None;
         for workspace in &mut self.workspaces {
-            workspace.remove(id);
+            shown = shown.or(workspace.remove(id));
         }
 
         if self.focused == Some(id) {
-            self.focused = self.workspaces[self.active].panes().last().copied();
+            let last = self.workspaces[self.active].panes().last().copied();
+            self.focused = shown.or(last);
+        }
+        if self.renaming.as_ref().is_some_and(|(renaming, _)| *renaming == id) {
+            self.renaming = None;
         }
 
         if self.setup == Some(id) {
@@ -2871,6 +3169,7 @@ impl AiConsole {
         let head = if open {
             head.child(self.workspace_title(workspace))
                 .children(badge)
+                .children(self.equalize_icon(workspace, cx))
                 .child(icon(("rename", id), "✎", TEXT).on_click(cx.listener(
                     move |console, _, window, cx| {
                         if let Some(index) = console.workspace_index(workspace_id) {
@@ -2897,7 +3196,7 @@ impl AiConsole {
         };
 
         let panes: Vec<_> = workspace
-            .panes()
+            .chats()
             .into_iter()
             .filter_map(|pane| self.chats.iter().find(|chat| chat.id == pane))
             .map(|chat| {
@@ -2925,14 +3224,20 @@ impl AiConsole {
     /// A workspace's title. While it is renamed, the name typed so far in a blue frame,
     /// with the old name faint until typing starts.
     fn workspace_title(&self, workspace: &Workspace) -> Div {
+        self.name_field(workspace.id, workspace.title().to_string())
+    }
+
+    /// A workspace's or a tab's name (`now`), or while it is renamed, the new name typed so
+    /// far in a blue frame.
+    fn name_field(&self, id: u64, now: String) -> Div {
         let title = div().flex_1().truncate();
         let typed = match &self.renaming {
-            Some((renaming, typed)) if *renaming == workspace.id => typed,
-            _ => return title.child(workspace.title()),
+            Some((renaming, typed)) if *renaming == id => typed,
+            _ => return title.child(now),
         };
 
         let (words, color) = if typed.is_empty() {
-            (workspace.title().to_string(), 0x484f58)
+            (now, 0x484f58)
         } else {
             (format!("{typed}▏"), TEXT)
         };
@@ -3013,8 +3318,9 @@ impl AiConsole {
             }))
     }
 
-    /// One pane's box at its place: "AIConsole · Haiku" on top with signs to split it right
-    /// (◫) or down (⊟), zoom it (⤢) and close it (×); the program's screen below.
+    /// One pane's box at its place: "AIConsole · Haiku" (or its tabs) on top with signs to
+    /// add a tab (+), split it right (◫) or down (⊟), zoom it (⤢) and close the shown tab
+    /// (×); the program's screen below.
     /// Clicking the box sends the keys there.
     fn chat_box(&self, chat: &LiveChat, place: Rect, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = chat.id;
@@ -3058,11 +3364,11 @@ impl AiConsole {
         ));
 
         // A long name ends in "…" so it never pushes the × out of the box.
-        let mut words = format!("{} · {}", chat.name, chat.model);
+        let mut words = format!("{} · {}", chat.label(), chat.model);
         if chat.scrolled_up() {
             words.push_str(" · scrolled up");
         }
-        let title = div().flex_1().truncate().child(words);
+        let title = self.pane_title(chat, words, cx);
 
         let header = div()
             .h(px(HEADER))
@@ -3072,6 +3378,7 @@ impl AiConsole {
             .border_color(rgb(0x30363d))
             .text_color(rgb(0x8b949e))
             .child(title)
+            .child(self.new_tab_icon(id, cx))
             .child(split_right)
             .child(split_down)
             .child(zoom)
@@ -3094,6 +3401,7 @@ impl AiConsole {
             .overflow_hidden()
             .child(header)
             .child(chat.screen_view(cx))
+            .children(cx.has_active_drag().then(|| self.drop_zones(id, cx)))
             .on_click(cx.listener(move |console, _, window, cx| {
                 console.focused = Some(id);
                 window.focus(&console.focus);
@@ -3405,6 +3713,300 @@ impl Render for AiConsole {
             .child(self.sidebar(cx))
             .child(panel)
             .children(self.notes_open.then(|| self.notes_panel(cx)))
+    }
+}
+
+// 9b. Tabs on screen
+//
+// The keys and mouse for tabs (see 8d), as in cmux: + on a pane's top line or Ctrl+Shift+T
+// adds one, a click or Ctrl+Tab picks one, a double click or Ctrl+Alt+R renames it, and
+// dragging moves it within its pane, onto another pane, or onto a pane's edge to split.
+
+/// Where a dragged tab was let go.
+#[derive(Clone, Copy)]
+enum Place {
+    /// On a tab: it goes just before that one.
+    Before,
+    /// On the middle of a pane: it joins that pane's tabs, last.
+    Into,
+    /// On a pane's edge: it becomes a new pane on that side.
+    Edge(Dir),
+}
+
+/// A tab being dragged. It is also what follows the mouse: a box with the tab's name.
+#[derive(Clone)]
+struct DraggedTab {
+    chat: u64,
+    label: SharedString,
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(RING))
+            .bg(rgb(0x30363d))
+            .text_color(rgb(TEXT))
+            .font_family(FONT)
+            .text_size(px(FONT_SIZE))
+            .child(self.label.clone())
+    }
+}
+
+impl AiConsole {
+    /// The pane on screen that has the keys, by the tab it shows.
+    fn focused_pane(&self) -> Option<u64> {
+        let panes = self.workspaces[self.active].panes();
+        self.focused.filter(|id| panes.contains(id))
+    }
+
+    /// A plain terminal as a new, last tab of the focused pane, as cmux's New surface. With
+    /// no pane on screen it opens one.
+    fn new_tab(&mut self, cx: &mut Context<Self>) {
+        self.opening_tab = self.focused_pane();
+        self.open_terminal(None, cx);
+    }
+
+    /// The next (1) or previous (-1) tab of the focused pane, going round.
+    fn step_tab(&mut self, step: isize) {
+        let Some(pane) = self.focused_pane() else {
+            return;
+        };
+        let tabs = self.workspaces[self.active].tabs_of(pane);
+        let at = tabs.iter().position(|&id| id == pane).unwrap_or(0) as isize;
+        let next = (at + step).rem_euclid(tabs.len() as isize) as usize;
+        self.focus_chat(tabs[next]);
+    }
+
+    /// Ctrl+1 to Ctrl+8 pick a tab by its place (0 to 7), and Ctrl+9 (8) the last, as in cmux.
+    fn pick_tab(&mut self, number: usize) {
+        let Some(pane) = self.focused_pane() else {
+            return;
+        };
+        let tabs = self.workspaces[self.active].tabs_of(pane);
+        let index = if number == 8 { tabs.len() - 1 } else { number };
+        if let Some(&tab) = tabs.get(index) {
+            self.focus_chat(tab);
+        }
+    }
+
+    /// Start typing a tab's new name, where its name shows.
+    fn start_tab_rename(&mut self, tab: u64) {
+        self.focus_chat(tab);
+        self.renaming = Some((tab, String::new()));
+    }
+
+    /// Keep a tab's new name. An empty one gives it back its terminal's title. An id that
+    /// is no tab (a workspace's) changes nothing.
+    fn rename_tab(&mut self, tab: u64, name: &str) {
+        if let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == tab) {
+            chat.renamed = (!name.is_empty()).then(|| name.to_string().into());
+        }
+    }
+
+    /// The focused tab moves one place left or right in its pane.
+    fn reorder_focused(&mut self, dir: Dir) {
+        let Some(tab) = self.focused_pane() else {
+            return;
+        };
+        let workspace = &mut self.workspaces[self.active];
+        let at = workspace.tabs_of(tab).iter().position(|&id| id == tab).unwrap_or(0);
+        let index = if dir == Dir::Left { at.saturating_sub(1) } else { at + 1 };
+        workspace.reorder_tab(tab, index);
+    }
+
+    /// The focused tab moves to the pane beside its own toward `dir`, and keeps the keys.
+    fn move_tab_toward(&mut self, dir: Dir) {
+        let Some(tab) = self.focused_pane() else {
+            return;
+        };
+        let (w, h) = self.area;
+        let workspace = &mut self.workspaces[self.active];
+        let Some(to) = neighbor(&workspace.places(w, h), tab, dir) else {
+            return;
+        };
+
+        if workspace.move_tab(tab, to, None) {
+            workspace.zoomed = None;
+            self.focused = Some(tab);
+        }
+    }
+
+    /// A dragged tab was let go on `target`: a tab, or a pane by the tab it shows.
+    fn drop_tab(&mut self, tab: u64, target: u64, place: Place) {
+        let workspace = &mut self.workspaces[self.active];
+        let moved = match place {
+            Place::Before => workspace.move_tab(tab, target, Some(target)),
+            Place::Into => workspace.move_tab(tab, target, None),
+            Place::Edge(dir) => workspace.split_tab(tab, target, dir),
+        };
+
+        if moved {
+            workspace.zoomed = None;
+            self.focused = Some(tab);
+        }
+    }
+
+    /// The left part of a pane's top line: its tabs when it has more than one, else its
+    /// name and model (`words`), which act as its only tab.
+    fn pane_title(&self, chat: &LiveChat, words: String, cx: &mut Context<Self>) -> Stateful<Div> {
+        let tabs = self.workspaces[self.active].tabs_of(chat.id);
+        if tabs.len() < 2 {
+            let name = self.name_field(chat.id, words);
+            return self.tab_handle(chat, name, cx).flex_1().min_w(px(0.));
+        }
+
+        let tabs = tabs
+            .iter()
+            .filter_map(|&tab| self.chats.iter().find(|live| live.id == tab))
+            .map(|tab| self.tab(tab, tab.id == chat.id, cx));
+
+        div()
+            .id(("tabs", chat.id as usize))
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .overflow_hidden()
+            .children(tabs)
+    }
+
+    /// One tab on a pane's top line: its name, a blue dot while it is hidden with unread
+    /// news, and × to close it. The shown tab is lighter.
+    fn tab(&self, chat: &LiveChat, shown: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = chat.id;
+        let dot = (chat.unread > 0 && !shown)
+            .then(|| div().flex_none().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(RING)));
+
+        let close = icon(("close-tab", id as usize), "×", CLOSE_HOVER).on_click(cx.listener(
+            move |console, _, window, cx| {
+                console.close_chat(id, cx);
+                window.focus(&console.focus);
+                cx.stop_propagation();
+                cx.notify();
+            },
+        ));
+
+        let (background, color) = if shown { (0x30363d, TEXT) } else { (0x161b22, 0x8b949e) };
+        let look = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl_2()
+            .rounded_sm()
+            .bg(rgb(background))
+            .text_color(rgb(color))
+            .children(dot)
+            .child(self.name_field(id, chat.label().to_string()))
+            .child(close);
+
+        self.tab_handle(chat, look, cx)
+            .flex_shrink()
+            .min_w(px(48.))
+            .max_w(px(200.))
+    }
+
+    /// What makes a tab act like one: a click shows it, a double click renames it, and it
+    /// can be dragged. Another tab let go on it goes just before it.
+    fn tab_handle(&self, chat: &LiveChat, look: Div, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = chat.id;
+        let dragged = DraggedTab { chat: id, label: chat.label() };
+
+        look.id(("tab", id as usize))
+            .cursor_pointer()
+            .on_click(cx.listener(move |console, event: &gpui::ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    console.start_tab_rename(id);
+                } else {
+                    console.focus_chat(id);
+                }
+                window.focus(&console.focus);
+                // The box under the tab would take the click too and give the keys back to
+                // the tab it showed before.
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            .drag_over::<DraggedTab>(|style, _, _, _| style.bg(rgb(SELECTED)))
+            .on_drop(cx.listener(move |console, dragged: &DraggedTab, window, cx| {
+                console.drop_tab(dragged.chat, id, Place::Before);
+                window.focus(&console.focus);
+                cx.notify();
+            }))
+    }
+
+    /// The + on a pane's top line: a new tab in that pane.
+    fn new_tab_icon(&self, pane: u64, cx: &mut Context<Self>) -> Stateful<Div> {
+        icon(("new-tab", pane as usize), "+", TEXT).on_click(cx.listener(
+            move |console, _, window, cx| {
+                console.focus_chat(pane);
+                console.new_tab(cx);
+                window.focus(&console.focus);
+                cx.stop_propagation();
+                cx.notify();
+            },
+        ))
+    }
+
+    /// While a tab is dragged, a pane's box shows where it can go: an edge makes a new pane
+    /// on that side, the middle adds it to this pane's tabs.
+    fn drop_zones(&self, pane: u64, cx: &mut Context<Self>) -> Div {
+        let zone = |place: Place, left: f32, top: f32, w: f32, h: f32| {
+            div()
+                .absolute()
+                .left(gpui::relative(left))
+                .top(gpui::relative(top))
+                .w(gpui::relative(w))
+                .h(gpui::relative(h))
+                .drag_over::<DraggedTab>(|style, _, _, _| style.bg(gpui::rgba(0x58a6ff40)))
+                .on_drop(cx.listener(move |console, dragged: &DraggedTab, window, cx| {
+                    console.drop_tab(dragged.chat, pane, place);
+                    window.focus(&console.focus);
+                    cx.notify();
+                }))
+        };
+
+        // Below the top line: the middle half, then a quarter along each edge.
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .top(px(HEADER + BOX_PAD))
+            .child(zone(Place::Into, 0.25, 0.25, 0.5, 0.5))
+            .child(zone(Place::Edge(Dir::Left), 0., 0., 0.25, 1.))
+            .child(zone(Place::Edge(Dir::Right), 0.75, 0., 0.25, 1.))
+            .child(zone(Place::Edge(Dir::Up), 0.25, 0., 0.5, 0.25))
+            .child(zone(Place::Edge(Dir::Down), 0.25, 0.75, 0.5, 0.25))
+    }
+
+    /// ⊞ on a workspace's row: every split in it gets the same room (cmux's Equalize splits).
+    /// A grid is equal already, so only splits made by hand show it.
+    fn equalize_icon(
+        &self,
+        workspace: &Workspace,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if !matches!(workspace.layout, Layout::Splits(_)) {
+            return None;
+        }
+        let id = workspace.id;
+
+        let equalize = icon(("equalize", id as usize), "⊞", TEXT).on_click(cx.listener(
+            move |console, _, window, cx| {
+                if let Some(index) = console.workspace_index(id) {
+                    console.workspaces[index].equalize();
+                }
+                window.focus(&console.focus);
+                cx.stop_propagation();
+                cx.notify();
+            },
+        ));
+        Some(equalize)
     }
 }
 
@@ -4906,7 +5508,8 @@ mod tests {
         let key = |text: &str| shortcut(&Keystroke::parse(text).unwrap());
 
         assert_eq!(key("ctrl-shift-n"), Some(Shortcut::NewWorkspace));
-        assert_eq!(key("ctrl-shift-t"), Some(Shortcut::NewTerminal));
+        assert_eq!(key("ctrl-shift-t"), Some(Shortcut::NewTab));
+        assert_eq!(key("ctrl-alt-t"), Some(Shortcut::NewTerminal));
         assert_eq!(key("ctrl-shift-d"), Some(Shortcut::SplitRight));
         assert_eq!(key("ctrl-shift-e"), Some(Shortcut::SplitDown));
         assert_eq!(key("alt-left"), Some(Shortcut::Focus(Dir::Left)));
@@ -4915,8 +5518,8 @@ mod tests {
         assert_eq!(key("alt-shift-up"), Some(Shortcut::Resize(Dir::Up)));
         assert_eq!(key("ctrl-shift-enter"), Some(Shortcut::Zoom));
         assert_eq!(key("ctrl-shift-w"), Some(Shortcut::ClosePane));
-        assert_eq!(key("ctrl-tab"), Some(Shortcut::NextWorkspace));
-        assert_eq!(key("ctrl-shift-tab"), Some(Shortcut::PreviousWorkspace));
+        assert_eq!(key("ctrl-}"), Some(Shortcut::NextWorkspace));
+        assert_eq!(key("ctrl-{"), Some(Shortcut::PreviousWorkspace));
         assert_eq!(key("ctrl-alt-1"), Some(Shortcut::Workspace(0)));
         assert_eq!(key("ctrl-alt-9"), Some(Shortcut::Workspace(8)));
         assert_eq!(key("ctrl-shift-r"), Some(Shortcut::Rename));
@@ -4924,12 +5527,26 @@ mod tests {
         assert_eq!(key("ctrl-shift-u"), Some(Shortcut::JumpToUnread));
         assert_eq!(key("ctrl-shift-i"), Some(Shortcut::Notifications));
 
+        // Tabs, with cmux's own Ctrl keys for them. gpui names Shift+] as "}" and so on.
+        assert_eq!(key("ctrl-tab"), Some(Shortcut::NextTab));
+        assert_eq!(key("ctrl-shift-tab"), Some(Shortcut::PreviousTab));
+        assert_eq!(key("ctrl-1"), Some(Shortcut::Tab(0)));
+        assert_eq!(key("ctrl-9"), Some(Shortcut::Tab(8)));
+        assert_eq!(key("ctrl-alt-r"), Some(Shortcut::RenameTab));
+        assert_eq!(key("ctrl-alt-{"), Some(Shortcut::ReorderTab(Dir::Left)));
+        assert_eq!(key("ctrl-alt-}"), Some(Shortcut::ReorderTab(Dir::Right)));
+        assert_eq!(key("ctrl-alt-shift-left"), Some(Shortcut::MoveTab(Dir::Left)));
+        assert_eq!(key("ctrl-alt-shift-down"), Some(Shortcut::MoveTab(Dir::Down)));
+        assert_eq!(key("ctrl-alt-+"), Some(Shortcut::Equalize));
+
         // These stay the program's: Ctrl with a plain letter, Claude's Alt keys, Ctrl+arrows.
         let programs = [
             "ctrl-c", "ctrl-d", "ctrl-t", "ctrl-w", "ctrl-e", "ctrl-n", "ctrl-r", "ctrl-b",
             "ctrl-u", "ctrl-i",
             "ctrl-l", "ctrl-v", "alt-v", "alt-enter", "alt-b", "ctrl-left", "shift-tab",
             "tab", "enter", "shift-enter", "ctrl-alt-0", "ctrl-alt-x", "a", "shift-a",
+            // Ctrl+0 and Ctrl+@ (Ctrl+Shift+2) stay the program's next to Ctrl+1 to 9.
+            "ctrl-0", "ctrl-@", "ctrl-[", "ctrl-]", "ctrl-alt-shift-x",
         ];
         for text in programs {
             assert_eq!(key(text), None, "{text}");
@@ -5033,5 +5650,147 @@ mod tests {
 
         let found = ports_of(std::process::id(), &process_pairs(), &listening_ports());
         assert!(found.contains(&port), "{port} not in {found:?}");
+    }
+
+    /// Panes 1 and 2 side by side; 1 has tabs 1, 4 and 5, with 4 shown and focused.
+    fn tabbed() -> Workspace {
+        let mut workspace = one_beside_two();
+        workspace.remove(3);
+        workspace.add_tab(1, 4, 9);
+        workspace.add_tab(4, 5, 9);
+        workspace.show_tab(4);
+        workspace.focused = Some(4);
+        workspace
+    }
+
+    #[test]
+    fn tabs_are_added_shown_and_listed() {
+        let workspace = tabbed();
+
+        // The layout holds the shown tab; the pane's list holds them all, in order.
+        assert_eq!(workspace.panes(), vec![4, 2]);
+        assert_eq!(workspace.tabs_of(5), vec![1, 4, 5]);
+        assert_eq!(workspace.tabs_of(2), vec![2]);
+        assert_eq!(workspace.chats(), vec![1, 4, 5, 2]);
+        assert_eq!(workspace.shown_of(1), Some(4));
+
+        // A new tab goes where it is put, and shows. Showing another hands the place over.
+        let mut workspace = tabbed();
+        workspace.add_tab(2, 6, 0);
+        assert_eq!((workspace.panes(), workspace.tabs_of(2)), (vec![4, 6], vec![6, 2]));
+        assert_eq!(workspace.show_tab(2), Some(6));
+        assert_eq!(workspace.show_tab(2), None);
+        assert_eq!(workspace.panes(), vec![4, 2]);
+    }
+
+    #[test]
+    fn closing_a_tab_shows_the_one_to_its_right() {
+        // The shown middle tab goes: the one to its right shows, and takes focus and zoom.
+        let mut workspace = tabbed();
+        workspace.zoomed = Some(4);
+        assert_eq!(workspace.remove(4), Some(5));
+        assert_eq!(workspace.panes(), vec![5, 2]);
+        assert_eq!((workspace.focused, workspace.zoomed), (Some(5), Some(5)));
+
+        // The last tab goes: the new last shows. One tab left means no list.
+        assert_eq!(workspace.remove(5), Some(1));
+        assert_eq!(workspace.panes(), vec![1, 2]);
+        assert!(workspace.tabs.is_empty());
+
+        // A hidden tab goes: nothing else moves.
+        let mut workspace = tabbed();
+        assert_eq!(workspace.remove(1), None);
+        assert_eq!((workspace.panes(), workspace.tabs_of(4)), (vec![4, 2], vec![4, 5]));
+
+        // The pane's last tab goes: the pane goes, as before tabs.
+        workspace.remove(4);
+        workspace.remove(5);
+        assert_eq!(workspace.layout, Layout::Grid(vec![2]));
+    }
+
+    #[test]
+    fn tabs_move_between_panes_and_split_off() {
+        // Before another tab in its own pane: only the order changes, and it shows.
+        let mut workspace = tabbed();
+        assert!(workspace.move_tab(5, 1, Some(1)));
+        assert_eq!((workspace.tabs_of(1), workspace.panes()), (vec![5, 1, 4], vec![5, 2]));
+
+        // Into another pane, last: it shows there, and its old pane shows the next tab.
+        let mut workspace = tabbed();
+        assert!(workspace.move_tab(4, 2, None));
+        assert_eq!((workspace.tabs_of(2), workspace.panes()), (vec![2, 4], vec![5, 4]));
+        assert_eq!(workspace.tabs_of(1), vec![1, 5]);
+
+        // A pane's only tab moved away takes its pane with it.
+        assert!(workspace.move_tab(2, 1, Some(5)));
+        assert!(workspace.move_tab(4, 1, None));
+        assert_eq!(workspace.layout, Layout::Grid(vec![4]));
+        assert_eq!(workspace.tabs_of(4), vec![1, 2, 5, 4]);
+        assert!(!workspace.move_tab(9, 1, None));
+
+        // Let go on a pane's left edge: a new pane on that side, right of the old split.
+        let mut workspace = tabbed();
+        assert!(workspace.split_tab(4, 2, Dir::Left));
+        assert_eq!(workspace.panes(), vec![5, 4, 2]);
+        assert_eq!(workspace.tabs_of(1), vec![1, 5]);
+
+        // On its own pane's bottom edge: it leaves its pane for a new one below.
+        let mut workspace = tabbed();
+        assert!(workspace.split_tab(4, 4, Dir::Down));
+        assert_eq!(workspace.panes(), vec![5, 4, 2]);
+        let places = workspace.places(1000., 600.);
+        assert!(places[1].1.y > places[0].1.y, "{places:?}");
+
+        // A pane's only tab can't split off its own pane.
+        assert!(!workspace.split_tab(2, 2, Dir::Up));
+    }
+
+    #[test]
+    fn equalize_gives_every_pane_the_same_room() {
+        // 1 | (2 | 3), squeezed by hand to 20% and 70%.
+        let mut workspace = Workspace::new(0, PathBuf::new());
+        workspace.tile(1, 1000., 600.);
+        workspace.split(1, 2, true);
+        workspace.split(2, 3, true);
+        workspace.split(3, 4, false);
+        let Layout::Splits(Node::Split { share, second, .. }) = &mut workspace.layout else {
+            panic!("not split");
+        };
+        *share = 0.2;
+        if let Node::Split { share, .. } = second.as_mut() {
+            *share = 0.7;
+        }
+
+        // Three columns the same width, give or take the gaps between them (195, 548 and
+        // 226 before); 3 and 4 stacked share theirs in halves.
+        workspace.equalize();
+        let places = workspace.places(1000., 600.);
+        let widths: Vec<f32> = places.iter().take(3).map(|place| place.1.w).collect();
+        let wide = widths.iter().copied().fold(0., f32::max);
+        let narrow = widths.iter().copied().fold(f32::MAX, f32::min);
+        assert!(wide - narrow < GAP, "{widths:?}");
+        assert!((places[2].1.h - places[3].1.h).abs() < 0.01, "{places:?}");
+    }
+
+    #[test]
+    fn tabs_are_named_by_their_terminal_title() {
+        assert_eq!(tab_title("build"), Some("build".into()));
+        assert_eq!(tab_title("  ✳ Fix the tests\u{7} "), Some("✳ Fix the tests".into()));
+        assert_eq!(tab_title(r"C:\Program Files\PowerShell\7\pwsh.exe"), None);
+        assert_eq!(tab_title(r"C:\Windows\system32\cmd.exe"), None);
+        assert_eq!(tab_title(""), None);
+
+        // OSC 2 and OSC 0 from the program name the chat; a name given by hand wins.
+        let dir = std::env::temp_dir();
+        let (hidden, _output) = start_hidden_terminal(&["cmd".into()], &dir, &[]).unwrap();
+        let mut chat = LiveChat::new(0, "NoahR".into(), "pwsh", None, hidden);
+        assert_eq!(chat.label(), "NoahR");
+        chat.feed(b"\x1b]2;build\x07");
+        assert_eq!(chat.label(), "build");
+        chat.feed(b"\x1b]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x1b\\");
+        assert_eq!(chat.label(), "NoahR");
+        chat.feed(b"\x1b]0;tests\x07");
+        chat.renamed = Some("mine".into());
+        assert_eq!(chat.label(), "mine");
     }
 }
