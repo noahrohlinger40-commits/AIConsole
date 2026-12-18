@@ -20,8 +20,8 @@ use gpui::{Context, Keystroke};
 use serde_json::{Value, json};
 
 use super::{
-    AiConsole, CLAUDE, CODEX, MAX_CHATS, Status, TOOLS, Tool, chat_command, find_in, fresh_path,
-    settings_folder, short,
+    AiConsole, CLAUDE, CODEX, MAX_CHATS, Status, TOOLS, Tool, chat_command, settings_folder,
+    shell_command, short,
 };
 
 /// A request from a connection, and where its answer goes.
@@ -127,13 +127,14 @@ fn text_param<'a>(params: &'a Value, name: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing param: {name}"))
 }
 
-/// The chat a request is about: a number, or a number in quotes.
-fn chat_param(params: &Value) -> Result<u64, String> {
-    let chat = params.get("chat").ok_or("missing param: chat")?;
+/// The chat or workspace a request is about: a number, or a number in quotes.
+fn number_param(params: &Value, name: &str) -> Result<u64, String> {
+    let value = params.get(name).ok_or_else(|| format!("missing param: {name}"))?;
 
-    chat.as_u64()
-        .or_else(|| chat.as_str().and_then(|text| text.trim().parse().ok()))
-        .ok_or_else(|| "param chat must be a number".to_string())
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        .ok_or_else(|| format!("param {name} must be a number"))
 }
 
 /// The status named on a command line, like "needs-you".
@@ -158,7 +159,7 @@ impl AiConsole {
         cx.notify();
     }
 
-    /// The command table. Workspace commands join it after the merge.
+    /// The command table.
     fn run_method(
         &mut self,
         method: &str,
@@ -174,8 +175,7 @@ impl AiConsole {
 
             "chat.focus" => {
                 let id = self.known_chat(params)?;
-                self.focused = Some(id);
-                self.picking = None;
+                self.focus_chat(id);
                 Ok(json!({}))
             }
 
@@ -233,12 +233,29 @@ impl AiConsole {
                 Ok(json!({}))
             }
 
+            "workspace.list" => Ok(self.workspace_list()),
+
+            // A new workspace comes on screen with one terminal, like Ctrl+Shift+N.
+            "workspace.new" => {
+                let id = self.next_id;
+                self.new_workspace(cx);
+                Ok(json!({ "workspace": id }))
+            }
+
+            "workspace.select" => {
+                let id = number_param(params, "workspace")?;
+                let index = self.workspace_index(id);
+                let index = index.ok_or_else(|| format!("no workspace {id}"))?;
+                self.switch_to(index);
+                Ok(json!({}))
+            }
+
             _ => Err(format!("unknown method: {method}")),
         }
     }
 
     fn known_chat(&self, params: &Value) -> Result<u64, String> {
-        let id = chat_param(params)?;
+        let id = number_param(params, "chat")?;
         if self.chats.iter().any(|chat| chat.id == id) {
             return Ok(id);
         }
@@ -266,16 +283,31 @@ impl AiConsole {
         Value::Array(chats.collect())
     }
 
-    /// A new chat: a model starts Claude or Codex, a command starts that program, and
-    /// neither starts a plain shell (where a typed `claude` goes through the shim).
+    fn workspace_list(&self) -> Value {
+        let rows = self.workspaces.iter().enumerate().map(|(index, workspace)| {
+            json!({
+                "id": workspace.id,
+                "name": workspace.title().as_ref(),
+                "folder": workspace.folder.display().to_string(),
+                "active": index == self.active,
+                "panes": workspace.panes(),
+                "unread": self.unread_in(workspace),
+            })
+        });
+        Value::Array(rows.collect())
+    }
+
+    /// A new chat in the workspace on screen: a model starts Claude or Codex, a command
+    /// starts that program, and neither starts a plain terminal, as Ctrl+Shift+T does
+    /// (where a typed `claude` goes through the shim).
     fn chat_new(&mut self, params: &Value, cx: &mut Context<Self>) -> Result<Value, String> {
         let folder = PathBuf::from(text_param(params, "folder")?);
         let model = params.get("model").and_then(Value::as_str);
         let command = params.get("command").and_then(Value::as_str);
         let id = self.next_id;
 
-        if self.chats.len() >= MAX_CHATS {
-            return Err(format!("there are already {MAX_CHATS} chats"));
+        if self.workspaces[self.active].panes().len() >= MAX_CHATS {
+            return Err(format!("this workspace already has {MAX_CHATS} panes"));
         }
 
         if let Some(model) = model {
@@ -288,9 +320,15 @@ impl AiConsole {
                 .ok_or_else(|| format!("unknown model: {model}"))?;
             self.start_chat(folder, tool, name, cx);
         } else {
-            let words = shell_words(command, fresh_path().as_deref());
+            let (words, label) = match command {
+                Some(command) => {
+                    let words = command.split_whitespace().map(String::from).collect();
+                    (words, "Terminal")
+                }
+                None => shell_command(),
+            };
             let name = super::folder_name(&folder).into();
-            if let Some(chat) = self.open_box(&words, &folder, name, "Terminal", None, cx) {
+            if let Some(chat) = self.open_box(&words, &folder, name, label, None, cx) {
                 chat.shown = true;
             }
         }
@@ -301,18 +339,6 @@ impl AiConsole {
         }
         Ok(json!({ "chat": id }))
     }
-
-}
-
-/// What a plain terminal runs: the given command, or PowerShell 7, or Windows PowerShell.
-fn shell_words(command: Option<&str>, path: Option<&std::ffi::OsStr>) -> Vec<String> {
-    if let Some(command) = command {
-        return command.split_whitespace().map(String::from).collect();
-    }
-
-    let has_pwsh = path.is_some_and(|path| find_in(path, "pwsh").is_some());
-    let shell = if has_pwsh { "pwsh" } else { "powershell" };
-    vec![shell.into(), "-NoLogo".into()]
 }
 
 // 14.2 Port files
@@ -379,9 +405,9 @@ pub fn is_command(word: &str) -> bool {
     COMMANDS.contains(&word)
 }
 
-const COMMANDS: [&str; 10] = [
+const COMMANDS: [&str; 13] = [
     "ping", "list", "new", "focus", "close", "send", "send-key", "read-screen", "notify",
-    "set-status",
+    "set-status", "list-workspaces", "new-workspace", "select-workspace",
 ];
 
 /// Turn a command line into a method and its params. `chat` is the pane's own chat,
@@ -441,6 +467,14 @@ pub fn build_call(
             let params = json!({ "chat": target()?, "text": said, "state": flag("state") });
             ("status.set", params)
         }
+        "list-workspaces" => ("workspace.list", json!({})),
+        "new-workspace" => ("workspace.new", json!({})),
+        // `select-workspace 3` or `select-workspace --workspace 3`.
+        "select-workspace" => {
+            let workspace = flag("workspace").or_else(|| words.first().map(|word| json!(word)));
+            let workspace = workspace.ok_or("which workspace? use --workspace N")?;
+            ("workspace.select", json!({ "workspace": workspace }))
+        }
         other => return Err(format!("unknown command: {other}")),
     };
     Ok((method, params, want_json))
@@ -462,6 +496,23 @@ pub fn render(method: &str, result: &Value) -> String {
                     let id = &chat["id"];
                     let (name, status, folder) = (field("name"), field("status"), field("folder"));
                     format!("{mark} {id}  {name}  {status}  {folder}")
+                })
+                .collect();
+            lines.join("\n")
+        }
+        "workspace.new" => format!("workspace {}", result["workspace"]),
+        "workspace.list" => {
+            let rows = result.as_array().map(Vec::as_slice).unwrap_or_default();
+            let lines: Vec<String> = rows
+                .iter()
+                .map(|workspace| {
+                    let mark = if workspace["active"] == true { "*" } else { " " };
+                    let id = &workspace["id"];
+                    let name = workspace["name"].as_str().unwrap_or_default();
+                    let folder = workspace["folder"].as_str().unwrap_or_default();
+                    let panes = workspace["panes"].as_array().map_or(0, Vec::len);
+                    let unread = &workspace["unread"];
+                    format!("{mark} {id}  {name}  {panes} panes  {unread} unread  {folder}")
                 })
                 .collect();
             lines.join("\n")
@@ -601,14 +652,14 @@ pub fn write_shims(folder: &Path, app: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::tests::printed;
-    use crate::{listen_for_hooks, start_hidden_terminal};
+    use crate::{fresh_path, listen_for_hooks, start_hidden_terminal};
 
     /// A stand-in for the window's command table: ping works, a chat needs its number.
     fn fake_table(method: &str, params: &Value) -> Result<Value, String> {
         match method {
             "system.ping" => Ok(json!({ "pong": true })),
             "chat.send_text" => {
-                let chat = chat_param(params)?;
+                let chat = number_param(params, "chat")?;
                 let text = text_param(params, "text")?;
                 Ok(json!({ "chat": chat, "text": text }))
             }
@@ -708,6 +759,17 @@ mod tests {
         assert_eq!(build("send hi", None).unwrap_err(), "which chat? use --chat N");
         assert_eq!(build("focus --chat", None).unwrap_err(), "--chat needs a value");
         assert!(is_command("read-screen") && !is_command("notifyy"));
+
+        // Workspaces: listed, made, and picked by a plain number or --workspace.
+        assert_eq!(build("list-workspaces", None).unwrap().0, "workspace.list");
+        assert_eq!(build("new-workspace", None).unwrap().0, "workspace.new");
+        let (method, params, _) = build("select-workspace 4", None).unwrap();
+        assert_eq!((method, params), ("workspace.select", json!({ "workspace": "4" })));
+        let (_, params, _) = build("select-workspace --workspace 5", None).unwrap();
+        assert_eq!(params, json!({ "workspace": "5" }));
+        let missing = build("select-workspace", None).unwrap_err();
+        assert_eq!(missing, "which workspace? use --workspace N");
+        assert!(is_command("select-workspace"));
     }
 
     #[test]
@@ -719,6 +781,17 @@ mod tests {
         let text = render("chat.list", &chats);
         assert_eq!(text, "* 0  Notes  Working  C:\\b\n  1  Geo  Ready  C:\\g");
         assert_eq!(render("chat.read_screen", &json!({ "text": "hi" })), "hi");
+
+        let workspaces = json!([
+            { "id": 0, "name": "merge", "folder": r"C:\m", "active": false, "panes": [1, 2],
+              "unread": 1 },
+            { "id": 3, "name": "Notes", "folder": r"C:\b", "active": true, "panes": [4],
+              "unread": 0 },
+        ]);
+        let text = render("workspace.list", &workspaces);
+        let want = "  0  merge  2 panes  1 unread  C:\\m\n* 3  Notes  1 panes  0 unread  C:\\b";
+        assert_eq!(text, want);
+        assert_eq!(render("workspace.new", &json!({ "workspace": 7 })), "workspace 7");
     }
 
     #[test]
