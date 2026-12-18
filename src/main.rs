@@ -155,12 +155,6 @@ impl Status {
             _ => self,
         }
     }
-
-    /// A hook's news sets the status, except on a program that ended. Hooks run in the
-    /// background, so a Stop can land after the program has gone.
-    fn after_hook(self, news: Status) -> Status {
-        if self == Status::Ended { self } else { news }
-    }
 }
 
 fn row_background(focused: bool) -> u32 {
@@ -863,8 +857,6 @@ fn key_bytes(encoder: &mut Encoder, terminal: &Terminal, keystroke: &Keystroke) 
     mods.set(Mods::CTRL, keystroke.modifiers.control);
     mods.set(Mods::SUPER, keystroke.modifiers.platform);
 
-    // gpui on Windows gives the space bar no text, so it is filled in here.
-    // Ctrl+Space keeps no text, so Ghostty sends its own control byte.
     // Ghostty sends nothing for these Ctrl keys, so they get their control byte here:
     // Ctrl+[ is Escape, Ctrl+Shift+2 is Ctrl+@ (zero), Ctrl+- is the undo byte.
     if keystroke.modifiers.control && !keystroke.modifiers.alt {
@@ -877,6 +869,8 @@ fn key_bytes(encoder: &mut Encoder, terminal: &Terminal, keystroke: &Keystroke) 
         }
     }
 
+    // gpui on Windows gives the space bar no text, so it is filled in here.
+    // Ctrl+Space keeps no text, so Ghostty sends its own control byte.
     let text = match keystroke.key.as_str() {
         "space" if !keystroke.modifiers.control => Some(" ".to_string()),
         _ => keystroke.key_char.clone(),
@@ -1478,10 +1472,11 @@ impl AiConsole {
             return;
         };
 
+        // Hooks run in the background, so a Stop can land after the program ended.
         if live.status == Status::Ended {
             return;
         }
-        live.status = live.status.after_hook(status);
+        live.status = status;
         if let Some(words) = words {
             live.last = short(&words).into();
         }
@@ -2459,7 +2454,6 @@ mod tests {
         assert_eq!(key_bytes(&mut encoder, &terminal, &press("up")), b"\x1b[A");
     }
 
-
     #[test]
     fn every_used_key_has_its_bytes() {
         let terminal = Terminal::new(TerminalOptions::default()).unwrap();
@@ -2581,12 +2575,6 @@ mod tests {
 
         let heard = news.recv_blocking().unwrap();
         assert_eq!(heard, (7, "{\"hook_event_name\":\"Stop\"}".to_string()));
-    }
-
-    #[test]
-    fn late_news_does_not_revive_an_ended_chat() {
-        assert_eq!(Status::Ended.after_hook(Status::Done), Status::Ended);
-        assert_eq!(Status::Working.after_hook(Status::Done), Status::Done);
     }
 
     #[test]
