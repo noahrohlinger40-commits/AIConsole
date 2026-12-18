@@ -92,10 +92,10 @@ const PROBLEM: u32 = 0xff7b72;
 /// is behind the window, and the app paints these over it: a smoked tint on the whole
 /// window, a slightly lighter sidebar, darker chat boxes so their text reads over any
 /// wallpaper, thin light edges, and light rows and buttons.
-const GLASS_TINT: u32 = 0x0a0d12b3;
-const SIDEBAR_GLASS: u32 = 0xffffff08;
-const BOX_GLASS: u32 = 0x0d1117bf;
-const EDGE: u32 = 0xffffff1f;
+const GLASS_TINT: u32 = 0x0a0d1226;
+const SIDEBAR_GLASS: u32 = 0xffffff0a;
+const BOX_GLASS: u32 = 0x0d111759;
+const EDGE: u32 = 0xffffff2e;
 const FOCUS_EDGE: u32 = 0x388bfdb3;
 const ROW: u32 = 0xffffff0d;
 const ROW_FOCUSED: u32 = 0xffffff1a;
