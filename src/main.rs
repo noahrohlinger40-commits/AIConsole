@@ -29,10 +29,13 @@
 // it, because that is where error messages show while building.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
@@ -44,10 +47,11 @@ use ghostty_vt::style::RgbColor;
 use ghostty_vt::terminal::{Mode, ScrollViewport};
 use ghostty_vt::{Event, Terminal, TerminalOptions};
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, Div, ElementId, FocusHandle, FontStyle,
-    FontWeight, KeyDownEvent, Keystroke, PathPromptOptions, ScrollWheelEvent, SharedString,
-    Stateful, StrikethroughStyle, StyledText, TextRun, TitlebarOptions, UnderlineStyle, Window,
-    WindowBounds, WindowOptions, div, font, prelude::*, px, rgb, size,
+    AnyElement, App, Application, Bounds, ClipboardItem, Context, Div, ElementId, FocusHandle,
+    FontStyle, FontWeight, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollWheelEvent, SharedString, Stateful,
+    StrikethroughStyle, StyledText, TextRun, TitlebarOptions, UnderlineStyle, Window,
+    WindowBounds, WindowOptions, canvas, div, font, prelude::*, px, rgb, size,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use windows::Data::Xml::Dom::XmlDocument;
@@ -70,6 +74,8 @@ const ROW_HEIGHT: f32 = 18.;
 const FONT: &str = "Cascadia Mono";
 const TEXT: u32 = 0xe6edf3;
 const BACKGROUND: u32 = 0x0d1117;
+/// The background of selected letters.
+const SELECTED: u32 = 0x264f78;
 
 /// Sidebar widths, open and closed.
 const SIDEBAR_OPEN: f32 = 260.;
@@ -584,6 +590,9 @@ struct Piece {
 struct ScreenRow {
     text: SharedString,
     pieces: Vec<Piece>,
+    /// Where each column's letter starts in `text` (a wide letter's two columns share one),
+    /// then one last entry for the end of the text.
+    starts: Vec<usize>,
 }
 
 /// Ghostty's tools for walking the screen row by row and cell by cell.
@@ -608,7 +617,7 @@ impl ScreenReader {
         self.try_read(terminal).unwrap_or_else(|err| {
             let text: SharedString = format!("Ghostty error: {err:?}").into();
             let pieces = vec![Piece { len: text.len(), look: Look::default() }];
-            vec![ScreenRow { text, pieces }]
+            vec![ScreenRow { text, pieces, starts: Vec::new() }]
         })
     }
 
@@ -627,18 +636,21 @@ impl ScreenReader {
         while let Some(row) = row_iter.next() {
             let mut text = String::new();
             let mut pieces: Vec<Piece> = Vec::new();
+            let mut starts: Vec<usize> = Vec::new();
             let mut cell_iter = self.cells.update(row)?;
             let mut x = 0;
 
             while let Some(cell) = cell_iter.next() {
                 // A wide letter (emoji, Chinese) takes two cells; the second one is empty.
                 if cell.raw_cell()?.wide()? == CellWide::SpacerTail {
+                    starts.push(starts.last().copied().unwrap_or(0));
                     x += 1;
                     continue;
                 }
 
                 // An empty cell is a space, so backgrounds and columns still line up.
                 let before = text.len();
+                starts.push(before);
                 cell.graphemes_utf8(&mut text)?;
                 if text.len() == before {
                     text.push(' ');
@@ -665,9 +677,11 @@ impl ScreenReader {
                 x += 1;
             }
 
+            starts.push(text.len());
             screen.push(ScreenRow {
                 text: text.into(),
                 pieces,
+                starts,
             });
             y += 1;
         }
@@ -724,6 +738,72 @@ fn text_run(piece: &Piece) -> TextRun {
         underline,
         strikethrough,
     }
+}
+
+/// Some letters on screen the person picked with the mouse, and the text they hold.
+/// Cells are (column, row). The text is what was highlighted when it was picked.
+struct Selection {
+    from: (usize, usize),
+    to: (usize, usize),
+    text: String,
+}
+
+/// The bytes of one row's text that the selection covers, if it reaches that row.
+/// Selecting runs like reading: along the first row, across the middle ones, then the last.
+fn selected_bytes(
+    row: &ScreenRow,
+    y: usize,
+    from: (usize, usize),
+    to: (usize, usize),
+) -> Option<Range<usize>> {
+    let (first, last) = if (from.1, from.0) <= (to.1, to.0) { (from, to) } else { (to, from) };
+    if y < first.1 || y > last.1 || row.starts.len() < 2 {
+        return None;
+    }
+
+    // The last entry of `starts` is the end of the text, not a column.
+    let last_col = row.starts.len() - 2;
+    let a = if y == first.1 { first.0.min(last_col) } else { 0 };
+    let b = if y == last.1 { last.0.min(last_col) } else { last_col };
+
+    // The last letter ends where the next one starts (a wide letter spans two columns).
+    let end = row.starts[b..].iter().find(|&&at| at > row.starts[b]);
+    Some(row.starts[a]..end.copied().unwrap_or(row.text.len()))
+}
+
+/// The text a selection holds: no trailing spaces on a line, lines joined with CRLF.
+fn selected_text(screen: &[ScreenRow], from: (usize, usize), to: (usize, usize)) -> String {
+    let lines: Vec<&str> = screen
+        .iter()
+        .enumerate()
+        .filter_map(|(y, row)| Some(row.text[selected_bytes(row, y, from, to)?].trim_end()))
+        .collect();
+    lines.join("\r\n")
+}
+
+/// The same pieces, with the bytes in `range` drawn on the selection's background.
+fn highlight(pieces: &[Piece], range: Range<usize>) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut at = 0;
+
+    for piece in pieces {
+        let end = at + piece.len;
+        let (from, to) = (range.start.max(at), range.end.min(end));
+        let picked = Look { bg: Some(SELECTED), ..piece.look };
+
+        if from >= to {
+            add_letter(&mut out, piece.len, piece.look);
+        } else {
+            let parts = [(from - at, piece.look), (to - from, picked), (end - to, piece.look)];
+            for (len, look) in parts {
+                if len > 0 {
+                    add_letter(&mut out, len, look);
+                }
+            }
+        }
+        at = end;
+    }
+    out
 }
 
 // 6. Keys
@@ -828,6 +908,11 @@ struct LiveChat {
     scroll_left: f32,
     /// The chat's last toast. Windows tells it about a click only while it is kept.
     toast: Option<ToastNotification>,
+    /// Where the screen starts in the window, for turning a mouse spot into a cell.
+    screen_at: Rc<Cell<Point<Pixels>>>,
+    /// The cell the mouse went down on, while the button is held.
+    pressed: Option<(usize, usize)>,
+    selection: Option<Selection>,
 }
 
 impl LiveChat {
@@ -866,6 +951,9 @@ impl LiveChat {
             shown: false,
             scroll_left: 0.,
             toast: None,
+            screen_at: Rc::default(),
+            pressed: None,
+            selection: None,
         }
     }
 
@@ -1002,8 +1090,46 @@ impl LiveChat {
         !self.terminal.is_viewport_active().unwrap_or(true)
     }
 
+    /// The cell (column, row) under a mouse spot, held inside the screen.
+    fn cell_at(&self, spot: Point<Pixels>, cell_w: f32) -> (usize, usize) {
+        let from = self.screen_at.get();
+        let col = (f32::from(spot.x - from.x) / cell_w).max(0.) as usize;
+        let row = (f32::from(spot.y - from.y) / ROW_HEIGHT).max(0.) as usize;
+        let cols = usize::from(self.terminal.cols().unwrap_or(COLS));
+        (col.min(cols - 1), row.min(self.screen.len().saturating_sub(1)))
+    }
+
+    /// The mouse went down: a drag from here picks letters. A plain click picks none.
+    fn press_at(&mut self, spot: Point<Pixels>, cell_w: f32) {
+        self.pressed = Some(self.cell_at(spot, cell_w));
+        self.selection = None;
+    }
+
+    /// The mouse moved with the button held: pick everything from the press to here.
+    fn drag_to(&mut self, spot: Point<Pixels>, cell_w: f32) {
+        let Some(from) = self.pressed else {
+            return;
+        };
+        let to = self.cell_at(spot, cell_w);
+        self.selection = (to != from).then(|| Selection {
+            from,
+            to,
+            text: selected_text(&self.screen, from, to),
+        });
+    }
+
+    /// The picked letters, but only while the screen still shows what was picked.
+    /// When the program redraws those letters, the pick is dropped (it comes back only if
+    /// the same text returns), so what is copied is always what was highlighted.
+    fn picked(&self) -> Option<&Selection> {
+        self.selection
+            .as_ref()
+            .filter(|pick| selected_text(&self.screen, pick.from, pick.to) == pick.text)
+    }
+
     /// Typing or pasting jumps back to the newest lines, like other terminals.
     fn jump_to_newest(&mut self) {
+        self.selection = None;
         if self.scrolled_up() {
             self.terminal.scroll_viewport(ScrollViewport::Bottom);
             self.screen = self.reader.read(&self.terminal);
@@ -1011,15 +1137,61 @@ impl LiveChat {
     }
 
     /// Claude's screen, once the chat has had its first key; empty before that.
-    fn screen_view(&self) -> Div {
-        let screen = div().line_height(px(ROW_HEIGHT));
+    /// Dragging the mouse over it picks letters.
+    fn screen_view(&self, cx: &mut Context<AiConsole>) -> Stateful<Div> {
+        // The invisible canvas only tells the chat where its screen is in the window.
+        let screen_at = self.screen_at.clone();
+        let place = canvas(move |bounds, _, _| screen_at.set(bounds.origin), |_, _, _, _| {});
+
+        let id = self.id;
+        let screen = div()
+            .id(("screen", id as usize))
+            .relative()
+            .line_height(px(ROW_HEIGHT))
+            .child(place.absolute().size_full())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |console, event: &MouseDownEvent, window, cx| {
+                    let cell_w = cell_advance(window);
+                    if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
+                        chat.press_at(event.position, cell_w);
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |console, event: &MouseMoveEvent, window, cx| {
+                let cell_w = cell_advance(window);
+                let held = event.pressed_button == Some(MouseButton::Left);
+                if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
+                    if held {
+                        chat.drag_to(event.position, cell_w);
+                    } else {
+                        chat.pressed = None;
+                    }
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |console, _: &MouseUpEvent, _, _| {
+                    if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
+                        chat.pressed = None;
+                    }
+                }),
+            );
         if !self.shown {
             return screen;
         }
 
         // Each row is one line of text drawn in pieces, each with its own colors.
-        let rows = self.screen.iter().map(|row| {
-            let runs = row.pieces.iter().map(text_run).collect();
+        let picked = self.picked();
+        let rows = self.screen.iter().enumerate().map(|(y, row)| {
+            let range = picked.and_then(|pick| selected_bytes(row, y, pick.from, pick.to));
+            let pieces = match range {
+                Some(range) => highlight(&row.pieces, range),
+                None => row.pieces.clone(),
+            };
+            let runs = pieces.iter().map(text_run).collect();
             let text = StyledText::new(row.text.clone()).with_runs(runs);
             div().whitespace_nowrap().child(text)
         });
@@ -1424,6 +1596,14 @@ impl AiConsole {
             return;
         };
 
+        // Ctrl+C with letters picked copies them. With none, it goes to the program as usual.
+        let picked = chat.picked().map(|pick| pick.text.clone());
+        if keystroke.modifiers.control && keystroke.key == "c" && let Some(text) = picked {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            chat.selection = None;
+            return;
+        }
+
         // Ctrl+V pastes text, like in Windows Terminal. (Claude pastes pictures with Alt+V.)
         if keystroke.modifiers.control && keystroke.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -1570,7 +1750,7 @@ impl AiConsole {
             .rounded_md()
             .overflow_hidden()
             .child(header)
-            .child(chat.screen_view())
+            .child(chat.screen_view(cx))
             .on_click(cx.listener(move |console, _, window, cx| {
                 console.focused = Some(id);
                 window.focus(&console.focus);
@@ -1699,17 +1879,22 @@ impl AiConsole {
     }
 }
 
+/// The width of one letter of the terminal font: the space it takes, not just its ink.
+fn cell_advance(window: &Window) -> f32 {
+    let font_id = window.text_system().resolve_font(&font(FONT));
+    window
+        .text_system()
+        .ch_advance(font_id, px(FONT_SIZE))
+        .map(f32::from)
+        .unwrap_or(FONT_SIZE * 0.6)
+}
+
 impl Render for AiConsole {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Measure one letter of the terminal font, then fit every chat's terminal to its box.
         // The advance is the space a letter takes; ch_width is only its ink, which is
         // narrower, and made the terminals wider than their boxes.
-        let font_id = window.text_system().resolve_font(&font(FONT));
-        let cell_w = window
-            .text_system()
-            .ch_advance(font_id, px(FONT_SIZE))
-            .map(f32::from)
-            .unwrap_or(FONT_SIZE * 0.6);
+        let cell_w = cell_advance(window);
         let cell_px = (cell_w.round() as u32, ROW_HEIGHT as u32);
 
         let viewport = window.viewport_size();
@@ -2016,6 +2201,46 @@ mod tests {
         let mut terminal = Terminal::new(size).unwrap();
         terminal.vt_write(bytes);
         ScreenReader::new().read(&terminal)
+    }
+
+    #[test]
+    fn picked_letters_become_text() {
+        // Row 1 holds a wide letter in columns 2 and 3, then "cd" and trailing spaces.
+        let screen = small_screen("hello world\r\nab\u{4f60}cd   \r\nxyz".as_bytes());
+
+        // One row.
+        assert_eq!(selected_text(&screen, (0, 0), (4, 0)), "hello");
+
+        // Several rows, and the same pick dragged backwards (up and left).
+        let two_rows = "world\r\nab\u{4f60}";
+        assert_eq!(selected_text(&screen, (6, 0), (3, 1)), two_rows);
+        assert_eq!(selected_text(&screen, (3, 1), (6, 0)), two_rows);
+
+        // A wide letter is copied once, whichever of its two columns is picked.
+        assert_eq!(selected_text(&screen, (2, 1), (3, 1)), "\u{4f60}");
+        assert_eq!(selected_text(&screen, (3, 1), (3, 1)), "\u{4f60}");
+
+        // Trailing spaces go; whole middle rows come in full, even past the text's end.
+        assert_eq!(selected_text(&screen, (0, 1), (19, 1)), "ab\u{4f60}cd");
+        assert_eq!(selected_text(&screen, (8, 0), (1, 2)), "rld\r\nab\u{4f60}cd\r\nxy");
+    }
+
+    #[test]
+    fn picked_letters_are_highlighted() {
+        let plain = Look::default();
+        let picked = Look { bg: Some(SELECTED), ..plain };
+        let pieces = [Piece { len: 10, look: plain }];
+
+        let marked = highlight(&pieces, 2..5);
+        let expected = [
+            Piece { len: 2, look: plain },
+            Piece { len: 3, look: picked },
+            Piece { len: 5, look: plain },
+        ];
+        assert_eq!(marked, expected);
+
+        // The run lengths still add up to the row's text.
+        assert_eq!(highlight(&pieces, 0..10), [Piece { len: 10, look: picked }]);
     }
 
     #[test]
