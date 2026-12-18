@@ -1,0 +1,1081 @@
+// 19. Session restore
+//
+// Like cmux, the app writes what is open to %APPDATA%\AIConsole\session.json and opens it
+// again on the next start: the window's place and size, the sidebar, the workspaces, each
+// workspace's grid or split tree (with zoom and focus), and each pane's kind, folder, name
+// and, for a shell, its scrollback text (best effort, capped). A Claude or Codex pane also
+// remembers the agent's session id from its hooks, so it starts again as
+// `claude --resume <id>` or `codex resume <id>`, and so does an agent typed in a plain
+// shell. A shell starts fresh in its saved folder.
+//
+// The file is read by hand (serde_json::Value) so a future field is ignored, and one bad
+// pane drops that pane only. A file that can't be read at all is renamed session.bad.json
+// and the app starts empty. Turn the agent resume off with aiconsole.json:
+// {"terminal":{"autoResumeAgentSessions":false}}, as in cmux.
+//
+// To save a new kind of pane or add a field to one, change `pane_to_json`, `pane_from_json`
+// (the file), `pane_save` and `restore_pane` (the app). Nothing else knows what a pane holds.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ghostty_vt::Terminal;
+use ghostty_vt::fmt::{Formatter, FormatterOptions};
+use gpui::{Bounds, Context, Window, WindowBounds, point, px, size};
+use serde_json::{Value, json};
+
+use super::{
+    AiConsole, CLAUDE, CODEX, Layout, Node, Tool, Workspace, chat_command, folder_name,
+    home_folder, settings_folder, shell_command,
+};
+
+/// How often a change is looked for. A change is on disk within this long.
+const SAVE_EVERY: Duration = Duration::from_secs(2);
+
+/// The most scrollback kept per shell: its last lines, and at most this many bytes.
+const SCROLLBACK_LINES: usize = 300;
+const SCROLLBACK_BYTES: usize = 32 * 1024;
+
+// 19.1 What is saved
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Session {
+    pub window: Option<WindowSave>,
+    pub sidebar_open: bool,
+    /// The workspace on screen, by its place in the list.
+    pub active: usize,
+    pub workspaces: Vec<WorkspaceSave>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct WindowSave {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub maximized: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct WorkspaceSave {
+    pub name: Option<String>,
+    pub folder: String,
+    pub layout: LayoutSave,
+    /// The zoomed and the focused pane, by their place in `layout.panes()`.
+    pub zoomed: Option<usize>,
+    pub focused: Option<usize>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum LayoutSave {
+    Grid(Vec<PaneSave>),
+    Splits(NodeSave),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum NodeSave {
+    Pane(PaneSave),
+    Split {
+        across: bool,
+        share: f32,
+        first: Box<NodeSave>,
+        second: Box<NodeSave>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Claude,
+    Codex,
+    Shell,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct PaneSave {
+    pub kind: Kind,
+    /// A chat's model; a shell's program.
+    pub model: String,
+    /// Where it is now (OSC 7), else where it started.
+    pub folder: String,
+    pub name: String,
+    /// The agent that ran in it last, by its tool's program ("claude") and its session id.
+    pub agent: Option<(String, String)>,
+    pub scrollback: Option<String>,
+}
+
+impl LayoutSave {
+    /// Every pane, in the order `Layout` lists them.
+    pub fn panes(&self) -> Vec<&PaneSave> {
+        match self {
+            LayoutSave::Grid(panes) => panes.iter().collect(),
+            LayoutSave::Splits(node) => node.panes(),
+        }
+    }
+}
+
+impl NodeSave {
+    fn panes(&self) -> Vec<&PaneSave> {
+        match self {
+            NodeSave::Pane(pane) => vec![pane],
+            NodeSave::Split { first, second, .. } => {
+                let mut panes = first.panes();
+                panes.extend(second.panes());
+                panes
+            }
+        }
+    }
+}
+
+// 19.2 The file
+
+/// The pane's whole description in the file.
+fn pane_to_json(pane: &PaneSave) -> Value {
+    let kind = match pane.kind {
+        Kind::Claude => "claude",
+        Kind::Codex => "codex",
+        Kind::Shell => "shell",
+    };
+    let mut json = json!({
+        "kind": kind,
+        "model": pane.model,
+        "folder": pane.folder,
+        "name": pane.name,
+    });
+
+    if let Some((tool, id)) = &pane.agent {
+        json["agent"] = json!({ "tool": tool, "id": id });
+    }
+    if let Some(text) = &pane.scrollback {
+        json["scrollback"] = json!(text);
+    }
+    json
+}
+
+/// Read a pane back. None for a kind this version doesn't know, which drops that pane only.
+fn pane_from_json(json: &Value) -> Option<PaneSave> {
+    let text = |name: &str| json.get(name).and_then(Value::as_str).map(String::from);
+
+    let kind = match json.get("kind")?.as_str()? {
+        "claude" => Kind::Claude,
+        "codex" => Kind::Codex,
+        "shell" => Kind::Shell,
+        _ => return None,
+    };
+    let agent = json.get("agent").and_then(|agent| {
+        let tool = agent.get("tool")?.as_str()?;
+        let id = agent.get("id")?.as_str()?;
+        valid_id(id).then(|| (tool.to_string(), id.to_string()))
+    });
+
+    Some(PaneSave {
+        kind,
+        model: text("model").unwrap_or_default(),
+        folder: text("folder").unwrap_or_default(),
+        name: text("name").unwrap_or_default(),
+        agent,
+        scrollback: text("scrollback"),
+    })
+}
+
+fn node_to_json(node: &NodeSave) -> Value {
+    match node {
+        NodeSave::Pane(pane) => json!({ "pane": pane_to_json(pane) }),
+        NodeSave::Split {
+            across,
+            share,
+            first,
+            second,
+        } => json!({
+            "across": across,
+            "share": share,
+            "first": node_to_json(first),
+            "second": node_to_json(second),
+        }),
+    }
+}
+
+/// A split with one unreadable side becomes the other side.
+fn node_from_json(json: &Value) -> Option<NodeSave> {
+    if let Some(pane) = json.get("pane") {
+        return pane_from_json(pane).map(NodeSave::Pane);
+    }
+
+    let first = json.get("first").and_then(node_from_json);
+    let second = json.get("second").and_then(node_from_json);
+    match (first, second) {
+        (Some(first), Some(second)) => {
+            let share = json.get("share").and_then(Value::as_f64).unwrap_or(0.5) as f32;
+            Some(NodeSave::Split {
+                across: json.get("across").and_then(Value::as_bool).unwrap_or(true),
+                share: share.clamp(0.05, 0.95),
+                first: Box::new(first),
+                second: Box::new(second),
+            })
+        }
+        (one, other) => one.or(other),
+    }
+}
+
+fn workspace_to_json(workspace: &WorkspaceSave) -> Value {
+    let layout = match &workspace.layout {
+        LayoutSave::Grid(panes) => {
+            json!({ "grid": panes.iter().map(pane_to_json).collect::<Vec<_>>() })
+        }
+        LayoutSave::Splits(node) => json!({ "splits": node_to_json(node) }),
+    };
+    json!({
+        "name": workspace.name,
+        "folder": workspace.folder,
+        "zoomed": workspace.zoomed,
+        "focused": workspace.focused,
+        "layout": layout,
+    })
+}
+
+fn workspace_from_json(json: &Value) -> Option<WorkspaceSave> {
+    let layout = json.get("layout")?;
+    let layout = match (layout.get("grid"), layout.get("splits")) {
+        (Some(panes), _) => {
+            let panes = panes.as_array()?.iter().filter_map(pane_from_json);
+            LayoutSave::Grid(panes.collect())
+        }
+        (None, Some(node)) => LayoutSave::Splits(node_from_json(node)?),
+        _ => return None,
+    };
+    let index = |name: &str| json.get(name).and_then(Value::as_u64).map(|i| i as usize);
+
+    Some(WorkspaceSave {
+        name: json.get("name").and_then(Value::as_str).map(String::from),
+        folder: json
+            .get("folder")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        layout,
+        zoomed: index("zoomed"),
+        focused: index("focused"),
+    })
+}
+
+impl Session {
+    pub fn to_json(&self) -> String {
+        let window = self
+            .window
+            .as_ref()
+            .map(|w| json!({ "x": w.x, "y": w.y, "w": w.w, "h": w.h, "maximized": w.maximized }));
+        let workspaces: Vec<Value> = self.workspaces.iter().map(workspace_to_json).collect();
+
+        let session = json!({
+            "version": 1,
+            "window": window,
+            "sidebar_open": self.sidebar_open,
+            "active": self.active,
+            "workspaces": workspaces,
+        });
+        serde_json::to_string_pretty(&session).unwrap_or_default()
+    }
+
+    /// Read a file's text. An error says why it can't be used.
+    pub fn from_json(text: &str) -> Result<Session, String> {
+        let json: Value = serde_json::from_str(text).map_err(|err| err.to_string())?;
+        json.get("version")
+            .and_then(Value::as_u64)
+            .ok_or("it has no version")?;
+
+        let workspaces: Vec<WorkspaceSave> = json
+            .get("workspaces")
+            .and_then(Value::as_array)
+            .ok_or("it has no workspaces")?
+            .iter()
+            .filter_map(workspace_from_json)
+            .collect();
+        if workspaces.is_empty() {
+            return Err("it has no workspace that can be read".into());
+        }
+
+        let number = |value: Option<&Value>| value.and_then(Value::as_f64).map(|n| n as f32);
+        let window = json.get("window").and_then(|w| {
+            Some(WindowSave {
+                x: number(w.get("x"))?,
+                y: number(w.get("y"))?,
+                w: number(w.get("w"))?,
+                h: number(w.get("h"))?,
+                maximized: w.get("maximized").and_then(Value::as_bool).unwrap_or(false),
+            })
+        });
+
+        Ok(Session {
+            window,
+            sidebar_open: json
+                .get("sidebar_open")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            active: json.get("active").and_then(Value::as_u64).unwrap_or(0) as usize,
+            workspaces,
+        })
+    }
+}
+
+pub fn session_file() -> PathBuf {
+    settings_folder().join("session.json")
+}
+
+/// Write to a temp file, then rename it over the real one, so a crash never leaves half a
+/// file behind.
+pub fn save_to(file: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let temp = file.with_extension("json.tmp");
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, file)
+}
+
+/// Read the last session. No file is no session. A file that can't be used is logged and
+/// renamed to session.bad.json (kept to look at), and the app starts empty.
+pub fn load_from(file: &Path) -> Option<Session> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            log(
+                file.parent().unwrap_or(Path::new("")),
+                &format!("session file not read: {err}"),
+            );
+            return None;
+        }
+    };
+
+    match Session::from_json(&text) {
+        Ok(session) => Some(session),
+        Err(why) => {
+            let note = format!("session file not used ({why}); moved to session.bad.json");
+            log(file.parent().unwrap_or(Path::new("")), &note);
+            let _ = std::fs::rename(file, file.with_file_name("session.bad.json"));
+            None
+        }
+    }
+}
+
+/// One line in session.log beside the session file (the release app has no console).
+fn log(folder: &Path, line: &str) {
+    use std::io::Write;
+
+    eprintln!("aiconsole: {line}");
+    let file = folder.join("session.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+// 19.3 Agents
+
+/// A session id goes into a command line typed in a shell, so only plain ids are kept.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 100
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The agent a hook's news is about, with its session id. Claude's hook JSON carries
+/// session_id; Codex's notify carries thread-id.
+pub fn hook_session(json: &str) -> Option<(Tool, String)> {
+    let news: Value = serde_json::from_str(json).ok()?;
+    let field = |name: &str| news.get(name).and_then(Value::as_str);
+
+    let (tool, id) = if field("hook_event_name").is_some() {
+        (CLAUDE, field("session_id")?)
+    } else if field("type").is_some() {
+        (CODEX, field("thread-id").or_else(|| field("session_id"))?)
+    } else {
+        return None;
+    };
+    valid_id(id).then(|| (tool, id.to_string()))
+}
+
+/// The words a pane starts with to continue session `id`: Claude gets `--resume <id>` after
+/// its name, Codex gets `resume <id>` after its options. Words that aren't the tool's own
+/// (AICONSOLE_CMD swapping in another program) are left alone.
+pub fn resume_words(tool: Tool, mut words: Vec<String>, id: &str) -> Vec<String> {
+    if words.first().map(String::as_str) != Some(tool.program) || !valid_id(id) {
+        return words;
+    }
+
+    if tool == CLAUDE {
+        words.splice(1..1, ["--resume".to_string(), id.to_string()]);
+    } else {
+        words.extend(["resume".to_string(), id.to_string()]);
+    }
+    words
+}
+
+/// What is typed into a shell to continue session `id`. The shim in the shell's PATH adds
+/// the hook settings, as for any typed `claude`.
+pub fn resume_line(tool: Tool, id: &str) -> Option<String> {
+    if !valid_id(id) {
+        return None;
+    }
+    Some(if tool == CLAUDE {
+        format!("{} --resume {id}\r", tool.program)
+    } else {
+        format!("{} resume {id}\r", tool.program)
+    })
+}
+
+/// Whether agents start again on restore: on unless aiconsole.json turns it off, as in cmux.
+pub fn auto_resume(config: &str) -> bool {
+    serde_json::from_str::<Value>(config)
+        .ok()
+        .and_then(|config| config["terminal"]["autoResumeAgentSessions"].as_bool())
+        .unwrap_or(true)
+}
+
+// 19.4 Scrollback
+
+/// Everything a terminal holds as plain text, cut to its last lines and bytes. None when it
+/// is blank or can't be read.
+pub fn scrollback_of(terminal: &Terminal) -> Option<String> {
+    let options = FormatterOptions::new().with_unwrap(true).with_trim(true);
+    let bytes = Formatter::new(terminal, options)
+        .ok()?
+        .format_alloc()
+        .ok()?;
+    cap_scrollback(&String::from_utf8_lossy(&bytes))
+}
+
+fn cap_scrollback(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let lines = &lines[lines.len().saturating_sub(SCROLLBACK_LINES)..];
+    let mut text = lines.join("\n");
+
+    // Keep the end, and never cut a letter in half.
+    if text.len() > SCROLLBACK_BYTES {
+        let mut from = text.len() - SCROLLBACK_BYTES;
+        while !text.is_char_boundary(from) {
+            from += 1;
+        }
+        text = text[from..].to_string();
+    }
+
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Saved text as terminal bytes: one line per row, and no escape sequence can get in.
+fn scrollback_bytes(text: &str) -> Vec<u8> {
+    let clean: String = text
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect();
+    (clean.replace('\n', "\r\n") + "\r\n").into_bytes()
+}
+
+// 19.5 In the app
+
+impl AiConsole {
+    /// What is open now, as it would be saved.
+    pub fn snapshot(&self, window: &Window) -> Session {
+        let window = match window.window_bounds() {
+            WindowBounds::Maximized(b) => Some((b, true)),
+            WindowBounds::Windowed(b) | WindowBounds::Fullscreen(b) => Some((b, false)),
+        };
+        let window = window.map(|(b, maximized)| WindowSave {
+            x: f32::from(b.origin.x),
+            y: f32::from(b.origin.y),
+            w: f32::from(b.size.width),
+            h: f32::from(b.size.height),
+            maximized,
+        });
+
+        let workspaces = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .map(|(index, workspace)| self.workspace_save(workspace, index == self.active))
+            .collect();
+
+        Session {
+            window,
+            sidebar_open: self.sidebar_open,
+            active: self.active,
+            workspaces,
+        }
+    }
+
+    fn workspace_save(&self, workspace: &Workspace, on_screen: bool) -> WorkspaceSave {
+        // The setup box and any pane that can't be saved are left out of the layout.
+        let mut kept = workspace.clone();
+        let mut saves = std::collections::HashMap::new();
+        for id in workspace.panes() {
+            match self.pane_save(id) {
+                Some(save) => {
+                    saves.insert(id, save);
+                }
+                None => kept.remove(id),
+            }
+        }
+
+        let order = kept.panes();
+        let place = |id: Option<u64>| id.and_then(|id| order.iter().position(|&p| p == id));
+        let focused = if on_screen {
+            self.focused
+        } else {
+            workspace.focused
+        };
+
+        let pane = |id: u64| saves[&id].clone();
+        let layout = match &kept.layout {
+            Layout::Grid(ids) => LayoutSave::Grid(ids.iter().map(|&id| pane(id)).collect()),
+            Layout::Splits(node) => LayoutSave::Splits(node_save(node, &pane)),
+        };
+
+        WorkspaceSave {
+            name: workspace.name.as_ref().map(ToString::to_string),
+            folder: workspace.folder.display().to_string(),
+            layout,
+            zoomed: place(kept.zoomed),
+            focused: place(focused),
+        }
+    }
+
+    /// One pane's save. None for a pane that isn't kept (the setup box).
+    fn pane_save(&self, id: u64) -> Option<PaneSave> {
+        let chat = self.chats.iter().find(|chat| chat.id == id)?;
+        let kind = match chat.tool {
+            Some(tool) if tool == CLAUDE => Kind::Claude,
+            Some(_) => Kind::Codex,
+            None if self.setup == Some(id) => return None,
+            None => Kind::Shell,
+        };
+
+        // Agents redraw their own screen and are continued by id; only a shell keeps text.
+        let scrollback = (kind == Kind::Shell)
+            .then(|| scrollback_of(&chat.terminal))
+            .flatten();
+        let agent = chat
+            .agent
+            .as_ref()
+            .map(|(tool, id)| (tool.program.to_string(), id.clone()));
+
+        Some(PaneSave {
+            kind,
+            model: chat.model.to_string(),
+            folder: chat.info.folder.display().to_string(),
+            name: chat.name.to_string(),
+            agent,
+            scrollback,
+        })
+    }
+
+    /// Start a pane from its save, in the workspace on screen. None when it can't start.
+    fn restore_pane(
+        &mut self,
+        pane: &PaneSave,
+        resume: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        // A folder that is gone starts in the workspace's folder, or home, never nowhere.
+        let spare = self.workspaces[self.active].folder.clone();
+        let folder = [PathBuf::from(&pane.folder), spare, home_folder()]
+            .into_iter()
+            .find(|folder| folder.is_dir())?;
+        let name = if pane.name.is_empty() {
+            folder_name(&folder)
+        } else {
+            pane.name.clone()
+        };
+
+        // The saved agent stays on the pane, so the next save still has it.
+        let agent = pane.agent.as_ref().and_then(|(program, id)| {
+            let tool = [CLAUDE, CODEX]
+                .into_iter()
+                .find(|tool| tool.program == program)?;
+            valid_id(id).then(|| (tool, id.clone()))
+        });
+
+        if pane.kind == Kind::Shell {
+            let (words, shell) = shell_command();
+            let chat = self.open_box(&words, &folder, name.into(), shell, None, cx)?;
+            chat.shown = true;
+
+            if let Some(text) = &pane.scrollback {
+                chat.feed(&scrollback_bytes(text));
+            }
+
+            // The saved agent starts again by a line typed into the fresh shell.
+            let typed = agent.as_ref().filter(|_| resume);
+            if let Some(line) = typed.and_then(|(tool, id)| resume_line(*tool, id)) {
+                let _ = std::io::Write::write_all(&mut chat.hidden.writer, line.as_bytes());
+            }
+            chat.agent = agent;
+            return Some(chat.id);
+        }
+
+        let tool = if pane.kind == Kind::Claude {
+            CLAUDE
+        } else {
+            CODEX
+        };
+        let model = tool
+            .models
+            .iter()
+            .find(|model| model.eq_ignore_ascii_case(&pane.model))
+            .unwrap_or(&tool.models[0]);
+
+        let test_program = std::env::var("AICONSOLE_CMD").ok();
+        let mut words = chat_command(test_program, tool, model, &super::app_path());
+        let agent = agent.filter(|(saved, _)| *saved == tool);
+        if let Some((_, id)) = agent.as_ref().filter(|_| resume) {
+            words = resume_words(tool, words, id);
+        }
+
+        let chat = self.open_box(&words, &folder, name.into(), model, Some(tool), cx)?;
+        chat.shown = true;
+        chat.agent = agent;
+        Some(chat.id)
+    }
+
+    /// Open the saved workspaces and panes. Runs once at start up, before the first draw.
+    pub fn restore_session(&mut self, session: Session, cx: &mut Context<Self>) {
+        let config = std::fs::read_to_string(settings_folder().join("aiconsole.json"));
+        let resume = auto_resume(&config.unwrap_or_default());
+
+        self.workspaces.clear();
+        for saved in &session.workspaces {
+            let id = self.next_id;
+            self.next_id += 1;
+
+            let folder = PathBuf::from(&saved.folder);
+            let folder = if folder.is_dir() {
+                folder
+            } else {
+                home_folder()
+            };
+            let mut workspace = Workspace::new(id, folder);
+            workspace.name = saved.name.clone().map(Into::into);
+            self.workspaces.push(workspace);
+            self.active = self.workspaces.len() - 1;
+
+            // Panes start in the saved order. One that can't start gets an id no pane has,
+            // and is taken out of the layout after.
+            let mut ids = Vec::new();
+            for (n, pane) in saved.layout.panes().into_iter().enumerate() {
+                let started = self.restore_pane(pane, resume, cx);
+                ids.push(started.unwrap_or(u64::MAX - n as u64));
+            }
+
+            let mut taken = ids.iter().copied();
+            let layout = match &saved.layout {
+                LayoutSave::Grid(_) => Layout::Grid(ids.clone()),
+                LayoutSave::Splits(node) => Layout::Splits(node_layout(node, &mut taken)),
+            };
+            let workspace = &mut self.workspaces[self.active];
+            workspace.layout = layout;
+
+            let live = |at: Option<usize>| at.and_then(|at| ids.get(at)).copied();
+            workspace.zoomed = live(saved.zoomed);
+            workspace.focused = live(saved.focused);
+            for (n, id) in ids.iter().enumerate() {
+                if *id == u64::MAX - n as u64 {
+                    workspace.remove(*id);
+                }
+            }
+        }
+
+        if self.workspaces.is_empty() {
+            self.workspaces
+                .push(Workspace::new(self.next_id, home_folder()));
+            self.next_id += 1;
+        }
+
+        self.active = session.active.min(self.workspaces.len() - 1);
+        self.sidebar_open = session.sidebar_open;
+        self.focused = self.workspaces[self.active].pane_for_keys();
+        self.workspaces[self.active].focused = None;
+        self.saved = session.to_json();
+    }
+
+    /// Write the session if it changed since the last write.
+    pub fn save_session(&mut self, window: &Window) {
+        let text = self.snapshot(window).to_json();
+        if text == self.saved {
+            return;
+        }
+
+        match save_to(&session_file(), &text) {
+            Ok(()) => self.saved = text,
+            Err(err) => log(
+                &settings_folder(),
+                &format!("could not save the session: {err}"),
+            ),
+        }
+    }
+
+    /// Look for a change every few seconds and save it. Typing in a shell changes its
+    /// scrollback, so a busy shell is written about once per tick.
+    pub fn watch_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SAVE_EVERY).await;
+                let saved = this.update_in(cx, |console, window, _| console.save_session(window));
+                if saved.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+fn node_save(node: &Node, pane: &dyn Fn(u64) -> PaneSave) -> NodeSave {
+    match node {
+        Node::Pane(id) => NodeSave::Pane(pane(*id)),
+        Node::Split {
+            across,
+            share,
+            first,
+            second,
+        } => NodeSave::Split {
+            across: *across,
+            share: *share,
+            first: Box::new(node_save(first, pane)),
+            second: Box::new(node_save(second, pane)),
+        },
+    }
+}
+
+/// The tree with new pane ids, taken one by one in the saved order.
+fn node_layout(node: &NodeSave, ids: &mut impl Iterator<Item = u64>) -> Node {
+    match node {
+        NodeSave::Pane(_) => Node::Pane(ids.next().unwrap_or(u64::MAX)),
+        NodeSave::Split {
+            across,
+            share,
+            first,
+            second,
+        } => {
+            let first = Box::new(node_layout(first, ids));
+            let second = Box::new(node_layout(second, ids));
+            Node::Split {
+                across: *across,
+                share: *share,
+                first,
+                second,
+            }
+        }
+    }
+}
+
+/// Where the window opens: the saved place if it is still on a screen, else None.
+pub fn saved_window(
+    session: &Session,
+    on_screens: &[Bounds<gpui::Pixels>],
+) -> Option<WindowBounds> {
+    let saved = session.window.as_ref()?;
+    let bounds = Bounds {
+        origin: point(px(saved.x), px(saved.y)),
+        size: size(px(saved.w.max(600.)), px(saved.h.max(400.))),
+    };
+
+    // Its title bar's corner must be on some screen, or it would open out of reach.
+    let corner = point(px(saved.x + 64.), px(saved.y + 16.));
+    if !on_screens.iter().any(|screen| screen.contains(&corner)) {
+        return None;
+    }
+    Some(if saved.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    })
+}
+
+// 19.6 Tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ghostty_vt::TerminalOptions;
+
+    fn shell(folder: &str, text: &str) -> PaneSave {
+        PaneSave {
+            kind: Kind::Shell,
+            model: "pwsh".into(),
+            folder: folder.into(),
+            name: "work".into(),
+            agent: None,
+            scrollback: Some(text.into()),
+        }
+    }
+
+    fn claude(folder: &str, id: &str) -> PaneSave {
+        PaneSave {
+            kind: Kind::Claude,
+            model: "Fable".into(),
+            folder: folder.into(),
+            name: "site".into(),
+            agent: Some(("claude".into(), id.into())),
+            scrollback: None,
+        }
+    }
+
+    /// Two workspaces: a grid of two, and splits (a right split, then the right half split
+    /// down), the second one zoomed.
+    fn two_workspaces() -> Session {
+        let split = NodeSave::Split {
+            across: true,
+            share: 0.3,
+            first: Box::new(NodeSave::Pane(claude("C:\\a", "abc-123"))),
+            second: Box::new(NodeSave::Split {
+                across: false,
+                share: 0.65,
+                first: Box::new(NodeSave::Pane(shell("D:\\b c", "line 1\nline é2"))),
+                second: Box::new(NodeSave::Pane(shell("D:\\", "x"))),
+            }),
+        };
+        Session {
+            window: Some(WindowSave {
+                x: 40.,
+                y: 30.5,
+                w: 1200.,
+                h: 700.,
+                maximized: false,
+            }),
+            sidebar_open: false,
+            active: 1,
+            workspaces: vec![
+                WorkspaceSave {
+                    name: None,
+                    folder: "C:\\a".into(),
+                    layout: LayoutSave::Grid(vec![shell("C:\\a", "hi"), claude("C:\\a", "z")]),
+                    zoomed: None,
+                    focused: Some(1),
+                },
+                WorkspaceSave {
+                    name: Some("Docs".into()),
+                    folder: "D:\\b c".into(),
+                    layout: LayoutSave::Splits(split),
+                    zoomed: Some(2),
+                    focused: Some(0),
+                },
+            ],
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("aic-session-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_two_workspace_split_layout_survives_a_save_and_load() {
+        let folder = scratch("round");
+        let file = folder.join("session.json");
+        let session = two_workspaces();
+
+        save_to(&file, &session.to_json()).unwrap();
+        let back = load_from(&file).expect("the file should load");
+
+        assert_eq!(back, session);
+        assert!(
+            !file.with_extension("json.tmp").exists(),
+            "the temp file is renamed away"
+        );
+
+        // Writing again over the old file works too.
+        save_to(&file, &session.to_json()).unwrap();
+        assert_eq!(load_from(&file), Some(session));
+    }
+
+    #[test]
+    fn a_corrupt_file_is_moved_aside_and_the_app_starts_empty() {
+        let folder = scratch("bad");
+        let file = folder.join("session.json");
+
+        for junk in [
+            "{ not json",
+            "[]",
+            "{\"version\":1}",
+            "{\"version\":1,\"workspaces\":[]}",
+        ] {
+            std::fs::write(&file, junk).unwrap();
+            assert_eq!(load_from(&file), None, "{junk}");
+            assert!(!file.exists(), "{junk}");
+            assert_eq!(
+                std::fs::read_to_string(folder.join("session.bad.json")).unwrap(),
+                junk
+            );
+        }
+        assert_eq!(load_from(&file), None, "no file at all is just no session");
+    }
+
+    #[test]
+    fn unknown_future_fields_and_pane_kinds_are_ignored() {
+        let mut json: Value = serde_json::from_str(&two_workspaces().to_json()).unwrap();
+        json["version"] = json!(7);
+        json["tabs_of_the_future"] = json!([1, 2]);
+        json["workspaces"][0]["layout"]["grid"][0]["emoji"] = json!("x");
+        json["workspaces"][0]["layout"]["grid"][1] = json!({ "kind": "browser", "url": "x" });
+
+        let back = Session::from_json(&json.to_string()).expect("a newer file still loads");
+
+        // The browser pane this version can't open is dropped; everything else is kept.
+        assert_eq!(
+            back.workspaces[0].layout,
+            LayoutSave::Grid(vec![shell("C:\\a", "hi")])
+        );
+        assert_eq!(back.workspaces[1], two_workspaces().workspaces[1]);
+    }
+
+    #[test]
+    fn a_split_with_one_unreadable_side_becomes_the_other_side() {
+        let json = json!({
+            "across": true, "share": 0.5,
+            "first": { "pane": { "kind": "vr-headset" } },
+            "second": { "pane": pane_to_json(&shell("C:\\", "")) },
+        });
+        assert_eq!(
+            node_from_json(&json),
+            Some(NodeSave::Pane(shell("C:\\", "")))
+        );
+    }
+
+    #[test]
+    fn the_resume_command_line_uses_the_saved_session() {
+        let app = "C:/app.exe";
+        let words = chat_command(None, CLAUDE, "fable", app);
+        let resumed = resume_words(CLAUDE, words.clone(), "abc-123");
+        assert_eq!(resumed[..3], ["claude", "--resume", "abc-123"]);
+        assert_eq!(
+            resumed[3..],
+            words[1..],
+            "same model and hook settings as a new chat"
+        );
+        assert!(resumed.contains(&"--settings".to_string()));
+
+        let words = chat_command(None, CODEX, "gpt-6-sol", app);
+        let resumed = resume_words(CODEX, words.clone(), "0199-aa");
+        assert_eq!(resumed[resumed.len() - 2..], ["resume", "0199-aa"]);
+        assert_eq!(
+            resumed[..words.len()],
+            words[..],
+            "its options stay before resume"
+        );
+
+        // A test program swapped in by AICONSOLE_CMD is not given Claude's flags.
+        let other = vec!["pwsh".to_string()];
+        assert_eq!(resume_words(CLAUDE, other.clone(), "abc"), other);
+
+        assert_eq!(
+            resume_line(CLAUDE, "abc-123").as_deref(),
+            Some("claude --resume abc-123\r")
+        );
+        assert_eq!(
+            resume_line(CODEX, "0199-aa").as_deref(),
+            Some("codex resume 0199-aa\r")
+        );
+        assert_eq!(
+            resume_line(CLAUDE, "x; calc"),
+            None,
+            "an id is never run as a command"
+        );
+    }
+
+    #[test]
+    fn hooks_carry_the_session_id() {
+        let claude = r#"{"hook_event_name":"Stop","session_id":"abc-123","cwd":"C:\\x"}"#;
+        let codex = r#"{"type":"agent-turn-complete","thread-id":"0199-aa","turn-id":"t"}"#;
+
+        assert_eq!(hook_session(claude), Some((CLAUDE, "abc-123".to_string())));
+        assert_eq!(hook_session(codex), Some((CODEX, "0199-aa".to_string())));
+        assert_eq!(hook_session(r#"{"hook_event_name":"Stop"}"#), None);
+        assert_eq!(
+            hook_session(r#"{"hook_event_name":"Stop","session_id":"a b"}"#),
+            None
+        );
+        assert_eq!(hook_session("not json"), None);
+    }
+
+    #[test]
+    fn config_can_turn_agent_resume_off() {
+        assert!(auto_resume(""));
+        assert!(auto_resume("{}"));
+        assert!(auto_resume(
+            r#"{"terminal":{"autoResumeAgentSessions":true}}"#
+        ));
+        assert!(!auto_resume(
+            r#"{"terminal":{"autoResumeAgentSessions":false}}"#
+        ));
+    }
+
+    #[test]
+    fn scrollback_keeps_the_end_and_is_capped() {
+        let terminal = Terminal::new(TerminalOptions {
+            cols: 40,
+            rows: 5,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut lines = String::new();
+        for n in 1..=50 {
+            lines += &format!("line {n}\r\n");
+        }
+        let mut terminal = terminal;
+        terminal.vt_write(lines.as_bytes());
+
+        let text = scrollback_of(&terminal).expect("there is text");
+        assert!(
+            text.contains("line 1\n"),
+            "scrolled-off lines are kept: {text}"
+        );
+        assert!(text.ends_with("line 50"), "{text}");
+
+        let many = (0..2000)
+            .map(|n| format!("row {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = cap_scrollback(&many).unwrap();
+        assert_eq!(capped.lines().count(), SCROLLBACK_LINES);
+        assert!(capped.ends_with("row 1999"));
+
+        let wide = "é".repeat(SCROLLBACK_BYTES);
+        assert!(cap_scrollback(&wide).unwrap().len() <= SCROLLBACK_BYTES);
+        assert_eq!(cap_scrollback("  \n \n"), None);
+    }
+
+    #[test]
+    fn saved_text_cannot_carry_escape_sequences() {
+        let bytes = scrollback_bytes("a\n\u{1b}[2Jb\u{7}");
+        assert_eq!(bytes, b"a\r\n[2Jb\r\n");
+    }
+
+    #[test]
+    fn the_window_opens_only_where_a_screen_is() {
+        let screen = Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1920.), px(1080.)),
+        };
+        let session = two_workspaces();
+
+        let at = saved_window(&session, &[screen]).expect("on screen");
+        assert_eq!(
+            at,
+            WindowBounds::Windowed(Bounds {
+                origin: point(px(40.), px(30.5)),
+                size: size(px(1200.), px(700.)),
+            })
+        );
+
+        let mut away = session;
+        away.window.as_mut().unwrap().x = 5000.;
+        assert_eq!(saved_window(&away, &[screen]), None);
+    }
+}

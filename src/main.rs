@@ -32,6 +32,7 @@
 //   16. Find (find.rs)
 //   17. Command palette (palette.rs)
 //   18. Links (links.rs)
+//   19. Session restore (session.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -42,6 +43,7 @@ mod config;
 mod find;
 mod links;
 mod palette;
+mod session;
 mod termui;
 
 use std::cell::Cell;
@@ -330,7 +332,7 @@ fn home_folder() -> PathBuf {
 // 3. Tools and models
 
 /// A program that runs chats: Claude Code, or OpenAI's Codex.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct Tool {
     /// The name over its models in the model list.
     name: &'static str,
@@ -1220,6 +1222,8 @@ struct LiveChat {
     find: Option<find::Find>,
     /// The link Ctrl is held over: its screen row and the bytes of that row's text (see 18).
     link: Option<(usize, Range<usize>)>,
+    /// The agent that ran here last and its session id, from its hooks (see 19).
+    agent: Option<(Tool, String)>,
 }
 
 impl LiveChat {
@@ -1271,6 +1275,7 @@ impl LiveChat {
             flashed: None,
             find: None,
             link: None,
+            agent: None,
         }
     }
 
@@ -2189,6 +2194,8 @@ struct AiConsole {
     window_active: bool,
     /// Font zoom, the palette and the config watch (see 15 to 17).
     term: termui::TermUi,
+    /// The session file's text as last written (see 19).
+    saved: String,
 }
 
 impl AiConsole {
@@ -2219,6 +2226,7 @@ impl AiConsole {
             notes_open: false,
             window_active: window.is_window_active(),
             term: termui::TermUi::default(),
+            saved: String::new(),
         };
 
         // Coming to the front reads the chat that has the keys: redraw to clear its ring.
@@ -2279,6 +2287,7 @@ impl AiConsole {
 
         console.watch_details(cx);
         console.watch_config(cx);
+        console.watch_session(window, cx);
         console.check_tools(true, cx);
         console
     }
@@ -2286,6 +2295,14 @@ impl AiConsole {
     /// A hook said what a chat is doing: update its row. A chat that needs him or is done
     /// also sends a notification (see notify_chat).
     fn hook_news(&mut self, chat: u64, json: &str) {
+        // Keep the agent's session id, so a restart can continue it (see 19). Any hook news
+        // carries it, even news that changes nothing on the row.
+        if let Some(agent) = session::hook_session(json)
+            && let Some(live) = self.chats.iter_mut().find(|live| live.id == chat)
+        {
+            live.agent = Some(agent);
+        }
+
         let Some((status, words)) = read_hook(json) else {
             return;
         };
@@ -4041,9 +4058,14 @@ fn main() {
         })
         .detach();
 
+        // The last session (see 19), read before the window opens so it opens in its place.
+        let saved = session::load_from(&session::session_file());
+        let screens: Vec<_> = cx.displays().iter().map(|screen| screen.bounds()).collect();
+        let placed = saved.as_ref().and_then(|saved| session::saved_window(saved, &screens));
+
         let bounds = Bounds::centered(None, size(px(1360.), px(760.)), cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(placed.unwrap_or(WindowBounds::Windowed(bounds))),
             titlebar: Some(TitlebarOptions {
                 title: Some("AIConsole".into()),
                 ..Default::default()
@@ -4053,6 +4075,17 @@ fn main() {
 
         cx.open_window(options, |window, cx| {
             let console = cx.new(|cx| AiConsole::new(window, cx));
+            if let Some(saved) = saved {
+                console.update(cx, |console, cx| console.restore_session(saved, cx));
+            }
+
+            // Closing the window saves the session one last time.
+            let closing = console.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                closing.update(cx, |console, _| console.save_session(window));
+                true
+            });
+
             let focus = console.read(cx).focus.clone();
             window.focus(&focus);
             console

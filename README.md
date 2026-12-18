@@ -10,6 +10,7 @@ It's still a work in progress, but here's what works so far:
 - Picking a folder and a model for each new chat (Fable, Opus, Sonnet and Haiku for Claude, plus OpenAI's models through Codex)
 - Checking if Claude Code and Codex are installed and signed in every time it opens, and graying out the ones that aren't, with a setup box that shows you what to type to connect them
 - Full terminal colors, so code changes show up in red and green
+- Session restore like cmux: the window, workspaces, splits, folders and shell scrollback come back on the next start, and Claude and Codex chats start again with `claude --resume <id>` or `codex resume <id>`. It is saved in `%APPDATA%\AIConsole\session.json`, and `config.json` with `{"terminal":{"autoResumeAgentSessions":false}}` turns the agent resume off
 
 Next up is showing what each chat is doing in the sidebar (working, needs you, or done) using Claude Code's hooks, and then Windows notifications that take you to the right chat when you click them. I can't wait to keep building it!
 
