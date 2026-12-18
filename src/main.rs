@@ -1948,6 +1948,12 @@ fn show_toast(
     page.LoadXml(&HSTRING::from(toast_xml(title, body)))?;
     let toast = ToastNotification::CreateToastNotification(&page)?;
 
+    // One toast per chat: a new one takes the old one's place in Windows' list, since the
+    // app lets go of the old one and a click on it would do nothing. The group is this
+    // app's process, so two open apps never replace each other's toasts.
+    toast.SetTag(&HSTRING::from(chat.to_string()))?;
+    toast.SetGroup(&HSTRING::from(std::process::id().to_string()))?;
+
     let on_click = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
         let _ = clicked.try_send(chat);
         Ok(())
