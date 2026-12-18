@@ -1029,11 +1029,12 @@ impl LiveChat {
 }
 
 /// Claude's start-up questions (trust this folder, new MCP servers) end in this line.
+/// Claude has written it as "Enter to confirm" and "enter to confirm", so case is ignored.
 // This matches Claude's wording, so if Claude rewords it, update this text.
 fn asks_a_question(screen: &[ScreenRow]) -> bool {
     screen
         .iter()
-        .any(|row| row.text.contains("Enter to confirm"))
+        .any(|row| row.text.to_lowercase().contains("enter to confirm"))
 }
 
 /// Whether a key answers Claude's question with No. Claude numbers its answers ("3. No")
@@ -2309,6 +2310,11 @@ mod tests {
         // The trust question, as Claude drew it on 2026-12-07.
         terminal.vt_write("> No, exit\r\n  Yes, I trust this folder\r\n\r\n".as_bytes());
         terminal.vt_write("Enter to confirm \u{b7} Esc to cancel".as_bytes());
+        assert!(asks_a_question(&reader.read(&terminal)));
+
+        // Claude 2.1.345 writes the same line in lowercase (2026-12-17).
+        terminal.vt_write(b"\x1b[2J\x1b[H");
+        terminal.vt_write("enter to confirm \u{b7} esc to cancel".as_bytes());
         assert!(asks_a_question(&reader.read(&terminal)));
     }
 
