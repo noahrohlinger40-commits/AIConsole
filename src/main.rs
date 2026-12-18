@@ -51,17 +51,12 @@ use gpui::{
     FontStyle, FontWeight, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollWheelEvent, SharedString, Stateful,
     StrikethroughStyle, StyledText, TextRun, TitlebarOptions, UnderlineStyle, Window,
-    WindowBounds, WindowOptions, canvas, div, font, prelude::*, px, rgb, rgba, size,
+    WindowBounds, WindowOptions, canvas, div, font, prelude::*, px, rgb, size,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::{
-    DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute,
-};
 use windows::core::{HSTRING, IInspectable};
 
 /// A new chat starts at this size; the grid then fits it to its box.
@@ -81,24 +76,6 @@ const TEXT: u32 = 0xe6edf3;
 const BACKGROUND: u32 = 0x0d1117;
 /// The background of selected letters.
 const SELECTED: u32 = 0x264f78;
-
-/// Quieter text (labels, paths, Claude's last words), text that can't be clicked, and the
-/// problem line (0xRRGGBB). They are lighter than the old grays so they read on the glass.
-const MUTED: u32 = 0xa0a9b4;
-const DISABLED: u32 = 0x6e7681;
-const PROBLEM: u32 = 0xff7b72;
-
-/// The glass look (0xRRGGBBAA, the last two are how solid it is). Windows blurs whatever
-/// is behind the window, and the app paints these over it: a smoked tint on the whole
-/// window, a slightly lighter sidebar, darker chat boxes so their text reads over any
-/// wallpaper, thin light edges, and light rows and buttons.
-const GLASS_TINT: u32 = 0x0a0d1226;
-const SIDEBAR_GLASS: u32 = 0xffffff0a;
-const BOX_GLASS: u32 = 0x0d111759;
-const EDGE: u32 = 0xffffff2e;
-const FOCUS_EDGE: u32 = 0x388bfdb3;
-const ROW: u32 = 0xffffff0d;
-const ROW_FOCUSED: u32 = 0xffffff1a;
 
 /// Sidebar widths, open and closed.
 const SIDEBAR_OPEN: f32 = 260.;
@@ -131,11 +108,11 @@ impl Status {
 
     fn color(self) -> u32 {
         match self {
-            Status::Ready => MUTED,
+            Status::Ready => 0x8b949e,
             Status::Working => 0x6cb6ff,
             Status::NeedsYou => 0xf5c542,
             Status::Done => 0x7ee787,
-            Status::Ended => DISABLED,
+            Status::Ended => 0x484f58,
         }
     }
 
@@ -158,7 +135,7 @@ impl Status {
 }
 
 fn row_background(focused: bool) -> u32 {
-    if focused { ROW_FOCUSED } else { ROW }
+    if focused { 0x30363d } else { 0x21262d }
 }
 
 /// The open sidebar shows each chat as a row.
@@ -173,7 +150,7 @@ fn chat_row(chat: &LiveChat, focused: bool) -> Div {
         .flex_col()
         .p_2()
         .rounded_md()
-        .bg(rgba(row_background(focused)))
+        .bg(rgb(row_background(focused)))
         .text_color(rgb(0xe6edf3))
         .child(chat.name.clone())
         .child(status);
@@ -186,7 +163,7 @@ fn chat_row(chat: &LiveChat, focused: bool) -> Div {
     let last = div()
         .text_sm()
         .line_clamp(2)
-        .text_color(rgb(MUTED))
+        .text_color(rgb(0x8b949e))
         .child(chat.last.clone());
 
     row.child(last)
@@ -209,7 +186,7 @@ fn chat_dot(chat: &LiveChat, focused: bool) -> Div {
         .gap_1()
         .py_2()
         .rounded_md()
-        .bg(rgba(row_background(focused)))
+        .bg(rgb(row_background(focused)))
         .text_color(rgb(0xe6edf3))
         .child(dot)
         .child(letter)
@@ -222,10 +199,10 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
         .px_3()
         .py_2()
         .rounded_md()
-        .bg(rgba(ROW))
+        .bg(rgb(0x21262d))
         .text_color(rgb(0xe6edf3))
         .cursor_pointer()
-        .hover(|style| style.bg(rgba(ROW_FOCUSED)))
+        .hover(|style| style.bg(rgb(0x30363d)))
         .child(label.into())
 }
 
@@ -1766,7 +1743,7 @@ impl AiConsole {
                 cx.notify();
             }))
         } else {
-            button("new-chat", plus_label).text_color(rgb(DISABLED))
+            button("new-chat", plus_label).text_color(rgb(0x484f58))
         };
 
         let toggle_label = if open { "«" } else { "»" };
@@ -1818,9 +1795,7 @@ impl AiConsole {
             .flex_col()
             .gap_2()
             .p_2()
-            .bg(rgba(SIDEBAR_GLASS))
-            .border_r_1()
-            .border_color(rgba(EDGE))
+            .bg(rgb(0x161b22))
             .child(top)
             .children(chats)
     }
@@ -1845,7 +1820,7 @@ impl AiConsole {
     /// Clicking the box sends the keys there.
     fn chat_box(&self, chat: &LiveChat, fit: &Fit, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = chat.id;
-        let border = if self.focused == Some(id) { FOCUS_EDGE } else { EDGE };
+        let border = if self.focused == Some(id) { 0x388bfd } else { 0x30363d };
 
         let close = div()
             .id(("close", id as usize))
@@ -1874,8 +1849,8 @@ impl AiConsole {
             .flex()
             .items_center()
             .border_b_1()
-            .border_color(rgba(EDGE))
-            .text_color(rgb(MUTED))
+            .border_color(rgb(0x30363d))
+            .text_color(rgb(0x8b949e))
             .child(title)
             .child(close);
 
@@ -1886,10 +1861,9 @@ impl AiConsole {
             .flex()
             .flex_col()
             .p_2()
-            .bg(rgba(BOX_GLASS))
             .border_1()
-            .border_color(rgba(border))
-            .rounded_lg()
+            .border_color(rgb(border))
+            .rounded_md()
             .overflow_hidden()
             .child(header)
             .child(chat.screen_view(cx))
@@ -1914,7 +1888,7 @@ impl AiConsole {
             .map(|(index, folder)| {
                 let path = div()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(0x8b949e))
                     .child(folder.display().to_string());
                 let picked = folder.clone();
 
@@ -1993,7 +1967,7 @@ impl AiConsole {
             .map(|(index, &model)| {
                 let row = button((tool.program, index), model);
                 if !ready {
-                    return row.text_color(rgb(DISABLED));
+                    return row.text_color(rgb(0x484f58));
                 }
 
                 let folder = folder.to_path_buf();
@@ -2009,7 +1983,7 @@ impl AiConsole {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_color(rgb(MUTED)).child(heading))
+            .child(div().text_color(rgb(0x8b949e)).child(heading))
             .children(rows)
     }
 
@@ -2054,7 +2028,7 @@ impl Render for AiConsole {
             Some(Picking::Model(folder)) => self.model_picker(folder, cx).into_any_element(),
             None if self.chats.is_empty() => div()
                 .p_4()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(0x8b949e))
                 .child("Click + New chat to start.")
                 .into_any_element(),
             None => self.grid(&fit, cx).into_any_element(),
@@ -2063,7 +2037,7 @@ impl Render for AiConsole {
         let problem = self
             .problem
             .clone()
-            .map(|problem| div().px_4().pt_2().text_color(rgb(PROBLEM)).child(problem));
+            .map(|problem| div().px_4().pt_2().text_color(rgb(0xf85149)).child(problem));
 
         // Both sides scroll, so a long folder or chat list never falls off the bottom.
         let panel = div()
@@ -2071,6 +2045,7 @@ impl Render for AiConsole {
             .overflow_y_scroll()
             .flex_1()
             .h_full()
+            .bg(rgb(BACKGROUND))
             .font_family(FONT)
             .text_size(px(FONT_SIZE))
             .text_color(rgb(TEXT))
@@ -2088,7 +2063,6 @@ impl Render for AiConsole {
         div()
             .flex()
             .size_full()
-            .bg(rgba(GLASS_TINT))
             .child(self.sidebar(cx))
             .child(panel)
     }
@@ -2295,27 +2269,6 @@ fn show_toast(
 
 // 12. Start up
 
-/// Windows 11's frosted glass (acrylic) behind the window; the app tints it (GLASS_TINT).
-/// Windows draws it only while the window is in front, and a plain gray behind other
-/// windows. gpui's own Blurred setting came out black behind gpui's drawing here.
-fn frost(window: &Window) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
-    };
-
-    let hwnd = HWND(win32.hwnd.get() as *mut _);
-    let acrylic = DWMSBT_TRANSIENTWINDOW;
-    let size = std::mem::size_of_val(&acrylic) as u32;
-
-    // Without it the window is just dark, which is fine.
-    let _ = unsafe {
-        DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&raw const acrylic).cast(), size)
-    };
-}
-
 fn main() {
     // A hook running this app to pass on Claude's news, not a person opening it.
     let mut words = std::env::args().skip(1);
@@ -2347,7 +2300,6 @@ fn main() {
         };
 
         cx.open_window(options, |window, cx| {
-            frost(window);
             let console = cx.new(|cx| AiConsole::new(window, cx));
             let focus = console.read(cx).focus.clone();
             window.focus(&focus);
