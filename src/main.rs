@@ -618,6 +618,8 @@ struct ScreenRow {
     /// Where each column's letter starts in `text` (a wide letter's two columns share one),
     /// then one last entry for the end of the text.
     starts: Vec<usize>,
+    /// The line goes on in the next row (it filled this one and wrapped).
+    wrapped: bool,
 }
 
 /// Ghostty's tools for walking the screen row by row and cell by cell.
@@ -642,7 +644,7 @@ impl ScreenReader {
         self.try_read(terminal).unwrap_or_else(|err| {
             let text: SharedString = format!("Ghostty error: {err:?}").into();
             let pieces = vec![Piece { len: text.len(), look: Look::default() }];
-            vec![ScreenRow { text, pieces, starts: Vec::new() }]
+            vec![ScreenRow { text, pieces, starts: Vec::new(), wrapped: false }]
         })
     }
 
@@ -703,10 +705,12 @@ impl ScreenReader {
             }
 
             starts.push(text.len());
+            let wrapped = row.raw_row()?.is_wrapped()?;
             screen.push(ScreenRow {
                 text: text.into(),
                 pieces,
                 starts,
+                wrapped,
             });
             y += 1;
         }
@@ -797,13 +801,24 @@ fn selected_bytes(
 }
 
 /// The text a selection holds: no trailing spaces on a line, lines joined with CRLF.
+/// A line the terminal wrapped onto the next row stays one line.
 fn selected_text(screen: &[ScreenRow], from: (usize, usize), to: (usize, usize)) -> String {
-    let lines: Vec<&str> = screen
-        .iter()
-        .enumerate()
-        .filter_map(|(y, row)| Some(row.text[selected_bytes(row, y, from, to)?].trim_end()))
-        .collect();
-    lines.join("\r\n")
+    let mut out = String::new();
+    // Starts true so the first row adds no line break before it.
+    let mut joined = true;
+
+    for (y, row) in screen.iter().enumerate() {
+        let Some(range) = selected_bytes(row, y, from, to) else {
+            continue;
+        };
+        if !joined {
+            out.push_str("\r\n");
+        }
+        let text = &row.text[range];
+        out.push_str(if row.wrapped { text } else { text.trim_end() });
+        joined = row.wrapped;
+    }
+    out
 }
 
 /// The same pieces, with the bytes in `range` drawn on the selection's background.
@@ -2320,6 +2335,17 @@ mod tests {
         // Trailing spaces go; whole middle rows come in full, even past the text's end.
         assert_eq!(selected_text(&screen, (0, 1), (19, 1)), "ab\u{4f60}cd");
         assert_eq!(selected_text(&screen, (8, 0), (1, 2)), "rld\r\nab\u{4f60}cd\r\nxy");
+    }
+
+    #[test]
+    fn a_wrapped_line_copies_as_one_line() {
+        // 30 letters in a 20 column terminal wrap onto a second row, but they are one line.
+        let screen = small_screen("A".repeat(30).as_bytes());
+        assert_eq!(selected_text(&screen, (0, 0), (9, 1)), "A".repeat(30));
+
+        // A real line break still copies as one.
+        let screen = small_screen(b"one\r\ntwo");
+        assert_eq!(selected_text(&screen, (0, 0), (2, 1)), "one\r\ntwo");
     }
 
     #[test]
