@@ -2152,10 +2152,13 @@ fn read_hook(json: &str) -> Option<(Status, Option<String>)> {
 }
 
 /// The start of a message on one line, without the stars and backticks Claude marks code
-/// and bold with, short enough for a sidebar row and a toast.
+/// and bold with and any control characters, short enough for a sidebar row and a toast.
 fn short(words: &str) -> String {
     let flat = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let flat = flat.replace(['*', '`'], "");
+    let flat: String = flat
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '*' | '`'))
+        .collect();
 
     if flat.chars().count() <= 200 {
         return flat;
@@ -2498,6 +2501,12 @@ mod tests {
     fn late_news_does_not_revive_an_ended_chat() {
         assert_eq!(Status::Ended.after_hook(Status::Done), Status::Ended);
         assert_eq!(Status::Working.after_hook(Status::Done), Status::Done);
+    }
+
+    #[test]
+    fn short_drops_control_characters() {
+        // Windows refuses a toast whose text holds one (an escape from colored output).
+        assert_eq!(short("\x1b[31mred\x07 and\u{0}done"), "[31mred anddone");
     }
 
     #[test]
