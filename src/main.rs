@@ -257,10 +257,22 @@ fn read_folders(file: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Windows treats C:\Work and c:\work\ as one folder, so the list does too.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let words = |folder: &Path| -> Vec<String> {
+        folder
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+
+    words(a) == words(b)
+}
+
 /// Add a folder to the list, unless it is already there.
 fn add_folder(file: &Path, folder: &Path) -> std::io::Result<()> {
     let mut folders = read_folders(file);
-    if folders.iter().any(|known| known == folder) {
+    if folders.iter().any(|known| same_folder(known, folder)) {
         return Ok(());
     }
     folders.push(folder.to_path_buf());
@@ -2425,7 +2437,11 @@ mod tests {
         add_folder(&file, Path::new(r"C:\one")).unwrap();
         add_folder(&file, Path::new(r"C:\two")).unwrap();
         add_folder(&file, Path::new(r"C:\one")).unwrap();
-        let both = vec![PathBuf::from(r"C:\one"), PathBuf::from(r"C:\two")];
+        // Windows ignores case and a trailing slash, so those are the same folder too.
+        add_folder(&file, Path::new(r"c:\ONE\")).unwrap();
+        add_folder(&file, Path::new(r"C:\Zoë")).unwrap();
+        add_folder(&file, Path::new(r"c:\ZOË")).unwrap();
+        let both = [r"C:\one", r"C:\two", r"C:\Zoë"].map(PathBuf::from).to_vec();
         assert_eq!(read_folders(&file), both);
 
         // Spaces and blank lines from a hand-written file are skipped.
