@@ -1182,12 +1182,13 @@ impl LiveChat {
                             return;
                         };
 
-                        // Only a drag changes what is drawn, so only a drag redraws.
-                        if held {
+                        // Only a drag that began in this box changes what is drawn, so only
+                        // that redraws. Every box hears every move in the window.
+                        if !held {
+                            chat.pressed = None;
+                        } else if chat.pressed.is_some() {
                             chat.drag_to(event.position, cell_w);
                             cx.notify();
-                        } else {
-                            chat.pressed = None;
                         }
                     });
                 });
