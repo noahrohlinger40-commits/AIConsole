@@ -173,7 +173,8 @@ fn chat_row(chat: &LiveChat, focused: bool) -> Div {
         .text_color(rgb(0xe6edf3))
         .child(name)
         .child(status)
-        .children(row_details(&chat.info));
+        .children(row_details(&chat.info))
+        .children(cli::side_view(&chat.side));
 
     // The last thing Claude said comes from the hooks, two lines at most.
     if chat.last.is_empty() {
@@ -1132,6 +1133,10 @@ struct LiveChat {
     osc: OscScan,
     /// The folder, git branch and ports its sidebar row shows (see 12b).
     info: RowInfo,
+    /// What scripts put on its sidebar row: status pills, progress, log (see 14.6).
+    side: cli::SideState,
+    /// When `trigger-flash` last lit its box.
+    flashed: Option<Instant>,
 }
 
 impl LiveChat {
@@ -1178,6 +1183,8 @@ impl LiveChat {
             unread: 0,
             osc: OscScan::new(),
             info,
+            side: cli::SideState::default(),
+            flashed: None,
         }
     }
 
@@ -1316,6 +1323,25 @@ impl LiveChat {
             let _ = self.mouse.encode_to_vec(&event, &mut bytes);
         }
         bytes
+    }
+
+    /// Every line the terminal still holds, oldest first: what scrolled off, then the screen.
+    /// Leaves the view at the newest lines.
+    fn history_lines(&mut self) -> Vec<String> {
+        let page = usize::from(self.terminal.rows().unwrap_or(ROWS)).max(1);
+        let old = self.terminal.scrollback_rows().unwrap_or(0);
+        let mut lines = Vec::new();
+
+        for at in (0..old).step_by(page) {
+            self.terminal.scroll_viewport(ScrollViewport::Row(at));
+            let rows = self.reader.read(&self.terminal);
+            lines.extend(rows.iter().take(old - at).map(|row| row.text.trim_end().to_string()));
+        }
+
+        self.terminal.scroll_viewport(ScrollViewport::Bottom);
+        self.screen = self.reader.read(&self.terminal);
+        lines.extend(self.screen.iter().map(|row| row.text.trim_end().to_string()));
+        lines
     }
 
     /// Whether the box shows older lines instead of the newest ones.
@@ -1617,16 +1643,21 @@ impl Node {
 
     /// Split `target` in two: it keeps the first half and `new` gets the second.
     fn split(&mut self, target: u64, new: u64, across: bool) {
+        self.split_at(target, new, across, false);
+    }
+
+    /// Like `split`, but with `before` the new pane gets the first half (left or top).
+    fn split_at(&mut self, target: u64, new: u64, across: bool, before: bool) {
         match self {
             Node::Pane(id) if *id == target => {
-                let first = Box::new(Node::Pane(target));
-                let second = Box::new(Node::Pane(new));
+                let (old, new) = (Box::new(Node::Pane(target)), Box::new(Node::Pane(new)));
+                let (first, second) = if before { (new, old) } else { (old, new) };
                 *self = Node::Split { across, share: 0.5, first, second };
             }
             Node::Pane(_) => {}
             Node::Split { first, second, .. } => {
-                first.split(target, new, across);
-                second.split(target, new, across);
+                first.split_at(target, new, across, before);
+                second.split_at(target, new, across, before);
             }
         }
     }
@@ -1913,11 +1944,12 @@ impl Workspace {
     }
 
     /// Split `target` by hand: `pane` gets its right half (`across`) or its bottom half.
-    fn split(&mut self, target: u64, pane: u64, across: bool) {
+    /// With `before` the new pane takes the left or top half instead.
+    fn split_at(&mut self, target: u64, pane: u64, across: bool, before: bool) {
         let Some(mut node) = self.as_splits() else {
             return;
         };
-        node.split(target, pane, across);
+        node.split_at(target, pane, across, before);
         self.layout = Layout::Splits(node);
         self.zoomed = None;
     }
@@ -2197,13 +2229,13 @@ impl AiConsole {
     }
 
     /// Ctrl+Shift+U: focus the chat with the newest unread notice, in its workspace.
-    fn jump_to_unread(&mut self) {
+    fn jump_to_unread(&mut self) -> Option<u64> {
         let chats = &self.chats;
         let unread = |id| chats.iter().any(|chat| chat.id == id && chat.unread > 0);
-        if let Some(id) = latest_unread(&self.notes, unread) {
-            self.focus_chat(id);
-            self.mark_read(id);
-        }
+        let id = latest_unread(&self.notes, unread)?;
+        self.focus_chat(id);
+        self.mark_read(id);
+        Some(id)
     }
 
     /// How many notices are unread in a workspace's panes, for its sidebar row.
@@ -2352,24 +2384,29 @@ impl AiConsole {
     /// A plain terminal in the workspace's folder. With `split`, it splits the focused pane
     /// (true is to the right, false is down); without, it tiles itself.
     fn open_terminal(&mut self, split: Option<bool>, cx: &mut Context<Self>) {
+        self.open_terminal_at(split.map(|across| (across, false)), cx);
+    }
+
+    /// `open_terminal` with a side: the second flag puts the new pane left or above.
+    /// Gives the new pane's id, or None when it could not start.
+    fn open_terminal_at(&mut self, split: Option<(bool, bool)>, cx: &mut Context<Self>) -> Option<u64> {
         let workspace = &self.workspaces[self.active];
         let folder = workspace.folder.clone();
         let target = self.focused.filter(|id| workspace.panes().contains(id));
 
         let (words, shell) = shell_command();
         let name = folder_name(&folder).into();
-        let Some(chat) = self.open_box(&words, &folder, name, shell, None, cx) else {
-            return;
-        };
+        let chat = self.open_box(&words, &folder, name, shell, None, cx)?;
         chat.shown = true;
         let id = chat.id;
 
         // open_box tiled it; a split moves it next to the focused pane instead.
-        if let (Some(across), Some(target)) = (split, target) {
+        if let (Some((across, before)), Some(target)) = (split, target) {
             let workspace = &mut self.workspaces[self.active];
             workspace.remove(id);
-            workspace.split(target, id, across);
+            workspace.split_at(target, id, across, before);
         }
+        Some(id)
     }
 
     /// A new workspace on screen, with one terminal in the folder of the one that was
@@ -2527,7 +2564,9 @@ impl AiConsole {
             Shortcut::Workspace(index) => self.switch_to(index),
             Shortcut::Rename => self.start_rename(self.active),
             Shortcut::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
-            Shortcut::JumpToUnread => self.jump_to_unread(),
+            Shortcut::JumpToUnread => {
+                self.jump_to_unread();
+            }
             Shortcut::Notifications => self.notes_open = !self.notes_open,
         }
     }
@@ -2591,6 +2630,9 @@ impl AiConsole {
         let mut env = vec![
             ("AICONSOLE_CHAT", id.to_string()),
             ("AICONSOLE_WORKSPACE", workspace.id.to_string()),
+            // The names cmux gives its panes, so scripts written for cmux find them.
+            ("CMUX_SURFACE_ID", id.to_string()),
+            ("CMUX_WORKSPACE_ID", workspace.id.to_string()),
         ];
         if let Some(port) = self.port {
             env.push(("AICONSOLE_PORT", port.to_string()));
@@ -3021,6 +3063,9 @@ impl AiConsole {
         let border = if self.focused == Some(id) { 0x388bfd } else { 0x30363d };
         // An unread notice puts a thicker, brighter ring on the box.
         let (border, ring) = if chat.unread > 0 { (RING, true) } else { (border, false) };
+        // trigger-flash lights the box for a moment.
+        let flashing = chat.flashed.is_some_and(|at| at.elapsed() < cli::FLASH);
+        let (border, ring) = if flashing { (0xffd33d, true) } else { (border, ring) };
 
         // Each sign acts on this pane, so the keys go to it first.
         let split = |sign, across| {
@@ -4692,8 +4737,8 @@ mod tests {
     fn one_beside_two() -> Workspace {
         let mut workspace = Workspace::new(0, PathBuf::new());
         workspace.tile(1, 1000., 600.);
-        workspace.split(1, 2, true);
-        workspace.split(2, 3, false);
+        workspace.split_at(1, 2, true, false);
+        workspace.split_at(2, 3, false, false);
         workspace
     }
 
@@ -4860,7 +4905,7 @@ mod tests {
         assert_eq!(splits, grid);
 
         // Splitting pane 4 down leaves 1 to 3 in place.
-        workspace.split(4, 5, false);
+        workspace.split_at(4, 5, false, false);
         assert_eq!(workspace.places(1000., 600.)[..3], grid[..3]);
         assert_eq!(workspace.panes(), [1, 2, 3, 4, 5]);
     }
