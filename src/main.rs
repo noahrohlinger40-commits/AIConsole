@@ -1045,12 +1045,7 @@ impl LiveChat {
         self.jump_to_newest();
         let bracketed = self.terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
 
-        // Ghostty also takes out control codes that could act like typed keys.
-        let mut data = text.as_bytes().to_vec();
-        let mut bytes = vec![0; data.len() + 16];
-        if let Ok(len) = paste::encode(&mut data, bracketed, &mut bytes) {
-            let _ = self.hidden.writer.write_all(&bytes[..len]);
-        }
+        let _ = self.hidden.writer.write_all(&paste_bytes(text, bracketed));
         self.shown = true;
     }
 
@@ -1165,11 +1160,40 @@ impl LiveChat {
     /// Claude's screen, once the chat has had its first key; empty before that.
     /// Dragging the mouse over it picks letters.
     fn screen_view(&self, cx: &mut Context<AiConsole>) -> Stateful<Div> {
-        // The invisible canvas only tells the chat where its screen is in the window.
+        // The invisible canvas tells the chat where its screen is in the window. It also
+        // listens for every mouse move in the window, so a fast drag that leaves the box
+        // still extends the pick (the box itself only hears moves over it).
         let screen_at = self.screen_at.clone();
-        let place = canvas(move |bounds, _, _| screen_at.set(bounds.origin), |_, _, _, _| {});
-
         let id = self.id;
+        let console = cx.weak_entity();
+        let place = canvas(
+            move |bounds, _, _| screen_at.set(bounds.origin),
+            move |_, _, window, _| {
+                let console = console.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if !phase.bubble() {
+                        return;
+                    }
+                    let cell_w = cell_advance(window);
+                    let held = event.pressed_button == Some(MouseButton::Left);
+                    let _ = console.update(cx, |console, cx| {
+                        let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id)
+                        else {
+                            return;
+                        };
+
+                        // Only a drag changes what is drawn, so only a drag redraws.
+                        if held {
+                            chat.drag_to(event.position, cell_w);
+                            cx.notify();
+                        } else {
+                            chat.pressed = None;
+                        }
+                    });
+                });
+            },
+        );
+
         let screen = div()
             .id(("screen", id as usize))
             .relative()
@@ -1185,19 +1209,6 @@ impl LiveChat {
                     cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(move |console, event: &MouseMoveEvent, window, cx| {
-                let cell_w = cell_advance(window);
-                let held = event.pressed_button == Some(MouseButton::Left);
-                if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
-                    // Only a drag changes what is drawn, so only a drag redraws.
-                    if held {
-                        chat.drag_to(event.position, cell_w);
-                        cx.notify();
-                    } else {
-                        chat.pressed = None;
-                    }
-                }
-            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |console, _: &MouseUpEvent, _, _| {
@@ -1234,6 +1245,16 @@ impl LiveChat {
 
         screen.children(rows)
     }
+}
+
+/// What a paste sends. Ghostty takes out control codes that could act like typed keys.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    // Windows text ends lines with CR LF, which Ghostty would turn into two Enters.
+    let mut data = text.replace("\r\n", "\n").into_bytes();
+    let mut bytes = vec![0; data.len() + 16];
+    let len = paste::encode(&mut data, bracketed, &mut bytes).unwrap_or(0);
+    bytes.truncate(len);
+    bytes
 }
 
 /// Claude's start-up questions (trust this folder, new MCP servers) end in this line.
@@ -2269,6 +2290,13 @@ mod tests {
         let mut terminal = Terminal::new(size).unwrap();
         terminal.vt_write(bytes);
         ScreenReader::new().read(&terminal)
+    }
+
+    #[test]
+    fn paste_line_breaks() {
+        assert_eq!(paste_bytes("one\r\ntwo", false), b"one\rtwo");
+        assert_eq!(paste_bytes("one\ntwo", false), b"one\rtwo");
+        assert_eq!(paste_bytes("one\r\ntwo", true), b"\x1b[200~one\ntwo\x1b[201~");
     }
 
     #[test]
