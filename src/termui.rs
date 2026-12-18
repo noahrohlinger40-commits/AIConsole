@@ -1,0 +1,115 @@
+// 15b. What the terminal keys do: font zoom, clear and reloading the config.
+
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime};
+
+use gpui::Context;
+
+use crate::{AiConsole, config};
+
+/// How often the config files are checked for a change.
+const CONFIG_EVERY: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub struct TermUi {
+    /// Each workspace's font zoom in points, by workspace id (cmux zooms per workspace).
+    zooms: HashMap<u64, f32>,
+    /// The palette while it is open (see 17).
+    pub palette: Option<crate::palette::PaletteState>,
+    /// The config files' times at the last load.
+    stamp: Vec<Option<SystemTime>>,
+}
+
+impl AiConsole {
+    /// Ctrl+= and Ctrl+- (a step) and Ctrl+0 (None) on the workspace on screen.
+    pub fn zoom(&mut self, step: Option<f32>) {
+        let id = self.workspaces[self.active].id;
+        let zoom = self.term.zooms.get(&id).copied().unwrap_or(0.);
+        let base = config::now().font_size;
+        self.term.zooms.insert(id, config::zoom_step(base, zoom, step));
+    }
+
+    /// Tell the measuring code which zoom is on screen. Every draw does it, so the panes of
+    /// the workspace fit their rows and columns to the new size.
+    pub fn sync_zoom(&self) {
+        let id = self.workspaces[self.active].id;
+        config::set_zoom(self.term.zooms.get(&id).copied().unwrap_or(0.));
+    }
+
+    /// Ctrl+Shift+K.
+    pub fn clear_focused(&mut self) {
+        let focused = self.focused;
+        if let Some(chat) = self.chats.iter_mut().find(|chat| Some(chat.id) == focused) {
+            chat.clear();
+        }
+    }
+
+    /// Ctrl+Shift+F.
+    pub fn toggle_find(&mut self) {
+        let focused = self.focused;
+        if let Some(chat) = self.chats.iter_mut().find(|chat| Some(chat.id) == focused) {
+            chat.toggle_find();
+        }
+    }
+
+    /// Ctrl+Shift+, or a changed file: read the config again and give it to every pane.
+    pub fn reload_config(&mut self) {
+        let cfg = config::load();
+        config::set(cfg);
+        let cfg = config::now();
+        for chat in &mut self.chats {
+            config::apply(&mut chat.terminal, &cfg);
+            chat.screen = chat.reader.read(&chat.terminal);
+        }
+        self.term.stamp = config::stamp();
+    }
+
+    /// One background task: every couple of seconds, see whether a config file changed.
+    pub fn watch_config(&mut self, cx: &mut Context<Self>) {
+        self.term.stamp = config::stamp();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CONFIG_EVERY).await;
+
+                let stamp = config::stamp();
+                let alive = this.update(cx, |console, cx| {
+                    if stamp != console.term.stamp {
+                        console.reload_config();
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+impl crate::LiveChat {
+    /// Clear the screen and the scrollback, then ask the program to draw itself again
+    /// (Ctrl+L), so a shell's prompt comes back at the top.
+    pub fn clear(&mut self) {
+        self.terminal.vt_write(b"\x1b[H\x1b[2J\x1b[3J");
+        let _ = std::io::Write::write_all(&mut self.hidden.writer, b"\x0c");
+        self.refresh_screen();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ghostty_vt::{Terminal, TerminalOptions};
+
+    #[test]
+    fn clearing_removes_the_scrollback() {
+        let size = TerminalOptions { cols: 20, rows: 3, max_scrollback: 100_000 };
+        let mut terminal = Terminal::new(size).unwrap();
+        terminal.vt_write(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n");
+        assert!(terminal.scrollback_rows().unwrap() > 0);
+
+        terminal.vt_write(b"\x1b[H\x1b[2J\x1b[3J");
+        assert_eq!(terminal.scrollback_rows().unwrap(), 0);
+    }
+}

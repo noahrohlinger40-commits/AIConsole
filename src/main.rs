@@ -28,12 +28,21 @@
 //   12. Start up
 //   13. Tests
 //   14. Commands, the CLI and the shims (cli.rs)
+//   15. Config and font zoom (config.rs, termui.rs)
+//   16. Find (find.rs)
+//   17. Command palette (palette.rs)
+//   18. Links (links.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cli;
+mod config;
+mod find;
+mod links;
+mod palette;
+mod termui;
 
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
@@ -73,12 +82,8 @@ const ROWS: u16 = 36;
 /// The most panes in one workspace (the grid's 4x2).
 const MAX_CHATS: usize = 8;
 
-/// Text size, and the height of one terminal row (a normal terminal's spacing for 14 px).
-const FONT_SIZE: f32 = 14.;
-const ROW_HEIGHT: f32 = 18.;
-
-/// The terminal font, and the normal text and background colors (0xRRGGBB).
-const FONT: &str = "Cascadia Mono";
+/// The normal text and background colors (0xRRGGBB). The terminal's own font, size and
+/// colors come from the config (see 15); these are the app's.
 const TEXT: u32 = 0xe6edf3;
 const BACKGROUND: u32 = 0x0d1117;
 /// The background of selected letters.
@@ -677,8 +682,8 @@ impl Look {
     /// Swap text and background: for "inverse" text and for the cursor.
     fn swapped(self) -> Self {
         Look {
-            fg: Some(self.bg.unwrap_or(BACKGROUND)),
-            bg: Some(self.fg.unwrap_or(TEXT)),
+            fg: Some(self.bg.unwrap_or_else(config::background)),
+            bg: Some(self.fg.unwrap_or_else(config::text_color)),
             ..self
         }
     }
@@ -777,7 +782,7 @@ impl ScreenReader {
                     look = look.swapped();
                 }
                 if cursor_at == Some((x, y)) {
-                    look = look.swapped();
+                    look = cursor_look(look);
                 }
 
                 add_letter(&mut pieces, text.len() - before, look);
@@ -800,6 +805,18 @@ impl ScreenReader {
     }
 }
 
+/// The cell under the cursor: swapped colors for a block, a line under it for the others.
+fn cursor_look(look: Look) -> Look {
+    let cfg = config::now();
+    match cfg.cursor {
+        config::Cursor::Block => {
+            let swapped = look.swapped();
+            Look { bg: cfg.cursor_color.or(swapped.bg), ..swapped }
+        }
+        _ => Look { underline: true, ..look },
+    }
+}
+
 fn hex(color: RgbColor) -> u32 {
     u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b)
 }
@@ -816,7 +833,7 @@ fn add_letter(pieces: &mut Vec<Piece>, len: usize, look: Look) {
 fn text_run(piece: &Piece) -> TextRun {
     let look = piece.look;
 
-    let mut terminal_font = font(FONT);
+    let mut terminal_font = font(SharedString::from(config::now().family.to_string()));
     if look.bold {
         terminal_font.weight = FontWeight::BOLD;
     }
@@ -825,7 +842,7 @@ fn text_run(piece: &Piece) -> TextRun {
     }
 
     // Dim text ("faint") is drawn at 60%, the way most terminals do it.
-    let mut color = gpui::Hsla::from(rgb(look.fg.unwrap_or(TEXT)));
+    let mut color = gpui::Hsla::from(rgb(look.fg.unwrap_or_else(config::text_color)));
     if look.faint {
         color = color.opacity(0.6);
     }
@@ -903,13 +920,23 @@ fn selected_text(screen: &[ScreenRow], from: (usize, usize), to: (usize, usize))
 
 /// The same pieces, with the bytes in `range` drawn on the selection's background.
 fn highlight(pieces: &[Piece], range: Range<usize>) -> Vec<Piece> {
+    let cfg = config::now();
+    restyle(pieces, range, |look| Look {
+        bg: Some(cfg.select_bg.unwrap_or(SELECTED)),
+        fg: cfg.select_fg.or(look.fg),
+        ..look
+    })
+}
+
+/// The same pieces, with the bytes in `range` given another look.
+fn restyle(pieces: &[Piece], range: Range<usize>, change: impl Fn(Look) -> Look) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut at = 0;
 
     for piece in pieces {
         let end = at + piece.len;
         let (from, to) = (range.start.max(at), range.end.min(end));
-        let picked = Look { bg: Some(SELECTED), ..piece.look };
+        let picked = change(piece.look);
 
         if from >= to {
             add_letter(&mut out, piece.len, piece.look);
@@ -1050,7 +1077,51 @@ enum Shortcut {
     JumpToUnread,
     /// Open or close the notifications panel.
     Notifications,
+    /// The find bar of the focused pane (see 16).
+    Find,
+    /// Clear the focused pane's screen and scrollback.
+    Clear,
+    /// Bigger, smaller and normal terminal font (see 15).
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    /// Read the Ghostty config again.
+    ReloadConfig,
+    /// The command palette (see 17).
+    Palette,
 }
+
+/// Every shortcut the palette lists: the action, its name, and its keys as gpui writes them.
+/// A test checks that each key row really runs its action.
+const ACTIONS: &[(Shortcut, &str, &str)] = &[
+    (Shortcut::Palette, "Command palette", "ctrl-shift-p"),
+    (Shortcut::NewWorkspace, "New workspace", "ctrl-shift-n"),
+    (Shortcut::NewTerminal, "New terminal", "ctrl-shift-t"),
+    (Shortcut::SplitRight, "Split right", "ctrl-shift-d"),
+    (Shortcut::SplitDown, "Split down", "ctrl-shift-e"),
+    (Shortcut::Focus(Dir::Left), "Focus pane left", "alt-left"),
+    (Shortcut::Focus(Dir::Right), "Focus pane right", "alt-right"),
+    (Shortcut::Focus(Dir::Up), "Focus pane up", "alt-up"),
+    (Shortcut::Focus(Dir::Down), "Focus pane down", "alt-down"),
+    (Shortcut::Resize(Dir::Left), "Resize pane left", "alt-shift-left"),
+    (Shortcut::Resize(Dir::Right), "Resize pane right", "alt-shift-right"),
+    (Shortcut::Resize(Dir::Up), "Resize pane up", "alt-shift-up"),
+    (Shortcut::Resize(Dir::Down), "Resize pane down", "alt-shift-down"),
+    (Shortcut::Zoom, "Zoom or unzoom pane", "ctrl-shift-enter"),
+    (Shortcut::ClosePane, "Close pane", "ctrl-shift-w"),
+    (Shortcut::NextWorkspace, "Next workspace", "ctrl-tab"),
+    (Shortcut::PreviousWorkspace, "Previous workspace", "ctrl-shift-tab"),
+    (Shortcut::Rename, "Rename workspace", "ctrl-shift-r"),
+    (Shortcut::ToggleSidebar, "Toggle sidebar", "ctrl-shift-b"),
+    (Shortcut::JumpToUnread, "Jump to latest unread", "ctrl-shift-u"),
+    (Shortcut::Notifications, "Notifications panel", "ctrl-shift-i"),
+    (Shortcut::Find, "Find in pane", "ctrl-shift-f"),
+    (Shortcut::Clear, "Clear screen and scrollback", "ctrl-shift-k"),
+    (Shortcut::ZoomIn, "Bigger font", "ctrl-="),
+    (Shortcut::ZoomOut, "Smaller font", "ctrl--"),
+    (Shortcut::ZoomReset, "Reset font size", "ctrl-0"),
+    (Shortcut::ReloadConfig, "Reload config", "ctrl-shift-,"),
+];
 
 /// The app's shortcut for a key, if it is one. These are caught before the program in the
 /// box sees the key. Ctrl with a plain letter is never one: it stays the program's.
@@ -1089,6 +1160,14 @@ fn shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-shift-b" => Shortcut::ToggleSidebar,
         "ctrl-shift-u" => Shortcut::JumpToUnread,
         "ctrl-shift-i" => Shortcut::Notifications,
+        "ctrl-shift-f" => Shortcut::Find,
+        "ctrl-shift-k" => Shortcut::Clear,
+        // Shift+= is "+" on most keyboards, so Ctrl++ works too.
+        "ctrl-=" | "ctrl-shift-=" | "ctrl-+" | "ctrl-shift-+" => Shortcut::ZoomIn,
+        "ctrl--" => Shortcut::ZoomOut,
+        "ctrl-0" => Shortcut::ZoomReset,
+        "ctrl-shift-," | "ctrl-shift-<" => Shortcut::ReloadConfig,
+        "ctrl-shift-p" => Shortcut::Palette,
         _ => return None,
     };
     Some(action)
@@ -1132,6 +1211,10 @@ struct LiveChat {
     osc: OscScan,
     /// The folder, git branch and ports its sidebar row shows (see 12b).
     info: RowInfo,
+    /// The find bar, while it is open (see 16).
+    find: Option<find::Find>,
+    /// The link Ctrl is held over: its screen row and the bytes of that row's text (see 18).
+    link: Option<(usize, Range<usize>)>,
 }
 
 impl LiveChat {
@@ -1149,7 +1232,8 @@ impl LiveChat {
             rows: ROWS,
             ..TerminalOptions::default()
         };
-        let terminal = Terminal::new(size).expect("could not start Ghostty's engine");
+        let mut terminal = Terminal::new(size).expect("could not start Ghostty's engine");
+        config::apply(&mut terminal, &config::now());
 
         let info = RowInfo::new(hidden.pid);
 
@@ -1168,7 +1252,7 @@ impl LiveChat {
             reader: ScreenReader::new(),
             screen: Vec::new(),
             // The real size comes with the first fit to a box.
-            cell_px: (8, ROW_HEIGHT as u32),
+            cell_px: (8, config::row_height() as u32),
             shown: false,
             scroll_left: 0.,
             toast: None,
@@ -1178,6 +1262,8 @@ impl LiveChat {
             unread: 0,
             osc: OscScan::new(),
             info,
+            find: None,
+            link: None,
         }
     }
 
@@ -1204,7 +1290,7 @@ impl LiveChat {
             }
         }
 
-        self.screen = self.reader.read(&self.terminal);
+        self.refresh_screen();
 
         // A question Claude asks before the first key (like "Do you trust this folder?")
         // must not stay hidden: answering it blind picks its default, which can be "No, exit".
@@ -1229,7 +1315,7 @@ impl LiveChat {
         };
         let _ = self.hidden.pty.resize(pty_size);
 
-        self.screen = self.reader.read(&self.terminal);
+        self.refresh_screen();
     }
 
     fn send_key(&mut self, keystroke: &Keystroke) {
@@ -1262,7 +1348,7 @@ impl LiveChat {
 
     /// The mouse wheel moves back through what scrolled off the top.
     fn scroll(&mut self, pixels: f32) {
-        self.scroll_left += pixels / ROW_HEIGHT;
+        self.scroll_left += pixels / config::row_height();
         let rows = self.scroll_left.trunc();
         self.scroll_left -= rows;
         if rows == 0. {
@@ -1280,7 +1366,7 @@ impl LiveChat {
         // gpui counts a wheel turn up as more; Ghostty counts up as less.
         self.terminal
             .scroll_viewport(ScrollViewport::Delta(-rows as isize));
-        self.screen = self.reader.read(&self.terminal);
+        self.refresh_screen();
     }
 
     /// Wheel clicks as the program asked to hear them, pointed at the middle of its screen.
@@ -1318,6 +1404,12 @@ impl LiveChat {
         bytes
     }
 
+    /// Read the screen again, and the matches the find bar shows on it.
+    fn refresh_screen(&mut self) {
+        self.refresh_find();
+        self.screen = self.reader.read(&self.terminal);
+    }
+
     /// Whether the box shows older lines instead of the newest ones.
     fn scrolled_up(&self) -> bool {
         !self.terminal.is_viewport_active().unwrap_or(true)
@@ -1326,8 +1418,10 @@ impl LiveChat {
     /// The cell (column, row) under a mouse spot, held inside the screen.
     fn cell_at(&self, spot: Point<Pixels>, cell_w: f32) -> (usize, usize) {
         let from = self.screen_at.get();
-        let col = (f32::from(spot.x - from.x) / cell_w).max(0.) as usize;
-        let row = (f32::from(spot.y - from.y) / ROW_HEIGHT).max(0.) as usize;
+        let cfg = config::now();
+        let col = ((f32::from(spot.x - from.x) - cfg.pad_x) / cell_w).max(0.) as usize;
+        let y = f32::from(spot.y - from.y) - cfg.pad_y;
+        let row = (y / config::row_height()).max(0.) as usize;
         let cols = usize::from(self.terminal.cols().unwrap_or(COLS));
         (col.min(cols - 1), row.min(self.screen.len().saturating_sub(1)))
     }
@@ -1364,7 +1458,7 @@ impl LiveChat {
         self.selection = None;
         if self.scrolled_up() {
             self.terminal.scroll_viewport(ScrollViewport::Bottom);
-            self.screen = self.reader.read(&self.terminal);
+            self.refresh_screen();
         }
     }
 
@@ -1387,11 +1481,20 @@ impl LiveChat {
                     }
                     let cell_w = cell_advance(window);
                     let held = event.pressed_button == Some(MouseButton::Left);
+                    let ctrl = event.modifiers.control;
                     let _ = console.update(cx, |console, cx| {
                         let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id)
                         else {
                             return;
                         };
+
+                        // Ctrl over a link underlines it. Redraw only when that changes.
+                        let link = ctrl.then(|| chat.link_under(event.position, cell_w));
+                        let link = link.flatten();
+                        if link != chat.link {
+                            chat.link = link;
+                            cx.notify();
+                        }
 
                         // Only a drag that began in this box changes what is drawn, so only
                         // that redraws. Every box hears every move in the window.
@@ -1406,16 +1509,28 @@ impl LiveChat {
             },
         );
 
+        let cfg = config::now();
         let screen = div()
             .id(("screen", id as usize))
             .relative()
-            .line_height(px(ROW_HEIGHT))
+            .px(px(cfg.pad_x))
+            .py(px(cfg.pad_y))
+            .font_family(SharedString::from(cfg.family.to_string()))
+            .text_size(px(config::font_size()))
+            .line_height(px(config::row_height()))
             .child(place.absolute().size_full())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |console, event: &MouseDownEvent, window, cx| {
                     let cell_w = cell_advance(window);
                     if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
+                        // Ctrl+click opens a link and starts no pick.
+                        let ctrl = event.modifiers.control;
+                        let url = ctrl.then(|| chat.url_at(event.position, cell_w));
+                        if let Some(url) = url.flatten() {
+                            links::open_link(&url);
+                            return;
+                        }
                         chat.press_at(event.position, cell_w);
                     }
                     cx.notify();
@@ -1423,9 +1538,15 @@ impl LiveChat {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |console, _: &MouseUpEvent, _, _| {
+                cx.listener(move |console, _: &MouseUpEvent, _, cx| {
                     if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
                         chat.pressed = None;
+
+                        // copy-on-select: letting go of a pick copies it.
+                        let picked = chat.picked().map(|pick| pick.text.clone());
+                        if let (true, Some(text)) = (config::now().copy_on_select, picked) {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
                     }
                 }),
             )
@@ -1445,11 +1566,11 @@ impl LiveChat {
         // Each row is one line of text drawn in pieces, each with its own colors.
         let picked = self.picked();
         let rows = self.screen.iter().enumerate().map(|(y, row)| {
+            let mut pieces = self.marked(y, row);
             let range = picked.and_then(|pick| selected_bytes(row, y, pick.from, pick.to));
-            let pieces = match range {
-                Some(range) => highlight(&row.pieces, range),
-                None => row.pieces.clone(),
-            };
+            if let Some(range) = range {
+                pieces = highlight(&pieces, range);
+            }
             let runs = pieces.iter().map(text_run).collect();
             let text = StyledText::new(row.text.clone()).with_runs(runs);
             div().whitespace_nowrap().child(text)
@@ -1548,11 +1669,12 @@ fn room(w: f32, h: f32) -> Rect {
 /// How many terminal columns and rows fit inside a box of this size.
 fn cells_in(box_w: f32, box_h: f32, cell_w: f32) -> (u16, u16) {
     // The 2 is the box's 1 px border on each side.
-    let inner_w = box_w - 2. * BOX_PAD - 2.;
-    let inner_h = box_h - 2. * BOX_PAD - 2. - HEADER;
+    let cfg = config::now();
+    let inner_w = box_w - 2. * BOX_PAD - 2. - 2. * cfg.pad_x;
+    let inner_h = box_h - 2. * BOX_PAD - 2. - HEADER - 2. * cfg.pad_y;
 
     let cols = (inner_w / cell_w).floor().max(10.) as u16;
-    let rows = (inner_h / ROW_HEIGHT).floor().max(3.) as u16;
+    let rows = (inner_h / config::row_height()).floor().max(3.) as u16;
     (cols, rows)
 }
 
@@ -2033,6 +2155,8 @@ struct AiConsole {
     notes_open: bool,
     /// Whether the window is in front, kept up to date by the window's own news.
     window_active: bool,
+    /// Font zoom, the palette and the config watch (see 15 to 17).
+    term: termui::TermUi,
 }
 
 impl AiConsole {
@@ -2062,6 +2186,7 @@ impl AiConsole {
             notes: Vec::new(),
             notes_open: false,
             window_active: window.is_window_active(),
+            term: termui::TermUi::default(),
         };
 
         // Coming to the front reads the chat that has the keys: redraw to clear its ring.
@@ -2121,6 +2246,7 @@ impl AiConsole {
         .detach();
 
         console.watch_details(cx);
+        console.watch_config(cx);
         console.check_tools(true, cx);
         console
     }
@@ -2498,7 +2624,14 @@ impl AiConsole {
         // it only when it finds a chat to jump to.
         let keeps_picker = matches!(
             action,
-            Shortcut::ToggleSidebar | Shortcut::JumpToUnread | Shortcut::Notifications
+            Shortcut::ToggleSidebar
+                | Shortcut::JumpToUnread
+                | Shortcut::Notifications
+                | Shortcut::Find
+                | Shortcut::ZoomIn
+                | Shortcut::ZoomOut
+                | Shortcut::ZoomReset
+                | Shortcut::Palette
         );
         if !keeps_picker {
             self.picking = None;
@@ -2529,6 +2662,13 @@ impl AiConsole {
             Shortcut::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Shortcut::JumpToUnread => self.jump_to_unread(),
             Shortcut::Notifications => self.notes_open = !self.notes_open,
+            Shortcut::Find => self.toggle_find(),
+            Shortcut::Clear => self.clear_focused(),
+            Shortcut::ZoomIn => self.zoom(Some(1.)),
+            Shortcut::ZoomOut => self.zoom(Some(-1.)),
+            Shortcut::ZoomReset => self.zoom(None),
+            Shortcut::ReloadConfig => self.reload_config(),
+            Shortcut::Palette => self.toggle_palette(),
         }
     }
 
@@ -2694,6 +2834,12 @@ impl AiConsole {
             return;
         }
 
+        // The palette takes every key while it is open.
+        if self.term.palette.is_some() {
+            self.palette_key(keystroke, cx);
+            return;
+        }
+
         // Escape closes the notifications panel.
         if self.notes_open && keystroke.key == "escape" {
             self.notes_open = false;
@@ -2718,6 +2864,11 @@ impl AiConsole {
         let Some(chat) = self.chats.iter_mut().find(|chat| Some(chat.id) == focused) else {
             return;
         };
+
+        // The find bar takes the typing while it is open.
+        if chat.find_key(keystroke) {
+            return;
+        }
 
         // Ctrl+C with letters picked copies them. With none, it goes to the program as usual.
         let picked = chat.picked().map(|pick| pick.text.clone());
@@ -2770,6 +2921,7 @@ impl AiConsole {
             .enumerate()
             .map(|(index, workspace)| self.workspace_row(index, workspace, cx))
             .collect();
+        let palette = self.palette_button(cx);
 
         let top = if open {
             let first = div().flex().gap_2().child(new_chat.flex_1()).child(toggle);
@@ -2807,6 +2959,7 @@ impl AiConsole {
             .bg(rgb(0x161b22))
             .child(top)
             .child(self.notes_button(cx))
+            .child(palette)
             .children(workspaces)
     }
 
@@ -3094,13 +3247,14 @@ impl AiConsole {
             .overflow_hidden()
             .child(header)
             .child(chat.screen_view(cx))
+            .children(self.find_bar(chat, cx))
             .on_click(cx.listener(move |console, _, window, cx| {
                 console.focused = Some(id);
                 window.focus(&console.focus);
                 cx.notify();
             }))
             .on_scroll_wheel(cx.listener(move |console, event: &ScrollWheelEvent, _, cx| {
-                let pixels = event.delta.pixel_delta(px(ROW_HEIGHT)).y;
+                let pixels = event.delta.pixel_delta(px(config::row_height())).y;
                 if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
                     chat.scroll(f32::from(pixels));
                 }
@@ -3323,12 +3477,14 @@ impl AiConsole {
 
 /// The width of one letter of the terminal font: the space it takes, not just its ink.
 fn cell_advance(window: &Window) -> f32 {
-    let font_id = window.text_system().resolve_font(&font(FONT));
+    let family = SharedString::from(config::now().family.to_string());
+    let font_id = window.text_system().resolve_font(&font(family));
+    let size = config::font_size();
     window
         .text_system()
-        .ch_advance(font_id, px(FONT_SIZE))
+        .ch_advance(font_id, px(size))
         .map(f32::from)
-        .unwrap_or(FONT_SIZE * 0.6)
+        .unwrap_or(size * 0.6)
 }
 
 impl Render for AiConsole {
@@ -3336,8 +3492,9 @@ impl Render for AiConsole {
         // Measure one letter of the terminal font, then fit every chat's terminal to its box.
         // The advance is the space a letter takes; ch_width is only its ink, which is
         // narrower, and made the terminals wider than their boxes.
+        self.sync_zoom();
         let cell_w = cell_advance(window);
-        let cell_px = (cell_w.round() as u32, ROW_HEIGHT as u32);
+        let cell_px = (cell_w.round() as u32, config::row_height() as u32);
 
         let viewport = window.viewport_size();
         let sidebar_w = if self.sidebar_open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
@@ -3383,9 +3540,9 @@ impl Render for AiConsole {
             .overflow_y_scroll()
             .flex_1()
             .h_full()
-            .bg(rgb(BACKGROUND))
-            .font_family(FONT)
-            .text_size(px(FONT_SIZE))
+            .bg(rgb(config::background()))
+            .font_family("Cascadia Mono")
+            .text_size(px(14.))
             .text_color(rgb(TEXT))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|console, event: &KeyDownEvent, _window, cx| {
@@ -3405,6 +3562,7 @@ impl Render for AiConsole {
             .child(self.sidebar(cx))
             .child(panel)
             .children(self.notes_open.then(|| self.notes_panel(cx)))
+            .children(self.palette_view(cx))
     }
 }
 
@@ -3827,6 +3985,7 @@ fn main() {
 
     // Without it the toasts don't show, but everything else still works.
     let _ = register_for_toasts();
+    config::set(config::load());
 
     Application::new().run(|cx: &mut App| {
         // Closing the window ends the app.

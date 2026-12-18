@@ -1,0 +1,347 @@
+// 17. Command palette
+//
+// Ctrl+Shift+P (or the Palette button) lists every shortcut action with its keys, and every
+// workspace and pane to switch to. Typing filters the list by fuzzy match; Enter runs the
+// picked row and Escape closes the palette.
+
+use gpui::{
+    Context, Div, Keystroke, ParentElement, Stateful, Styled, Window, div, px, rgb,
+};
+use gpui::{InteractiveElement, StatefulInteractiveElement};
+
+use crate::{ACTIONS, AiConsole, Shortcut, button};
+
+/// How many rows show at once.
+const SHOWN: usize = 12;
+
+/// What a row does when it is picked.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Pick {
+    Action(Shortcut),
+    Workspace(u64),
+    Pane(u64),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Entry {
+    pub title: String,
+    /// The keys, for an action.
+    pub hint: String,
+    pub pick: Pick,
+}
+
+/// The palette while it is open: what is typed, and which row is picked.
+#[derive(Default)]
+pub struct PaletteState {
+    pub query: String,
+    pub selected: usize,
+}
+
+/// How well `query` matches `text`: None when its letters are not in it in order. Letters
+/// that sit together, and letters that start a word, score more; skipped letters cost a little.
+pub fn fuzzy(query: &str, text: &str) -> Option<i32> {
+    let text: Vec<char> = text.to_lowercase().chars().collect();
+    let mut at = 0;
+    let mut score = 0;
+    let mut last: Option<usize> = None;
+
+    for wanted in query.to_lowercase().chars().filter(|c| !c.is_whitespace()) {
+        let found = (at..text.len()).find(|&i| text[i] == wanted)?;
+
+        score += match last {
+            Some(last) if found == last + 1 => 10,
+            _ => 0,
+        };
+        if found == 0 || !text[found - 1].is_alphanumeric() {
+            score += 8;
+        }
+        score -= (found - at) as i32;
+
+        last = Some(found);
+        at = found + 1;
+    }
+    Some(score)
+}
+
+/// The entries that match, best first. Equal scores keep the order they were listed in.
+pub fn filter(entries: Vec<Entry>, query: &str) -> Vec<Entry> {
+    let mut scored: Vec<(i32, Entry)> = entries
+        .into_iter()
+        .filter_map(|entry| Some((fuzzy(query, &entry.title)?, entry)))
+        .collect();
+    scored.sort_by_key(|(score, _)| -score);
+    scored.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// "ctrl-shift-n" as "Ctrl+Shift+N".
+fn show_keys(keys: &str) -> String {
+    let mut shown = Vec::new();
+    let mut rest = keys;
+
+    // A key can be "-" itself ("ctrl--"), so split by the known modifier words first.
+    for modifier in ["ctrl-", "alt-", "shift-"] {
+        if let Some(after) = rest.strip_prefix(modifier) {
+            shown.push(modifier.trim_end_matches('-').to_string());
+            rest = after;
+        }
+    }
+    shown.push(rest.to_string());
+    shown
+        .iter()
+        .map(|word| {
+            let mut letters = word.chars();
+            letters.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(letters).collect()
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+impl AiConsole {
+    /// Every action, then every workspace, then every pane.
+    pub fn palette_entries(&self) -> Vec<Entry> {
+        let mut entries: Vec<Entry> = ACTIONS
+            .iter()
+            .map(|&(action, title, keys)| Entry {
+                title: title.to_string(),
+                hint: show_keys(keys),
+                pick: Pick::Action(action),
+            })
+            .collect();
+
+        for (index, workspace) in self.workspaces.iter().enumerate() {
+            let hint = if index < 9 { format!("Ctrl+Alt+{}", index + 1) } else { String::new() };
+            entries.push(Entry {
+                title: format!("Workspace: {}", workspace.title()),
+                hint,
+                pick: Pick::Workspace(workspace.id),
+            });
+
+            for pane in workspace.panes() {
+                let Some(chat) = self.chats.iter().find(|chat| chat.id == pane) else {
+                    continue;
+                };
+                entries.push(Entry {
+                    title: format!("Pane: {} / {}", workspace.title(), chat.name),
+                    hint: String::new(),
+                    pick: Pick::Pane(pane),
+                });
+            }
+        }
+        entries
+    }
+
+    pub fn toggle_palette(&mut self) {
+        self.term.palette = match self.term.palette {
+            Some(_) => None,
+            None => Some(PaletteState::default()),
+        };
+    }
+
+    /// A key while the palette is open: it takes all of them.
+    pub fn palette_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.term.palette else {
+            return;
+        };
+        let plain = !keystroke.modifiers.control && !keystroke.modifiers.alt;
+
+        match keystroke.key.as_str() {
+            "escape" => self.term.palette = None,
+            "enter" => self.run_palette_row(None, cx),
+            "up" => state.selected = state.selected.saturating_sub(1),
+            "down" => state.selected += 1,
+            "backspace" => {
+                state.query.pop();
+                state.selected = 0;
+            }
+            "space" if plain => {
+                state.query.push(' ');
+                state.selected = 0;
+            }
+            _ if keystroke.unparse() == "ctrl-shift-p" => self.term.palette = None,
+            _ if plain => {
+                state.query.push_str(keystroke.key_char.as_deref().unwrap_or_default());
+                state.selected = 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// The rows that match what is typed.
+    fn palette_rows(&self) -> Vec<Entry> {
+        let query = self.term.palette.as_ref().map(|state| state.query.as_str());
+        filter(self.palette_entries(), query.unwrap_or_default())
+    }
+
+    /// Run a row: the one at `index`, or the picked one when None. The palette closes first,
+    /// so an action sees the window as it was.
+    pub fn run_palette_row(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let rows = self.palette_rows();
+        let selected = self.term.palette.as_ref().map_or(0, |state| state.selected);
+        let row = rows.get(index.unwrap_or(selected).min(rows.len().saturating_sub(1)));
+        let pick = row.map(|row| row.pick);
+        self.term.palette = None;
+
+        match pick {
+            Some(Pick::Action(action)) => self.run_shortcut(action, cx),
+            Some(Pick::Workspace(id)) => {
+                if let Some(index) = self.workspace_index(id) {
+                    self.switch_to(index);
+                }
+            }
+            Some(Pick::Pane(id)) => self.focus_chat(id),
+            None => {}
+        }
+    }
+
+    /// The sidebar's Palette button, so the palette (and with it every key) has a mouse way.
+    pub fn palette_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let label = if self.sidebar_open { "Command palette" } else { "⌘" };
+        button("palette-button", label).on_click(cx.listener(
+            |console, _, window: &mut Window, cx| {
+                console.toggle_palette();
+                window.focus(&console.focus);
+                cx.notify();
+            },
+        ))
+    }
+
+    /// The palette over the window: a box near the top with what is typed and the rows.
+    pub fn palette_view(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let state = self.term.palette.as_ref()?;
+        let rows = self.palette_rows();
+        let selected = state.selected.min(rows.len().saturating_sub(1));
+        let first = selected.saturating_sub(SHOWN - 1);
+
+        let list: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(SHOWN)
+            .map(|(index, entry)| {
+                let background = if index == selected { 0x30363d } else { 0x161b22 };
+                div()
+                    .id(("palette-row", index))
+                    .flex()
+                    .gap_4()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(background))
+                    .cursor_pointer()
+                    .child(div().flex_1().truncate().child(entry.title.clone()))
+                    .child(div().text_color(rgb(0x8b949e)).child(entry.hint.clone()))
+                    .on_click(cx.listener(move |console, _, window, cx| {
+                        console.run_palette_row(Some(index), cx);
+                        window.focus(&console.focus);
+                        cx.notify();
+                    }))
+            })
+            .collect();
+
+        let typed = if state.query.is_empty() {
+            div().text_color(rgb(0x6e7681)).child("Type an action, workspace or pane")
+        } else {
+            div().child(format!("{}▏", state.query))
+        };
+        let empty = rows
+            .is_empty()
+            .then(|| div().px_3().text_color(rgb(0x8b949e)).child("No match"));
+
+        let panel = div()
+            .id("palette-panel")
+            .w(px(560.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x388bfd))
+            .bg(rgb(0x161b22))
+            .text_color(rgb(0xe6edf3))
+            .child(div().px_3().py_1().border_b_1().border_color(rgb(0x30363d)).child(typed))
+            .children(list)
+            .children(empty)
+            // A click inside the box must not reach the backdrop, which closes the palette.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        // The backdrop covers the window; a click on it closes the palette.
+        Some(
+            div()
+                .id("palette-backdrop")
+                .absolute()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(60.))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|console, _, window, cx| {
+                        console.term.palette = None;
+                        window.focus(&console.focus);
+                        cx.notify();
+                    }),
+                )
+                .child(panel),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(title: &str) -> Entry {
+        Entry { title: title.into(), hint: String::new(), pick: Pick::Action(Shortcut::Find) }
+    }
+
+    #[test]
+    fn letters_must_come_in_order() {
+        assert!(fuzzy("spr", "Split right").is_some());
+        assert!(fuzzy("rps", "Split right").is_none());
+        assert!(fuzzy("zq", "Split right").is_none());
+        assert_eq!(fuzzy("", "anything"), Some(0));
+    }
+
+    #[test]
+    fn better_matches_come_first() {
+        let list = vec![
+            entry("Toggle sidebar"),
+            entry("Split right"),
+            entry("Resize pane right"),
+            entry("Split down"),
+        ];
+
+        // Letters together at the start of a word beat letters scattered through other words.
+        let found = filter(list.clone(), "split");
+        let titles: Vec<_> = found.iter().map(|entry| entry.title.as_str()).collect();
+        assert_eq!(titles, ["Split right", "Split down"]);
+
+        // "sr" is in "Split right" at two word starts, but only scattered in the others.
+        let found = filter(list, "sr");
+        assert_eq!(found[0].title, "Split right");
+        assert!(found.len() >= 2);
+
+        // No query keeps every row in its listed order.
+        let same = filter(vec![entry("b"), entry("a")], "");
+        assert_eq!(same[0].title, "b");
+    }
+
+    #[test]
+    fn keys_are_shown_for_people() {
+        assert_eq!(show_keys("ctrl-shift-n"), "Ctrl+Shift+N");
+        assert_eq!(show_keys("ctrl--"), "Ctrl+-");
+        assert_eq!(show_keys("alt-shift-left"), "Alt+Shift+Left");
+    }
+
+    #[test]
+    fn every_listed_key_runs_its_action() {
+        for &(action, title, keys) in ACTIONS {
+            let keystroke = Keystroke::parse(keys).unwrap();
+            assert_eq!(crate::shortcut(&keystroke), Some(action), "{title}: {keys}");
+        }
+    }
+}
