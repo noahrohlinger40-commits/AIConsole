@@ -22,6 +22,7 @@
 //   9. Window
 //   10. Hooks
 //   11. Toasts
+//   11a. Notices
 //   12. Start up
 //   13. Tests
 
@@ -36,7 +37,7 @@ use std::net::{TcpListener, TcpStream};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use ghostty_vt::key::{self, Action, Encoder, Key, Mods};
@@ -76,6 +77,8 @@ const TEXT: u32 = 0xe6edf3;
 const BACKGROUND: u32 = 0x0d1117;
 /// The background of selected letters.
 const SELECTED: u32 = 0x264f78;
+/// The blue of cmux's unread ring and badge.
+const RING: u32 = 0x58a6ff;
 
 /// Sidebar widths, open and closed.
 const SIDEBAR_OPEN: f32 = 260.;
@@ -140,6 +143,7 @@ fn row_background(focused: bool) -> u32 {
 
 /// The open sidebar shows each chat as a row.
 fn chat_row(chat: &LiveChat, focused: bool) -> Div {
+    let badge = (chat.unread > 0).then(|| unread_badge(chat.unread));
     let status = div()
         .text_sm()
         .text_color(rgb(chat.status.color()))
@@ -152,7 +156,7 @@ fn chat_row(chat: &LiveChat, focused: bool) -> Div {
         .rounded_md()
         .bg(rgb(row_background(focused)))
         .text_color(rgb(0xe6edf3))
-        .child(chat.name.clone())
+        .child(div().flex().justify_between().child(chat.name.clone()).children(badge))
         .child(status);
 
     // The last thing Claude said comes from the hooks, two lines at most.
@@ -190,6 +194,7 @@ fn chat_dot(chat: &LiveChat, focused: bool) -> Div {
         .text_color(rgb(0xe6edf3))
         .child(dot)
         .child(letter)
+        .children((chat.unread > 0).then(|| unread_badge(chat.unread)))
 }
 
 /// A clickable line of text: the sidebar buttons and every row in the pickers.
@@ -991,6 +996,9 @@ struct LiveChat {
     /// The cell the mouse went down on, while the button is held.
     pressed: Option<(usize, usize)>,
     selection: Option<Selection>,
+    /// Notices not seen yet (see 11a). The box shows a ring, the sidebar row a badge.
+    unread: u32,
+    osc: OscScan,
 }
 
 impl LiveChat {
@@ -1032,11 +1040,15 @@ impl LiveChat {
             screen_at: Rc::default(),
             pressed: None,
             selection: None,
+            unread: 0,
+            osc: OscScan::new(),
         }
     }
 
     /// Feed what the program printed into Ghostty, answer its questions, refresh the screen.
-    fn feed(&mut self, bytes: &[u8]) {
+    /// Returns the notices the program printed (see 11a).
+    fn feed(&mut self, bytes: &[u8]) -> Vec<Notice> {
+        let notices = self.osc.scan(bytes);
         self.terminal.vt_write(bytes);
 
         // Some programs ask the terminal questions ("where is the cursor?") and wait for
@@ -1054,6 +1066,7 @@ impl LiveChat {
         if asks_a_question(&self.screen) {
             self.shown = true;
         }
+        notices
     }
 
     /// Fit the terminal to its box. Claude hears the new size and redraws to fit.
@@ -1413,6 +1426,11 @@ struct AiConsole {
     port: Option<u16>,
     /// A toast rings this with its chat's id when it is clicked.
     clicked: Sender<u64>,
+    /// Every notification, newest last, for the panel (see 11a).
+    notes: Vec<Note>,
+    notes_open: bool,
+    /// Whether the window is in front, kept up to date by the window's own news.
+    window_active: bool,
 }
 
 impl AiConsole {
@@ -1431,7 +1449,17 @@ impl AiConsole {
             connections: [Connection::Checking; 2],
             port: hooks.as_ref().map(|(port, _)| *port),
             clicked,
+            notes: Vec::new(),
+            notes_open: false,
+            window_active: window.is_window_active(),
         };
+
+        // Coming to the front reads the chat that has the keys: redraw to clear its ring.
+        cx.observe_window_activation(window, |console, window, cx| {
+            console.window_active = window.is_window_active();
+            cx.notify();
+        })
+        .detach();
 
         if let Err(err) = write_claude_hooks(&claude_hooks_file(), &app_path()) {
             let problem = format!("Could not save Claude's hook settings: {err}");
@@ -1442,8 +1470,8 @@ impl AiConsole {
         if let Some((_, news)) = hooks {
             cx.spawn_in(window, async move |this, cx| {
                 while let Ok((chat, json)) = news.recv().await {
-                    let _ = this.update_in(cx, |console, window, cx| {
-                        console.hook_news(chat, &json, window);
+                    let _ = this.update_in(cx, |console, _window, cx| {
+                        console.hook_news(chat, &json);
                         cx.notify();
                     });
                 }
@@ -1458,6 +1486,7 @@ impl AiConsole {
                     if console.chats.iter().any(|live| live.id == chat) {
                         console.focused = Some(chat);
                         console.picking = None;
+                        console.window_active = true;
                     }
                     window.activate_window();
                     cx.notify();
@@ -1470,9 +1499,9 @@ impl AiConsole {
         console
     }
 
-    /// A hook said what a chat is doing: update its row. When the window is in the
-    /// background and the chat needs him or is done, a toast says so.
-    fn hook_news(&mut self, chat: u64, json: &str, window: &Window) {
+    /// A hook said what a chat is doing: update its row. A chat that needs him or is done
+    /// also sends a notification (see notify_chat).
+    fn hook_news(&mut self, chat: u64, json: &str) {
         let Some((status, words)) = read_hook(json) else {
             return;
         };
@@ -1489,15 +1518,63 @@ impl AiConsole {
             live.last = short(&words).into();
         }
 
-        if window.is_window_active() {
-            return;
-        }
         let title = match status {
             Status::NeedsYou => format!("{} needs you", live.name),
             Status::Done => format!("{} is done", live.name),
             _ => return,
         };
-        live.toast = show_toast(&title, &live.last, chat, self.clicked.clone()).ok();
+        let body = live.last.to_string();
+        self.notify_chat(chat, title, body);
+    }
+
+    /// A chat wants to be seen: a hook, an escape sequence in its output, or the CLI.
+    /// It goes in the panel and the sidebar row. It counts as unread, with a toast, unless
+    /// that chat has the keys and the window is in front.
+    fn notify_chat(&mut self, chat: u64, title: String, body: String) {
+        let focused = self.focused == Some(chat);
+        let unread = is_unread(focused, self.window_active);
+        let Some(live) = self.chats.iter_mut().find(|live| live.id == chat) else {
+            return;
+        };
+
+        let said = if body.is_empty() { &title } else { &body };
+        if !said.is_empty() {
+            live.last = short(said).into();
+        }
+
+        let note = Note {
+            chat,
+            chat_name: live.name.clone(),
+            title: title.clone().into(),
+            body: body.clone().into(),
+            at: Instant::now(),
+        };
+        keep_note(&mut self.notes, note);
+
+        if !unread {
+            return;
+        }
+        live.unread += 1;
+        let title = if title.is_empty() { live.name.to_string() } else { title };
+        live.toast = show_toast(&title, &body, chat, self.clicked.clone()).ok();
+    }
+
+    /// Focus, or typing, or the panel's click: that chat's notices are seen.
+    fn mark_read(&mut self, chat: u64) {
+        if let Some(live) = self.chats.iter_mut().find(|live| live.id == chat) {
+            live.unread = 0;
+        }
+    }
+
+    /// Ctrl+Shift+U: focus the chat with the newest unread notice.
+    fn jump_to_unread(&mut self) {
+        let chats = &self.chats;
+        let unread = |id| chats.iter().any(|chat| chat.id == id && chat.unread > 0);
+        if let Some(id) = latest_unread(&self.notes, unread) {
+            self.focused = Some(id);
+            self.picking = None;
+            self.mark_read(id);
+        }
     }
 
     /// Ask every tool whether it is signed in, off the window thread. On the check at
@@ -1657,14 +1734,19 @@ impl AiConsole {
                     let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) else {
                         return false;
                     };
-                    chat.feed(&bytes);
+                    let notices = chat.feed(&bytes);
                     if ended {
                         chat.status = Status::Ended;
+                    }
+                    let setup_ended = ended && chat.tool.is_none();
+
+                    for notice in notices {
+                        console.notify_chat(id, notice.title, notice.body);
                     }
                     cx.notify();
 
                     // Typing exit in the setup box closes it, like the ×.
-                    if ended && chat.tool.is_none() {
+                    if setup_ended {
                         console.close_chat(id, cx);
                         return false;
                     }
@@ -1699,6 +1781,22 @@ impl AiConsole {
     }
 
     fn key_down(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        // The notification keys: Ctrl+Shift+U jumps to the newest unread chat,
+        // Ctrl+Shift+I opens or closes the panel, and Escape closes it.
+        let modifiers = keystroke.modifiers;
+        if modifiers.control && modifiers.shift && keystroke.key == "u" {
+            self.jump_to_unread();
+            return;
+        }
+        if modifiers.control && modifiers.shift && keystroke.key == "i" {
+            self.notes_open = !self.notes_open;
+            return;
+        }
+        if self.notes_open && keystroke.key == "escape" {
+            self.notes_open = false;
+            return;
+        }
+
         // While picking, keys go to no chat. Escape backs out.
         if self.picking.is_some() {
             if keystroke.key == "escape" {
@@ -1728,6 +1826,7 @@ impl AiConsole {
             return;
         }
 
+        chat.unread = 0;
         chat.send_key(keystroke);
     }
 
@@ -1797,6 +1896,7 @@ impl AiConsole {
             .p_2()
             .bg(rgb(0x161b22))
             .child(top)
+            .child(self.notes_button(cx))
             .children(chats)
     }
 
@@ -1821,6 +1921,8 @@ impl AiConsole {
     fn chat_box(&self, chat: &LiveChat, fit: &Fit, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = chat.id;
         let border = if self.focused == Some(id) { 0x388bfd } else { 0x30363d };
+        // An unread notice puts a thicker, brighter ring on the box.
+        let (border, ring) = if chat.unread > 0 { (RING, true) } else { (border, false) };
 
         let close = div()
             .id(("close", id as usize))
@@ -1861,7 +1963,8 @@ impl AiConsole {
             .flex()
             .flex_col()
             .p_2()
-            .border_1()
+            .when(ring, |box_| box_.border_4())
+            .when(!ring, |box_| box_.border_1())
             .border_color(rgb(border))
             .rounded_md()
             .overflow_hidden()
@@ -1996,6 +2099,106 @@ impl AiConsole {
 }
 
 /// The width of one letter of the terminal font: the space it takes, not just its ink.
+impl AiConsole {
+    /// The sidebar's button for the notifications panel, with the unread total.
+    fn notes_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let total: u32 = self.chats.iter().map(|chat| chat.unread).sum();
+        let label = match (self.sidebar_open, total) {
+            (true, 0) => "Notifications".to_string(),
+            (true, total) => format!("Notifications ({total})"),
+            (false, _) => "!".to_string(),
+        };
+
+        let mut button = button("notes-button", label);
+        if total > 0 {
+            button = button.text_color(rgb(RING));
+        }
+        button.on_click(cx.listener(|console, _, window, cx| {
+            console.notes_open = !console.notes_open;
+            window.focus(&console.focus);
+            cx.notify();
+        }))
+    }
+
+    /// The panel on the right: every notification, newest first. A click jumps to its chat.
+    fn notes_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let clear = button("notes-clear", "Clear all").on_click(cx.listener(|console, _, _, cx| {
+            console.notes.clear();
+            for chat in &mut console.chats {
+                chat.unread = 0;
+            }
+            cx.notify();
+        }));
+        let close = button("notes-close", "×").on_click(cx.listener(|console, _, _, cx| {
+            console.notes_open = false;
+            cx.notify();
+        }));
+        let top = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().child("Notifications"))
+            .child(clear)
+            .child(close);
+
+        let rows: Vec<_> = self
+            .notes
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, note)| {
+                let chat = note.chat;
+                let heading = format!("{} · {}", note.chat_name, ago(note.at.elapsed().as_secs()));
+                let title = if note.title.is_empty() { note.body.clone() } else { note.title.clone() };
+
+                let mut row = div()
+                    .id(("note", index))
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x21262d))
+                    .cursor_pointer()
+                    .child(div().text_sm().text_color(rgb(0x8b949e)).child(heading))
+                    .child(div().child(title));
+                if !note.title.is_empty() && !note.body.is_empty() {
+                    row = row.child(div().text_sm().text_color(rgb(0x8b949e)).child(note.body.clone()));
+                }
+                row.on_click(cx.listener(move |console, _, window, cx| {
+                    if console.chats.iter().any(|live| live.id == chat) {
+                        console.focused = Some(chat);
+                        console.picking = None;
+                        console.mark_read(chat);
+                    }
+                    console.notes_open = false;
+                    window.focus(&console.focus);
+                    cx.notify();
+                }))
+            })
+            .collect();
+
+        let empty = self.notes.is_empty().then(|| div().text_color(rgb(0x8b949e)).child("Nothing yet."));
+
+        div()
+            .id("notes-panel")
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(px(360.))
+            .h_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .border_l_1()
+            .border_color(rgb(0x30363d))
+            .bg(rgb(0x161b22))
+            .text_color(rgb(0xe6edf3))
+            .child(top)
+            .children(empty)
+            .children(rows)
+    }
+}
+
 fn cell_advance(window: &Window) -> f32 {
     let font_id = window.text_system().resolve_font(&font(FONT));
     window
@@ -2017,6 +2220,11 @@ impl Render for AiConsole {
         let sidebar_w = if self.sidebar_open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
         let area_w = f32::from(viewport.width) - sidebar_w;
         let fit = fit_boxes(area_w, f32::from(viewport.height), self.chats.len(), cell_w);
+
+        // The chat that has the keys, in a window in front, is being looked at.
+        if self.window_active && let Some(id) = self.focused {
+            self.mark_read(id);
+        }
 
         for chat in &mut self.chats {
             chat.fit(fit.cols, fit.rows, cell_px);
@@ -2061,10 +2269,12 @@ impl Render for AiConsole {
             .child(right);
 
         div()
+            .relative()
             .flex()
             .size_full()
             .child(self.sidebar(cx))
             .child(panel)
+            .children(self.notes_open.then(|| self.notes_panel(cx)))
     }
 }
 
@@ -2265,6 +2475,189 @@ fn show_toast(
 
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)?;
     Ok(toast)
+}
+
+// 11a. Notices
+//
+// A program in a chat can say "look at me" by printing an escape sequence: OSC 777
+// (ESC ] 777;notify;Title;Body), OSC 99 (kitty's, in chunks) or OSC 9 (ESC ] 9;Text).
+// Ghostty's engine doesn't report these, so OscScan reads the bytes before Ghostty does.
+// A notice marks its chat unread, unless the person is looking at that chat right now.
+
+/// What a program asked to show. The title can be empty.
+#[derive(Clone, Debug, PartialEq)]
+struct Notice {
+    title: String,
+    body: String,
+}
+
+/// Where the scan is in the bytes. One sequence can arrive split across two reads.
+enum Scan {
+    Ground,
+    /// Saw ESC.
+    Esc,
+    /// Inside ESC ] ... collecting the payload.
+    Osc(Vec<u8>),
+    /// Saw ESC inside the payload: a backslash ends it (ESC \).
+    OscEsc(Vec<u8>),
+}
+
+/// Longest payload kept. A longer one is a picture or junk, not a notice.
+const OSC_MAX: usize = 8192;
+
+struct OscScan {
+    state: Scan,
+    /// An OSC 99 notice still arriving in chunks: its id, title and body so far.
+    chunked: Option<(String, String, String)>,
+}
+
+impl OscScan {
+    fn new() -> Self {
+        Self { state: Scan::Ground, chunked: None }
+    }
+
+    /// Every notice that finished in these bytes, in order.
+    fn scan(&mut self, bytes: &[u8]) -> Vec<Notice> {
+        let mut found = Vec::new();
+
+        for &byte in bytes {
+            let state = std::mem::replace(&mut self.state, Scan::Ground);
+            self.state = match (state, byte) {
+                (Scan::Ground | Scan::Esc, 0x1b) => Scan::Esc,
+                (Scan::Esc, b']') => Scan::Osc(Vec::new()),
+                (Scan::Osc(buf) | Scan::OscEsc(buf), 0x07) => {
+                    found.extend(self.read(&buf));
+                    Scan::Ground
+                }
+                (Scan::OscEsc(buf), b'\\') => {
+                    found.extend(self.read(&buf));
+                    Scan::Ground
+                }
+                (Scan::Osc(buf), 0x1b) => Scan::OscEsc(buf),
+                // ESC ] inside a payload starts a new one.
+                (Scan::OscEsc(_), b']') => Scan::Osc(Vec::new()),
+                (Scan::Osc(mut buf), _) if buf.len() < OSC_MAX => {
+                    buf.push(byte);
+                    Scan::Osc(buf)
+                }
+                _ => Scan::Ground,
+            };
+        }
+        found
+    }
+
+    /// One whole payload, the text between ESC ] and the end mark.
+    fn read(&mut self, payload: &[u8]) -> Option<Notice> {
+        let payload = String::from_utf8_lossy(payload);
+
+        if let Some(rest) = payload.strip_prefix("777;notify;") {
+            let (title, body) = rest.split_once(';').unwrap_or((rest, ""));
+            return Some(Notice { title: title.into(), body: body.into() });
+        }
+
+        if let Some(text) = payload.strip_prefix("9;") {
+            // ConEmu's other forms start with a number: 9;4;... is a progress bar.
+            let number = text.split(';').next().unwrap_or("");
+            let is_other_form = !number.is_empty()
+                && number.len() <= 2
+                && number.bytes().all(|byte| byte.is_ascii_digit());
+            if text.is_empty() || is_other_form {
+                return None;
+            }
+            return Some(Notice { title: String::new(), body: text.into() });
+        }
+
+        self.read_kitty(payload.strip_prefix("99;")?)
+    }
+
+    /// Kitty's form: `99;key=value:key=value;text`. The p key says title or body, i names
+    /// the notice, and d=0 says more chunks follow. Encoded text (e=1) isn't read.
+    fn read_kitty(&mut self, rest: &str) -> Option<Notice> {
+        let (meta, text) = rest.split_once(';').unwrap_or((rest, ""));
+        let key = |name: &str| {
+            meta.split(':')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value)
+        };
+
+        let kind = key("p").unwrap_or("title");
+        if key("e") == Some("1") || !matches!(kind, "title" | "body") {
+            return None;
+        }
+
+        let id = key("i").unwrap_or("").to_string();
+        let mut notice = match self.chunked.take() {
+            Some(same) if same.0 == id => same,
+            _ => (id, String::new(), String::new()),
+        };
+        if kind == "title" {
+            notice.1.push_str(text);
+        } else {
+            notice.2.push_str(text);
+        }
+
+        if key("d") == Some("0") {
+            self.chunked = Some(notice);
+            return None;
+        }
+        if notice.1.is_empty() && notice.2.is_empty() {
+            return None;
+        }
+        Some(Notice { title: notice.1, body: notice.2 })
+    }
+}
+
+/// One line in the notifications panel.
+struct Note {
+    chat: u64,
+    chat_name: SharedString,
+    title: SharedString,
+    body: SharedString,
+    at: Instant,
+}
+
+/// The panel remembers this many notes, newest last.
+const NOTES_KEPT: usize = 200;
+
+fn keep_note(notes: &mut Vec<Note>, note: Note) {
+    notes.push(note);
+    if notes.len() > NOTES_KEPT {
+        notes.remove(0);
+    }
+}
+
+/// cmux's rule: a notification stays unread (and shows a toast) unless the person is
+/// looking at that chat right now: the window is in front and the chat has the keys.
+fn is_unread(chat_focused: bool, window_active: bool) -> bool {
+    !(chat_focused && window_active)
+}
+
+/// The chat of the newest note that is still unread. `unread` says whether a chat is.
+fn latest_unread(notes: &[Note], unread: impl Fn(u64) -> bool) -> Option<u64> {
+    notes.iter().rev().map(|note| note.chat).find(|&chat| unread(chat))
+}
+
+/// "now", "5s ago", "3m ago", "2h ago".
+fn ago(seconds: u64) -> String {
+    match seconds {
+        0..=1 => "now".into(),
+        2..=59 => format!("{seconds}s ago"),
+        60..=3599 => format!("{}m ago", seconds / 60),
+        _ => format!("{}h ago", seconds / 3600),
+    }
+}
+
+/// The small blue badge on a sidebar line: how many notices are unread.
+fn unread_badge(count: u32) -> Div {
+    div()
+        .flex_none()
+        .px_2()
+        .rounded_full()
+        .bg(rgb(RING))
+        .text_color(rgb(0x0d1117))
+        .text_sm()
+        .child(count.to_string())
 }
 
 // 12. Start up
@@ -2513,6 +2906,97 @@ mod tests {
 
         let test = chat_command(Some("pwsh -NoLogo".into()), CODEX, "gpt-6-astra", app);
         assert_eq!(test, ["pwsh", "-NoLogo"]);
+    }
+
+    fn notice(title: &str, body: &str) -> Notice {
+        Notice { title: title.into(), body: body.into() }
+    }
+
+    #[test]
+    fn every_notice_form_is_read() {
+        let mut scan = OscScan::new();
+        assert_eq!(scan.scan(b"\x1b]777;notify;Build;All green\x07"), [notice("Build", "All green")]);
+        assert_eq!(scan.scan(b"\x1b]777;notify;Only title\x07"), [notice("Only title", "")]);
+        assert_eq!(scan.scan(b"\x1b]777;notify;T;a;b\x1b\\"), [notice("T", "a;b")]);
+        assert_eq!(scan.scan(b"\x1b]9;Hello there\x07"), [notice("", "Hello there")]);
+        assert_eq!(scan.scan(b"\x1b]99;;Plain\x1b\\"), [notice("Plain", "")]);
+
+        // Kitty chunks: title first (more coming), then the body finishes it.
+        let chunks = b"\x1b]99;i=1:d=0:p=title;Done\x1b\\\x1b]99;i=1:p=body;It works\x1b\\";
+        assert_eq!(scan.scan(chunks), [notice("Done", "It works")]);
+
+        // Two notices in one read, with text between them.
+        let two = b"hi\x1b]9;one\x07mid\x1b]9;two\x07";
+        assert_eq!(scan.scan(two), [notice("", "one"), notice("", "two")]);
+    }
+
+    #[test]
+    fn a_split_notice_is_joined() {
+        let whole: &[u8] = b"abc\x1b]777;notify;Hi;There\x1b\\def";
+        for cut in 0..whole.len() {
+            let mut scan = OscScan::new();
+            let mut found = scan.scan(&whole[..cut]);
+            found.extend(scan.scan(&whole[cut..]));
+            assert_eq!(found, [notice("Hi", "There")], "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn progress_and_garbage_are_ignored() {
+        let mut scan = OscScan::new();
+        assert!(scan.scan(b"\x1b]9;4;1;50\x07").is_empty());
+        assert!(scan.scan(b"\x1b]9;4\x07").is_empty());
+        assert!(scan.scan(b"\x1b]9;\x07").is_empty());
+        assert!(scan.scan(b"\x1b]0;a window title\x07").is_empty());
+        assert!(scan.scan(b"\x1b]777;other;x;y\x07").is_empty());
+        assert!(scan.scan(b"\x1b]99;p=close;\x07").is_empty());
+        assert!(scan.scan(b"\x1b[31mred\x1b[0m plain text \x07").is_empty());
+        assert!(scan.scan(&[0xff, 0x1b, 0x1b, b']', 0xfe]).is_empty());
+
+        // After garbage, a real one still works.
+        assert_eq!(scan.scan(b"\x1b]9;ok\x07"), [notice("", "ok")]);
+    }
+
+    #[test]
+    fn unread_follows_cmuxs_rule() {
+        // Only the focused chat in a front window is being looked at.
+        assert!(!is_unread(true, true));
+        assert!(is_unread(true, false));
+        assert!(is_unread(false, true));
+        assert!(is_unread(false, false));
+    }
+
+    fn note(chat: u64) -> Note {
+        Note {
+            chat,
+            chat_name: "c".into(),
+            title: "t".into(),
+            body: "b".into(),
+            at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn jump_goes_to_the_newest_unread_chat() {
+        let notes = [note(1), note(2), note(3)];
+        assert_eq!(latest_unread(&notes, |_| true), Some(3));
+        assert_eq!(latest_unread(&notes, |chat| chat != 3), Some(2));
+        assert_eq!(latest_unread(&notes, |_| false), None);
+    }
+
+    #[test]
+    fn notes_are_capped_and_aged() {
+        let mut notes = Vec::new();
+        for chat in 0..(NOTES_KEPT as u64 + 5) {
+            keep_note(&mut notes, note(chat));
+        }
+        assert_eq!(notes.len(), NOTES_KEPT);
+        assert_eq!(notes[0].chat, 5);
+
+        assert_eq!(ago(0), "now");
+        assert_eq!(ago(5), "5s ago");
+        assert_eq!(ago(125), "2m ago");
+        assert_eq!(ago(7300), "2h ago");
     }
 
     #[test]
