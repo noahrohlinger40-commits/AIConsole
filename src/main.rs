@@ -2154,8 +2154,9 @@ impl AiConsole {
     }
 
     /// A chat wants to be seen: a hook, an escape sequence in its output, or the CLI.
-    /// It goes in the panel and the sidebar row. It counts as unread, with a toast, unless
-    /// that chat has the keys and the window is in front.
+    /// It goes in the panel and the sidebar row. It counts as unread unless that chat has
+    /// the keys and the window is in front. A toast pops up only while the window is not in
+    /// front; in front, the ring and badge already show it, as in cmux.
     fn notify_chat(&mut self, chat: u64, title: String, body: String) {
         let focused = self.focused == Some(chat);
         let unread = is_unread(focused, self.window_active);
@@ -2181,6 +2182,9 @@ impl AiConsole {
             return;
         }
         live.unread += 1;
+        if self.window_active {
+            return;
+        }
         let title = if title.is_empty() { live.name.to_string() } else { title };
         live.toast = show_toast(&title, &body, chat, self.clicked.clone()).ok();
     }
