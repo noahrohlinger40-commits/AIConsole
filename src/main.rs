@@ -257,10 +257,22 @@ fn read_folders(file: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Windows treats C:\Work and c:\work\ as one folder, so the list does too.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let words = |folder: &Path| -> Vec<String> {
+        folder
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+
+    words(a) == words(b)
+}
+
 /// Add a folder to the list, unless it is already there.
 fn add_folder(file: &Path, folder: &Path) -> std::io::Result<()> {
     let mut folders = read_folders(file);
-    if folders.iter().any(|known| known == folder) {
+    if folders.iter().any(|known| same_folder(known, folder)) {
         return Ok(());
     }
     folders.push(folder.to_path_buf());
@@ -516,9 +528,30 @@ fn start_hidden_terminal(
 
     // Start it by the full path find_in picks. Given the bare name, portable-pty would
     // take npm's shell script (a file named just "codex") and Windows would refuse it.
-    let found = fresh_path().and_then(|path| find_in(&path, name));
-    let program = found.map_or_else(|| name.into(), PathBuf::into_os_string);
-    let mut command = CommandBuilder::new(program);
+    let path = fresh_path();
+    let found = path.as_deref().and_then(|path| find_in(path, name));
+    let is_shim = found
+        .as_ref()
+        .is_some_and(|file| file.extension() == Some(OsStr::new("cmd")));
+
+    let mut command = if let (true, Some(file), Some(path)) = (is_shim, &found, &path) {
+        // cmd.exe breaks a quoted shim path that has spaces ("Program Files", a user name
+        // with a space) once an argument is quoted too, and ConPTY quotes all of them. So
+        // cmd gets the shim's bare name, found through a PATH that starts with its folder,
+        // and never looks in the chat's folder first.
+        let mut dirs = vec![file.parent().map(Path::to_path_buf).unwrap_or_default()];
+        dirs.extend(std::env::split_paths(path));
+        let stem = file.file_stem().unwrap_or_default();
+
+        let mut command = CommandBuilder::new("cmd.exe");
+        command.args(["/d".as_ref(), "/c".as_ref(), stem]);
+        command.env("PATH", std::env::join_paths(dirs).unwrap_or_default());
+        command.env("NoDefaultCurrentDirectoryInExePath", "1");
+        command
+    } else {
+        let program = found.map_or_else(|| name.into(), PathBuf::into_os_string);
+        CommandBuilder::new(program)
+    };
     command.args(args);
     command.cwd(folder);
     for (name, value) in env {
@@ -2496,7 +2529,11 @@ mod tests {
         add_folder(&file, Path::new(r"C:\one")).unwrap();
         add_folder(&file, Path::new(r"C:\two")).unwrap();
         add_folder(&file, Path::new(r"C:\one")).unwrap();
-        let both = vec![PathBuf::from(r"C:\one"), PathBuf::from(r"C:\two")];
+        // Windows ignores case and a trailing slash, so those are the same folder too.
+        add_folder(&file, Path::new(r"c:\ONE\")).unwrap();
+        add_folder(&file, Path::new(r"C:\Zoë")).unwrap();
+        add_folder(&file, Path::new(r"c:\ZOË")).unwrap();
+        let both = [r"C:\one", r"C:\two", r"C:\Zoë"].map(PathBuf::from).to_vec();
         assert_eq!(read_folders(&file), both);
 
         // Spaces and blank lines from a hand-written file are skipped.
@@ -2793,5 +2830,45 @@ mod tests {
 
         assert_eq!((fit.box_w, fit.box_h), (488., 288.));
         assert_eq!((fit.cols, fit.rows), (47, 13));
+    }
+
+    /// Everything a program prints within a few seconds, until it ends.
+    fn printed(hidden: &mut Hidden, output: &Receiver<Ring>) -> String {
+        let mut text = Vec::new();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < end {
+            match output.try_recv() {
+                Ok(Ring::Output(bytes)) => {
+                    // ConPTY asks where the cursor is and waits; a terminal always answers.
+                    if bytes.windows(4).any(|part| part == b"\x1b[6n") {
+                        let _ = hidden.writer.write_all(b"\x1b[1;1R");
+                    }
+                    text.extend(bytes);
+                }
+                Ok(Ring::Ended) => break,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        String::from_utf8_lossy(&text).into_owned()
+    }
+
+    #[test]
+    fn spaced_words_reach_an_npm_shim() {
+        let root = std::env::temp_dir().join(format!("aiconsole-shim-{}", std::process::id()));
+        let dir = root.join("some where é");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = "@echo off\r\necho [%~1][%~2][%~3][%~4][%~5]\r\n";
+        std::fs::write(dir.join("aic-shim.cmd"), shim).unwrap();
+
+        let app = "C:/Program Files/My App/aiconsole.exe";
+        let mut words = vec![dir.join("aic-shim.cmd").display().to_string()];
+        words.extend(chat_command(None, CODEX, "gpt-6-astra", app).into_iter().skip(1));
+        let (mut hidden, output) = start_hidden_terminal(&words, &dir, &[]).unwrap();
+
+        let text = printed(&mut hidden, &output);
+        assert!(text.contains("[-m][gpt-6-astra][-c]"), "{text}");
+        let notify = "[notify=['C:/Program Files/My App/aiconsole.exe','notify']]";
+        assert!(text.contains(notify), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
