@@ -24,10 +24,13 @@
 //   11. Toasts
 //   12. Start up
 //   13. Tests
+//   14. Commands, the CLI and the shims (cli.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cli;
 
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
@@ -511,24 +514,33 @@ fn start_hidden_terminal(
         .as_ref()
         .is_some_and(|file| file.extension() == Some(OsStr::new("cmd")));
 
-    let mut command = if let (true, Some(file), Some(path)) = (is_shim, &found, &path) {
+    let mut command = if let (true, Some(file)) = (is_shim, &found) {
         // cmd.exe breaks a quoted shim path that has spaces ("Program Files", a user name
         // with a space) once an argument is quoted too, and ConPTY quotes all of them. So
         // cmd gets the shim's bare name, found through a PATH that starts with its folder.
-        let mut dirs = vec![file.parent().map(Path::to_path_buf).unwrap_or_default()];
-        dirs.extend(std::env::split_paths(path));
         let stem = file.file_stem().unwrap_or_default();
 
         let mut command = CommandBuilder::new("cmd.exe");
         command.args(["/d".as_ref(), "/c".as_ref(), stem]);
-        command.env("PATH", std::env::join_paths(dirs).unwrap_or_default());
         command
     } else {
-        let program = found.map_or_else(|| name.into(), PathBuf::into_os_string);
+        let program = found.clone().map_or_else(|| name.into(), PathBuf::into_os_string);
         CommandBuilder::new(program)
     };
     command.args(args);
     command.cwd(folder);
+
+    // The shims' folder goes first (after the npm shim's own folder, so that one still
+    // wins), so a `claude` or `codex` typed in a pane gets the hook settings.
+    if let Some(path) = &path {
+        let mut dirs = Vec::new();
+        if let (true, Some(file)) = (is_shim, &found) {
+            dirs.push(file.parent().map(Path::to_path_buf).unwrap_or_default());
+        }
+        dirs.push(cli::shim_folder(&settings_folder()));
+        dirs.extend(std::env::split_paths(path));
+        command.env("PATH", std::env::join_paths(dirs).unwrap_or_default());
+    }
     for (name, value) in env {
         command.env(name, value);
     }
@@ -970,6 +982,8 @@ struct LiveChat {
     status: Status,
     last: SharedString,
     model: &'static str,
+    /// The folder it was started in.
+    folder: PathBuf,
     /// The tool it runs. None is the setup box, where the person connects their tools.
     tool: Option<Tool>,
     terminal: Terminal,
@@ -1016,6 +1030,7 @@ impl LiveChat {
             status: Status::Ready,
             last: SharedString::default(),
             model,
+            folder: PathBuf::new(),
             tool,
             terminal,
             keys: Encoder::new().expect("could not start Ghostty's key encoder"),
@@ -1429,7 +1444,7 @@ impl AiConsole {
             sidebar_open: true,
             focus: cx.focus_handle(),
             connections: [Connection::Checking; 2],
-            port: hooks.as_ref().map(|(port, _)| *port),
+            port: hooks.as_ref().map(|(port, ..)| *port),
             clicked,
         };
 
@@ -1438,8 +1453,26 @@ impl AiConsole {
             console.problem = Some(problem.into());
         }
 
-        // The hooks' doorbell: news about a chat updates its row.
-        if let Some((_, news)) = hooks {
+        // Copies of claude and codex that add the hooks, for chats typed in a plain terminal.
+        if let Err(err) = cli::write_shims(&cli::shim_folder(&settings_folder()), &app_path()) {
+            let problem = format!("Could not save the claude and codex shims: {err}");
+            console.problem = Some(problem.into());
+        }
+
+        // The hooks' doorbell: news about a chat updates its row. A port file lets
+        // `aiconsole list` and the rest find this app from outside.
+        if let Some((port, news, calls)) = hooks {
+            let _ = cli::write_port_file(&settings_folder(), port);
+
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(call) = calls.recv().await {
+                    let _ = this.update_in(cx, |console, window, cx| {
+                        console.api_call(call, window, cx);
+                    });
+                }
+            })
+            .detach();
+
             cx.spawn_in(window, async move |this, cx| {
                 while let Ok((chat, json)) = news.recv().await {
                     let _ = this.update_in(cx, |console, window, cx| {
@@ -1583,7 +1616,11 @@ impl AiConsole {
     /// The setup box: PowerShell in the home folder, with the guide on top.
     /// There is only ever one; asking again just sends the keys to it.
     fn start_setup(&mut self, cx: &mut Context<Self>) {
-        if let Some(setup) = self.chats.iter().find(|chat| chat.tool.is_none()) {
+        if let Some(setup) = self
+            .chats
+            .iter()
+            .find(|chat| chat.tool.is_none() && chat.model == "PowerShell")
+        {
             self.focused = Some(setup.id);
             self.picking = None;
             return;
@@ -1632,6 +1669,9 @@ impl AiConsole {
         };
 
         self.chats.push(LiveChat::new(id, name, model, tool, hidden));
+        if let Some(chat) = self.chats.last_mut() {
+            chat.folder = folder.to_path_buf();
+        }
         self.focused = Some(id);
         self.problem = None;
 
@@ -2135,33 +2175,47 @@ fn notify(last_word: Option<String>) {
     }
 }
 
+/// What the listener hands the window: hook news, and command requests (see 14).
+type Listening = (u16, Receiver<(u64, String)>, Receiver<cli::Call>);
+
 /// Listen for hooks on a free port on this PC only. Each hook connects once and sends
-/// its chat's id on the first line, then the news.
-fn listen_for_hooks() -> Option<(u16, Receiver<(u64, String)>)> {
+/// its chat's id on the first line, then the news. A connection whose first line is JSON
+/// is instead a command channel (see 14), served on its own thread.
+fn listen_for_hooks() -> Option<Listening> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let port = listener.local_addr().ok()?.port();
     let (doorbell, news) = async_channel::unbounded();
+    let (commands, calls) = async_channel::unbounded();
 
     std::thread::spawn(move || {
         for hook in listener.incoming().flatten() {
             // A hook that never finishes sending must not stop the ones after it.
             let _ = hook.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut text = String::new();
-            let _ = hook.take(1 << 20).read_to_string(&mut text);
+            let mut reader = std::io::BufReader::new(hook);
+            let mut first = String::new();
+            if std::io::BufRead::read_line(&mut reader, &mut first).is_err() {
+                continue;
+            }
 
-            let Some((chat, json)) = text.split_once('\n') else {
+            if first.starts_with('{') {
+                let commands = commands.clone();
+                std::thread::spawn(move || cli::serve(first, reader, commands));
+                continue;
+            }
+
+            let mut json = String::new();
+            let _ = reader.take(1 << 20).read_to_string(&mut json);
+
+            let Some(chat) = first.strip_suffix('\n').and_then(|chat| chat.parse().ok()) else {
                 continue;
             };
-            let Ok(chat) = chat.parse() else {
-                continue;
-            };
-            if doorbell.send_blocking((chat, json.to_string())).is_err() {
+            if doorbell.send_blocking((chat, json)).is_err() {
                 break;
             }
         }
     });
 
-    Some((port, news))
+    Some((port, news, calls))
 }
 
 /// What a hook's news means: the chat's new status, and maybe new words for its row.
@@ -2271,10 +2325,16 @@ fn show_toast(
 
 fn main() {
     // A hook running this app to pass on Claude's news, not a person opening it.
-    let mut words = std::env::args().skip(1);
-    if words.next().as_deref() == Some("notify") {
-        notify(words.last());
-        return;
+    // `notify` with flags is the command line's own (see 14); without, it is a hook.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flags = args.iter().any(|arg| arg.starts_with("--"));
+    match args.first().map(String::as_str) {
+        Some("notify") if !flags => {
+            notify(args.last().filter(|_| args.len() > 1).cloned());
+            return;
+        }
+        Some(word) if cli::is_command(word) => std::process::exit(cli::run(&args)),
+        _ => {}
     }
 
     // Without it the toasts don't show, but everything else still works.
@@ -2308,6 +2368,8 @@ fn main() {
         .expect("could not open the AIConsole window");
         cx.activate(true);
     });
+
+    cli::remove_port_file(&settings_folder());
 }
 
 // 13. Tests
@@ -2553,7 +2615,7 @@ mod tests {
 
     #[test]
     fn hooks_reach_the_app() {
-        let (port, news) = listen_for_hooks().unwrap();
+        let (port, news, _calls) = listen_for_hooks().unwrap();
 
         // What `aiconsole notify` sends: the chat's id, then the news.
         let mut hook = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -2783,7 +2845,7 @@ mod tests {
     }
 
     /// Everything a program prints within a few seconds, until it ends.
-    fn printed(hidden: &mut Hidden, output: &Receiver<Ring>) -> String {
+    pub(crate) fn printed(hidden: &mut Hidden, output: &Receiver<Ring>) -> String {
         let mut text = Vec::new();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
         while std::time::Instant::now() < end {
