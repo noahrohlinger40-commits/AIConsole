@@ -537,8 +537,7 @@ fn start_hidden_terminal(
     let mut command = if let (true, Some(file), Some(path)) = (is_shim, &found, &path) {
         // cmd.exe breaks a quoted shim path that has spaces ("Program Files", a user name
         // with a space) once an argument is quoted too, and ConPTY quotes all of them. So
-        // cmd gets the shim's bare name, found through a PATH that starts with its folder,
-        // and never looks in the chat's folder first.
+        // cmd gets the shim's bare name, found through a PATH that starts with its folder.
         let mut dirs = vec![file.parent().map(Path::to_path_buf).unwrap_or_default()];
         dirs.extend(std::env::split_paths(path));
         let stem = file.file_stem().unwrap_or_default();
@@ -546,7 +545,6 @@ fn start_hidden_terminal(
         let mut command = CommandBuilder::new("cmd.exe");
         command.args(["/d".as_ref(), "/c".as_ref(), stem]);
         command.env("PATH", std::env::join_paths(dirs).unwrap_or_default());
-        command.env("NoDefaultCurrentDirectoryInExePath", "1");
         command
     } else {
         let program = found.map_or_else(|| name.into(), PathBuf::into_os_string);
@@ -2863,7 +2861,8 @@ mod tests {
         let app = "C:/Program Files/My App/aiconsole.exe";
         let mut words = vec![dir.join("aic-shim.cmd").display().to_string()];
         words.extend(chat_command(None, CODEX, "gpt-6-astra", app).into_iter().skip(1));
-        let (mut hidden, output) = start_hidden_terminal(&words, &dir, &[]).unwrap();
+        // Started from another folder, so cmd finds the shim through PATH.
+        let (mut hidden, output) = start_hidden_terminal(&words, &root, &[]).unwrap();
 
         let text = printed(&mut hidden, &output);
         assert!(text.contains("[-m][gpt-6-astra][-c]"), "{text}");
