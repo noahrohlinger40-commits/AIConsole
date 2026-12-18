@@ -33,11 +33,13 @@
 //   17. Command palette (palette.rs)
 //   18. Links (links.rs)
 //   19. Session restore (session.rs)
+//   20. Browser panes (browser.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod browser;
 mod cli;
 mod config;
 mod find;
@@ -56,6 +58,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
+use browser::PageKey;
 use ghostty_vt::key::{self, Action, Encoder, Key, Mods};
 use ghostty_vt::{mouse, paste};
 use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
@@ -1104,6 +1107,9 @@ enum Shortcut {
     MoveTab(Dir),
     /// Give every pane in the workspace the same room.
     Equalize,
+    /// A browser as a new tab of the focused pane, and a browser pane's own keys (see 20).
+    OpenBrowser,
+    Browser(browser::PageKey),
 }
 
 /// Every shortcut the palette lists: the action, its name, and its keys as gpui writes them.
@@ -1156,6 +1162,13 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::ZoomOut, "Smaller font", "ctrl--"),
     (Shortcut::ZoomReset, "Reset font size", "ctrl-0"),
     (Shortcut::ReloadConfig, "Reload config", "ctrl-<"),
+    (Shortcut::OpenBrowser, "Open browser (new tab)", "ctrl-shift-l"),
+    // A browser pane's own keys, caught only while it has the keys (see 20.3).
+    (Shortcut::Browser(PageKey::Address), "Browser: address bar", "ctrl-l"),
+    (Shortcut::Browser(PageKey::Back), "Browser: back", "ctrl-["),
+    (Shortcut::Browser(PageKey::Forward), "Browser: forward", "ctrl-]"),
+    (Shortcut::Browser(PageKey::Reload), "Browser: reload", "ctrl-r"),
+    (Shortcut::Browser(PageKey::DevTools), "Browser: developer tools", "f12"),
 ];
 
 /// The app's shortcut for a key, if it is one. These are caught before the program in the
@@ -1220,6 +1233,7 @@ fn shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-0" => Shortcut::ZoomReset,
         "ctrl-<" | "ctrl-shift-," => Shortcut::ReloadConfig,
         "ctrl-shift-p" => Shortcut::Palette,
+        "ctrl-shift-l" => Shortcut::OpenBrowser,
         _ => return None,
     };
     Some(action)
@@ -1615,11 +1629,17 @@ impl LiveChat {
                 cx.listener(move |console, event: &MouseDownEvent, window, cx| {
                     let cell_w = cell_advance(window);
                     if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
-                        // Ctrl+click opens a link and starts no pick.
+                        // Ctrl+click opens a link in the browser pane and starts no pick.
                         let ctrl = event.modifiers.control;
                         let url = ctrl.then(|| chat.url_at(event.position, cell_w));
                         if let Some(url) = url.flatten() {
-                            links::open_link(&url);
+                            if links::is_web(&url) {
+                                links::note_link(&url);
+                                if console.open_url(id, &url).is_err() {
+                                    links::open_link(&url);
+                                }
+                            }
+                            cx.notify();
                             return;
                         }
                         chat.press_at(event.position, cell_w);
@@ -2491,6 +2511,8 @@ struct AiConsole {
     saved: String,
     /// The pane the next new box opens in as a tab (see 9b); None tiles it.
     opening_tab: Option<u64>,
+    /// The browser panes (see 20). They share the chats' ids and the workspaces' layouts.
+    web: browser::Browsers,
 }
 
 impl AiConsole {
@@ -2523,6 +2545,7 @@ impl AiConsole {
             term: termui::TermUi::default(),
             saved: String::new(),
             opening_tab: None,
+            web: browser::Browsers::new(window, cx),
         };
 
         // Coming to the front reads the chat that has the keys: redraw to clear its ring.
@@ -3037,6 +3060,12 @@ impl AiConsole {
             Shortcut::ReorderTab(dir) => self.reorder_focused(dir),
             Shortcut::MoveTab(dir) => self.move_tab_toward(dir),
             Shortcut::Equalize => self.workspaces[self.active].equalize(),
+            Shortcut::OpenBrowser => {
+                if let Err(problem) = self.open_browser_tab("") {
+                    self.problem = Some(problem.into());
+                }
+            }
+            Shortcut::Browser(key) => self.browser_page_key(key),
         }
     }
 
@@ -3191,6 +3220,7 @@ impl AiConsole {
     fn close_chat(&mut self, id: u64, cx: &mut Context<Self>) {
         self.chats.retain(|chat| chat.id != id);
         let mut shown = None;
+        self.web.close(id);
         for workspace in &mut self.workspaces {
             shown = shown.or(workspace.remove(id));
         }
@@ -3242,6 +3272,11 @@ impl AiConsole {
             return;
         }
 
+        // A browser pane takes its own keys (see 20).
+        if self.browser_key(keystroke, cx) {
+            return;
+        }
+
         let focused = self.focused;
         let Some(chat) = self.chats.iter_mut().find(|chat| Some(chat.id) == focused) else {
             return;
@@ -3283,6 +3318,12 @@ impl AiConsole {
         let new_terminal = self.add_button("new-terminal", terminal_label, cx, |console, cx| {
             console.open_terminal(None, cx);
         });
+        let browser_label = if open { "+ Browser" } else { "◎" };
+        let new_browser = self.add_button("new-browser", browser_label, cx, |console, _| {
+            if let Err(problem) = console.open_browser(console.focused, "") {
+                console.problem = Some(problem.into());
+            }
+        });
         let new_workspace = button("new-workspace", "+ Workspace").on_click(cx.listener(
             |console, _, window, cx| {
                 console.new_workspace(cx);
@@ -3313,7 +3354,8 @@ impl AiConsole {
                 .text_sm()
                 .child(new_terminal.flex_1())
                 .child(new_workspace.flex_1());
-            div().flex().flex_col().gap_2().child(first).child(second)
+            let third = div().flex().text_sm().child(new_browser.flex_1());
+            div().flex().flex_col().gap_2().child(first).child(second).child(third)
         } else {
             // Less padding, so ">_" fits on one line in the narrow sidebar.
             div()
@@ -3323,6 +3365,7 @@ impl AiConsole {
                 .child(toggle)
                 .child(new_chat)
                 .child(new_terminal.px_1())
+                .child(new_browser.px_1())
         };
 
         let width = if open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
@@ -3435,23 +3478,23 @@ impl AiConsole {
         let panes: Vec<_> = workspace
             .chats()
             .into_iter()
-            .filter_map(|pane| self.chats.iter().find(|chat| chat.id == pane))
-            .map(|chat| {
-                let pane = chat.id;
+            .filter_map(|pane| {
                 let focused = self.focused == Some(pane);
-                let look = if open {
-                    chat_row(chat, focused).ml_3()
-                } else {
-                    chat_dot(chat, focused)
+                let chat = self.chats.iter().find(|chat| chat.id == pane);
+                let look = match (chat, self.web.get(pane)) {
+                    (Some(chat), _) if open => chat_row(chat, focused).ml_3(),
+                    (Some(chat), _) => chat_dot(chat, focused),
+                    (None, Some(browser)) if open => self.browser_row(browser, open).ml_3(),
+                    (None, Some(browser)) => self.browser_row(browser, open),
+                    (None, None) => return None,
                 };
 
-                look.id(("chat", pane as usize))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |console, _, window, cx| {
-                        console.focus_chat(pane);
-                        window.focus(&console.focus);
-                        cx.notify();
-                    }))
+                let row = look.id(("chat", pane as usize)).cursor_pointer();
+                Some(row.on_click(cx.listener(move |console, _, window, cx| {
+                    console.focus_chat(pane);
+                    window.focus(&console.focus);
+                    cx.notify();
+                })))
             })
             .collect();
 
@@ -3495,6 +3538,9 @@ impl AiConsole {
         let boxes: Vec<_> = drawn
             .iter()
             .filter_map(|&(id, place)| {
+                if let Some(browser) = self.web.get(id) {
+                    return Some(self.browser_box(browser, place, cx));
+                }
                 let chat = self.chats.iter().find(|chat| chat.id == id)?;
                 Some(self.chat_box(chat, place, cx))
             })
@@ -3608,7 +3654,7 @@ impl AiConsole {
         if chat.scrolled_up() {
             words.push_str(" · scrolled up");
         }
-        let title = self.pane_title(chat, words, cx);
+        let title = self.pane_title(id, words, cx);
 
         let header = div()
             .h(px(HEADER))
@@ -3912,6 +3958,12 @@ impl Render for AiConsole {
             }
         }
 
+        // Pages show only in panes drawn now, when nothing is drawn over them (see 20).
+        let overlays = self.notes_open || self.picking.is_some() || self.term.palette.is_some();
+        let covered = overlays || cx.has_active_drag();
+        let shown: Vec<u64> = drawn.iter().map(|&(id, _)| id).filter(|_| !covered).collect();
+        self.web.before_draw(window, &shown, self.focused);
+
         // The right side: a picker while setting up a chat, else the workspace's panes.
         let right: AnyElement = match &self.picking {
             Some(Picking::Folder(folders)) => self.folder_picker(folders, cx).into_any_element(),
@@ -3935,7 +3987,6 @@ impl Render for AiConsole {
             .overflow_y_scroll()
             .flex_1()
             .h_full()
-            .bg(rgb(config::background()))
             .font_family("Cascadia Mono")
             .text_size(px(14.))
             .text_color(rgb(TEXT))
@@ -3950,10 +4001,12 @@ impl Render for AiConsole {
             .children(problem)
             .child(right);
 
+        // The background goes under everything, around the pages (see 20).
         div()
             .relative()
             .flex()
             .size_full()
+            .child(self.web.background())
             .child(self.sidebar(cx))
             .child(panel)
             .children(self.notes_open.then(|| self.notes_panel(cx)))
@@ -4095,22 +4148,27 @@ impl AiConsole {
         }
     }
 
-    /// The left part of a pane's top line: its tabs when it has more than one, else its
-    /// name and model (`words`), which act as its only tab.
-    fn pane_title(&self, chat: &LiveChat, words: String, cx: &mut Context<Self>) -> Stateful<Div> {
-        let tabs = self.workspaces[self.active].tabs_of(chat.id);
+    /// A tab's name: its terminal's (see LiveChat::label), or its page's (see 20).
+    fn tab_label(&self, id: u64) -> SharedString {
+        match self.chats.iter().find(|chat| chat.id == id) {
+            Some(chat) => chat.label(),
+            None => self.web.get(id).map(browser::Browser::label).unwrap_or_default(),
+        }
+    }
+
+    /// The left part of the top line of the pane showing `id`: its tabs when it has more
+    /// than one, else its name and model (`words`), which act as its only tab.
+    fn pane_title(&self, id: u64, words: String, cx: &mut Context<Self>) -> Stateful<Div> {
+        let tabs = self.workspaces[self.active].tabs_of(id);
         if tabs.len() < 2 {
-            let name = self.name_field(chat.id, words);
-            return self.tab_handle(chat, name, cx).flex_1().min_w(px(0.));
+            let name = self.name_field(id, words);
+            return self.tab_handle(id, name, cx).flex_1().min_w(px(0.));
         }
 
-        let tabs = tabs
-            .iter()
-            .filter_map(|&tab| self.chats.iter().find(|live| live.id == tab))
-            .map(|tab| self.tab(tab, tab.id == chat.id, cx));
+        let tabs = tabs.iter().map(|&tab| self.tab(tab, tab == id, cx));
 
         div()
-            .id(("tabs", chat.id as usize))
+            .id(("tabs", id as usize))
             .flex_1()
             .min_w(px(0.))
             .flex()
@@ -4122,9 +4180,9 @@ impl AiConsole {
 
     /// One tab on a pane's top line: its name, a blue dot while it is hidden with unread
     /// news, and × to close it. The shown tab is lighter.
-    fn tab(&self, chat: &LiveChat, shown: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let id = chat.id;
-        let dot = (chat.unread > 0 && !shown)
+    fn tab(&self, id: u64, shown: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let unread = self.chats.iter().find(|chat| chat.id == id).map_or(0, |chat| chat.unread);
+        let dot = (unread > 0 && !shown)
             .then(|| div().flex_none().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(RING)));
 
         let close = icon(("close-tab", id as usize), "×", CLOSE_HOVER).on_click(cx.listener(
@@ -4146,10 +4204,10 @@ impl AiConsole {
             .bg(rgb(background))
             .text_color(rgb(color))
             .children(dot)
-            .child(self.name_field(id, chat.label().to_string()))
+            .child(self.name_field(id, self.tab_label(id).to_string()))
             .child(close);
 
-        self.tab_handle(chat, look, cx)
+        self.tab_handle(id, look, cx)
             .flex_shrink()
             .min_w(px(48.))
             .max_w(px(200.))
@@ -4157,9 +4215,8 @@ impl AiConsole {
 
     /// What makes a tab act like one: a click shows it, a double click renames it, and it
     /// can be dragged. Another tab let go on it goes just before it.
-    fn tab_handle(&self, chat: &LiveChat, look: Div, cx: &mut Context<Self>) -> Stateful<Div> {
-        let id = chat.id;
-        let dragged = DraggedTab { chat: id, label: chat.label() };
+    fn tab_handle(&self, id: u64, look: Div, cx: &mut Context<Self>) -> Stateful<Div> {
+        let dragged = DraggedTab { chat: id, label: self.tab_label(id) };
 
         look.id(("tab", id as usize))
             .cursor_pointer()

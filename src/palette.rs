@@ -133,11 +133,8 @@ impl AiConsole {
 
             // Every tab, hidden ones too: picking one shows it.
             for pane in workspace.chats() {
-                let Some(chat) = self.chats.iter().find(|chat| chat.id == pane) else {
-                    continue;
-                };
                 entries.push(Entry {
-                    title: format!("Pane: {} / {}", workspace.title(), chat.label()),
+                    title: format!("Pane: {} / {}", workspace.title(), self.tab_label(pane)),
                     hint: String::new(),
                     pick: Pick::Pane(pane),
                 });
@@ -361,7 +358,13 @@ mod tests {
     fn every_listed_key_runs_its_action() {
         for &(action, title, keys) in ACTIONS {
             let keystroke = Keystroke::parse(keys).unwrap();
-            assert_eq!(crate::shortcut(&keystroke), Some(action), "{title}: {keys}");
+
+            // A browser pane's own keys stay a terminal's everywhere else.
+            let runs = match action {
+                Shortcut::Browser(key) => crate::browser::page_key_for(&keystroke) == Some(key),
+                _ => crate::shortcut(&keystroke) == Some(action),
+            };
+            assert!(runs, "{title}: {keys}");
         }
     }
 }

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Div, Keystroke, div, prelude::*, px, relative, rgb};
 use serde_json::{Value, json};
 
+use super::browser::{self, Later};
 use super::{
     AiConsole, CLAUDE, CODEX, Dir, MAX_CHATS, Node, Status, TOOLS, Tool, chat_command,
     settings_folder, shell_command, short,
@@ -46,8 +47,9 @@ pub fn serve(first: String, rest: BufReader<TcpStream>, calls: async_channel::Se
         }
 
         // The window thread may be busy for a moment; a stuck one gets an error, not a hang.
+        // A browser command may wait up to a minute for its page (see 20.7).
         let text = answer
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(60))
             .unwrap_or_else(|_| failure(&Value::Null, "the app did not answer"));
         if writeln!(rest.get_mut(), "{text}").is_err() {
             return;
@@ -111,11 +113,11 @@ fn answer(
     }
 }
 
-fn failure(id: &Value, message: &str) -> String {
+pub(crate) fn failure(id: &Value, message: &str) -> String {
     json!({ "id": id, "ok": false, "error": message }).to_string()
 }
 
-fn success(id: &Value, result: Value) -> String {
+pub(crate) fn success(id: &Value, result: Value) -> String {
     json!({ "id": id, "ok": true, "result": result }).to_string()
 }
 
@@ -152,11 +154,21 @@ impl AiConsole {
     /// Answer one request on the window thread.
     pub fn api_call(&mut self, call: Call, cx: &mut Context<Self>) {
         let token = self.token.clone();
+
+        // A browser command may answer later, when its page does (see 20.7).
+        let id = parse_request(&call.line).map(|(id, ..)| id).unwrap_or_default();
+        let mut later = Some(Later { id, reply: call.reply.clone() });
+
         let reply = answer(&call.line, &token, |method, params| {
+            if let Some(name) = method.strip_prefix("browser.") {
+                return self.browser_method(name, params, &mut later, cx);
+            }
             let (method, params) = normalize(method, params);
             self.run_method(&method, &params, cx)
         });
-        let _ = call.reply.send(reply);
+        if later.is_some() {
+            let _ = call.reply.send(reply);
+        }
         cx.notify();
     }
 
@@ -273,7 +285,7 @@ impl AiConsole {
 
     fn known_chat(&self, params: &Value) -> Result<u64, String> {
         let id = number_param(params, "chat")?;
-        if self.chats.iter().any(|chat| chat.id == id) {
+        if self.chats.iter().any(|chat| chat.id == id) || self.web.get(id).is_some() {
             return Ok(id);
         }
         Err(format!("no chat {id}"))
@@ -287,18 +299,16 @@ impl AiConsole {
             .ok_or_else(|| format!("no chat {id}"))
     }
 
+    /// Every terminal, then every browser.
     fn chat_list(&self) -> Value {
-        let chats = self.chats.iter().map(|chat| {
-            json!({
-                "id": chat.id,
-                "name": chat.label().as_ref(),
-                "folder": chat.info.folder.display().to_string(),
-                "status": chat.status.label(),
-                "focused": self.focused == Some(chat.id),
-                "workspace": self.workspace_of(chat.id).map(|index| self.workspaces[index].id),
-            })
+        let ids = self.chats.iter().map(|chat| chat.id);
+        let ids = ids.chain(self.web.list.iter().map(|browser| browser.id));
+        let rows = ids.filter_map(|id| {
+            let mut row = self.pane_json(id)?;
+            row["workspace"] = json!(self.workspace_of(id).map(|at| self.workspaces[at].id));
+            Some(row)
         });
-        Value::Array(chats.collect())
+        Value::Array(rows.collect())
     }
 
     fn workspace_list(&self) -> Value {
@@ -379,10 +389,16 @@ impl AiConsole {
                 Ok(self.surface_rows(self.workspaces[index].tabs_of(pane)))
             }
 
-            // A plain terminal as a new tab, like Ctrl+Shift+T in that pane.
+            // A plain terminal as a new tab, like Ctrl+Shift+T in that pane, or with cmux's
+            // `--type browser` a page (see 20).
             "surface.new" => {
                 let pane = self.pane_param(params)?;
                 self.focus_chat(pane);
+                if given(params, "type").and_then(Value::as_str) == Some("browser") {
+                    let url = params.get("url").and_then(Value::as_str);
+                    let url = url.and_then(browser::address_for).unwrap_or_default();
+                    return Ok(json!({ "surface": self.open_browser_tab(&url)? }));
+                }
                 let made = self.new_tab(cx);
                 Ok(json!({ "surface": self.started(made)? }))
             }
@@ -480,19 +496,20 @@ impl AiConsole {
     /// One row per surface: its id, name, pane, place among the pane's tabs, and state.
     fn surface_rows(&self, ids: Vec<u64>) -> Value {
         let rows = ids.into_iter().filter_map(|id| {
-            let chat = self.chats.iter().find(|chat| chat.id == id)?;
+            let row = self.pane_json(id)?;
             let (index, pane) = self.place_of(id).ok()?;
             let tabs = self.workspaces[index].tabs_of(id);
 
             Some(json!({
                 "id": id,
-                "title": chat.label().as_ref(),
+                "kind": row["kind"],
+                "title": row["name"],
                 "workspace": self.workspaces[index].id,
                 "pane": pane,
                 "index": tabs.iter().position(|&tab| tab == id),
                 "shown": pane == id,
                 "focused": self.focused == Some(id),
-                "unread": chat.unread,
+                "unread": row["unread"],
             }))
         });
         Value::Array(rows.collect())
@@ -571,7 +588,7 @@ const HELP: &[(&str, &str, &str)] = &[
     ("list-pane-surfaces", "[--pane N]", "list the tabs of a pane"),
     ("new", "[--folder F] [--model M] [--command C]", "start a pane"),
     ("new-split", "left|right|up|down [--command C]", "split this pane and start a terminal"),
-    ("new-surface", "[--pane N]", "open a terminal as a new tab in a pane"),
+    ("new-surface", "[--pane N] [--type browser --url U]", "open a new tab in a pane"),
     ("focus", "[N]", "show a tab and give it the keys"),
     ("focus-pane", "[N]", "same as focus"),
     ("focus-panel", "[N]", "same as focus"),
@@ -607,6 +624,7 @@ const HELP: &[(&str, &str, &str)] = &[
     ("select-workspace", "N", "bring a workspace on screen"),
     ("close-workspace", "N", "close a workspace and end its programs"),
     ("rename-workspace", "NAME [--workspace N]", "rename a workspace"),
+    ("browser", "[surface:N] COMMAND [ARGS]", "drive a browser: open, navigate, click, ..."),
     ("completion", "powershell", "print the PowerShell tab-completion script"),
     ("help", "", "print this list"),
 ];
@@ -683,6 +701,9 @@ pub fn build_call(
     let Some((command, rest)) = args.split_first() else {
         return Err("no command".into());
     };
+    if command == "browser" {
+        return browser::build_call(rest, chat, folder);
+    }
 
     // `--name value` pairs (or `--name=value`), `--json` and the other switches alone, and
     // everything else is a plain word.
@@ -846,7 +867,11 @@ pub fn build_call(
         // Tabs (cmux's surfaces). A surface left off is the pane's own, else the app takes
         // the one that has the keys. A plain word fills the one value a command needs.
         "list-pane-surfaces" => ("pane.surfaces", json!({ "pane": flag("pane"), "chat": own() })),
-        "new-surface" => ("surface.new", json!({ "pane": flag("pane"), "chat": own() })),
+        "new-surface" => {
+            let (kind, url) = (flag("type"), flag("url"));
+            let params = json!({ "pane": flag("pane"), "chat": own(), "type": kind, "url": url });
+            ("surface.new", params)
+        }
         "rename-tab" => {
             let title = flag("title").unwrap_or_else(|| json!(said));
             ("surface.rename", json!({ "chat": surface(), "title": title }))
@@ -878,6 +903,9 @@ pub fn build_call(
 
 /// A result as plain text for the person at the console.
 pub fn render(method: &str, result: &Value) -> String {
+    if method.starts_with("browser.") {
+        return browser::render(method, result);
+    }
     match method {
         "system.ping" => "pong".into(),
         "chat.new" | "pane.split" => format!("chat {}", result["chat"]),
@@ -1104,7 +1132,7 @@ fn state_text(result: &Value) -> String {
 /// Send one request and read the answer line.
 fn ask(port: u16, token: &str, method: &str, params: &Value) -> Result<Value, String> {
     let mut stream = connect(port).map_err(|err| format!("could not reach the app: {err}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(65)));
 
     let request = json!({ "id": 1, "token": token, "method": method, "params": params });
     writeln!(stream, "{request}").map_err(|err| err.to_string())?;
@@ -1538,9 +1566,13 @@ impl AiConsole {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         match method {
-            "system.capabilities" => Ok(json!({
-                "name": "aiconsole", "protocol": 1, "transport": "tcp+token", "methods": METHODS,
-            })),
+            "system.capabilities" => {
+                let methods = [METHODS, &browser::METHODS].concat();
+                Ok(json!({
+                    "name": "aiconsole", "protocol": 1, "transport": "tcp+token",
+                    "methods": methods,
+                }))
+            }
             "system.identify" => self.identify(params),
             "system.tree" => self.tree(params),
 
@@ -1565,8 +1597,7 @@ impl AiConsole {
             "pane.list" => {
                 let workspace = &self.workspaces[self.workspace_at(params)?];
                 let rows = workspace.panes().into_iter().filter_map(|pane| {
-                    let chat = self.chats.iter().find(|chat| chat.id == pane)?;
-                    let mut row = self.pane_json(chat);
+                    let mut row = self.pane_json(pane)?;
                     row["tabs"] = json!(workspace.tabs_of(pane));
                     Some(row)
                 });
@@ -1703,26 +1734,41 @@ impl AiConsole {
         }))
     }
 
-    fn pane_json(&self, chat: &super::LiveChat) -> Value {
-        json!({
-            "id": chat.id,
+    /// A tab's row: a terminal's, or a browser's with its page's address where a terminal
+    /// has its folder (see 20). None for an id that is neither.
+    fn pane_json(&self, id: u64) -> Option<Value> {
+        let focused = self.focused == Some(id);
+        if let Some(browser) = self.web.get(id) {
+            return Some(json!({
+                "id": id,
+                "kind": "browser",
+                "name": browser.label().as_ref(),
+                "status": "Browser",
+                "focused": focused,
+                "unread": 0,
+                "folder": browser.url(),
+                "url": browser.url(),
+            }));
+        }
+
+        let chat = self.chats.iter().find(|chat| chat.id == id)?;
+        Some(json!({
+            "id": id,
+            "kind": "terminal",
             "name": chat.label().as_ref(),
             "status": chat.status.label(),
-            "focused": self.focused == Some(chat.id),
+            "focused": focused,
             "unread": chat.unread,
             "folder": chat.info.folder.display().to_string(),
             "branch": chat.info.branch,
-        })
+        }))
     }
 
     /// Every workspace with its split layout, its panes and their tabs, and which tab asked.
     fn tree(&self, params: &Value) -> Result<Value, String> {
         let identity = self.identify(params)?;
         let workspaces = self.workspaces.iter().enumerate().map(|(index, workspace)| {
-            let json_of = |id: u64| {
-                let chat = self.chats.iter().find(|chat| chat.id == id)?;
-                Some(self.pane_json(chat))
-            };
+            let json_of = |id: u64| self.pane_json(id);
             let panes = workspace.panes().into_iter().filter_map(|pane| {
                 let mut row = json_of(pane)?;
                 let tabs = workspace.tabs_of(pane).into_iter().filter_map(json_of);
@@ -1776,13 +1822,15 @@ impl AiConsole {
         let workspace = &self.workspaces[index];
         let ids = workspace.chats();
 
-        let panes = self.chats.iter().filter(|chat| ids.contains(&chat.id)).map(|chat| {
-            let mut pane = self.pane_json(chat);
-            pane["ports"] = json!(chat.info.ports);
-            pane["status_pills"] = chat.side.pills_json();
-            pane["progress"] = chat.side.progress_json();
-            pane["log"] = chat.side.log_json(None);
-            pane
+        let panes = ids.into_iter().filter_map(|id| {
+            let mut pane = self.pane_json(id)?;
+            if let Some(chat) = self.chats.iter().find(|chat| chat.id == id) {
+                pane["ports"] = json!(chat.info.ports);
+                pane["status_pills"] = chat.side.pills_json();
+                pane["progress"] = chat.side.progress_json();
+                pane["log"] = chat.side.log_json(None);
+            }
+            Some(pane)
         });
         Ok(json!({ "workspace": workspace.id, "panes": panes.collect::<Vec<_>>() }))
     }
@@ -2261,14 +2309,17 @@ mod tests {
         // Each help entry builds a request (given the words it needs), and the method it
         // names is one capabilities reports.
         for (name, ..) in HELP {
-            let text = format!("{name} left 1");
+            // `browser` takes a browser command first (see 20.8).
+            let words = if *name == "browser" { "url" } else { "left 1" };
+            let text = format!("{name} {words}");
             let args: Vec<String> = text.split(' ').map(String::from).collect();
             if matches!(*name, "help" | "completion") {
                 continue;
             }
             let built = build_call(&args, Some("1"), "");
             let (method, ..) = built.unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(METHODS.contains(&method), "{name} -> {method} is not in METHODS");
+            let known = METHODS.contains(&method) || browser::METHODS.contains(&method);
+            assert!(known, "{name} -> {method} is not in METHODS");
             assert!(is_command(name));
         }
         assert!(is_command("--help") && is_command("completion") && !is_command("nope"));

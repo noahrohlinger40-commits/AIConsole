@@ -1,7 +1,8 @@
 // 18. Links
 //
 // Ctrl+click opens a link: one a program marked with OSC 8, or http(s) text in the output.
-// Every open goes through open_link, so the browser pane can take it over later.
+// As in cmux, it opens in the app's own browser pane (see 20); the system browser takes it
+// only when that pane can't start.
 
 use std::ops::Range;
 
@@ -62,26 +63,37 @@ pub fn url_at(text: &str, byte: usize) -> Option<Range<usize>> {
     urls_in(text).into_iter().find(|range| range.contains(&byte))
 }
 
-/// Open a link. Only http and https open: a program's escape codes must not start files or
-/// other programs. With AICONSOLE_NO_TOASTS set (the test rig) it only writes the link to
-/// open-link.log in the settings folder, so nothing opens on the screen.
+/// Whether a link may open. Only http and https do: a program's escape codes must not start
+/// files or other programs.
+pub fn is_web(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://")) && !url.contains('\n')
+}
+
+/// Whether this is the test rig (AICONSOLE_NO_TOASTS set), where nothing may open on the
+/// screen outside the window.
+fn on_rig() -> bool {
+    std::env::var_os("AICONSOLE_NO_TOASTS").is_some()
+}
+
+/// On the test rig, write an opened link to open-link.log in the settings folder.
+pub fn note_link(url: &str) {
+    if !on_rig() {
+        return;
+    }
+    eprintln!("open_link: {url}");
+    let log = crate::settings_folder().join("open-link.log");
+    let _ = std::fs::create_dir_all(crate::settings_folder());
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+        let _ = std::io::Write::write_all(&mut file, format!("{url}\n").as_bytes());
+    }
+}
+
+/// Open a web link in the system browser. On the test rig nothing opens.
 pub fn open_link(url: &str) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains('\n') {
-        return;
+    if is_web(url) && !on_rig() {
+        // explorer opens the default browser and shows no console window.
+        let _ = std::process::Command::new("explorer").arg(url).spawn();
     }
-
-    if std::env::var_os("AICONSOLE_NO_TOASTS").is_some() {
-        eprintln!("open_link: {url}");
-        let log = crate::settings_folder().join("open-link.log");
-        let _ = std::fs::create_dir_all(crate::settings_folder());
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
-            let _ = std::io::Write::write_all(&mut file, format!("{url}\n").as_bytes());
-        }
-        return;
-    }
-
-    // explorer opens the default browser and shows no console window.
-    let _ = std::process::Command::new("explorer").arg(url).spawn();
 }
 
 impl LiveChat {
@@ -159,8 +171,9 @@ mod tests {
 
     #[test]
     fn only_web_links_open() {
-        // Nothing is logged for these, because open_link returns before it does anything.
-        open_link("file:///C:/Windows/System32/calc.exe");
-        open_link("javascript:alert(1)");
+        assert!(is_web("https://example.com/a") && is_web("http://localhost:3000"));
+        assert!(!is_web("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_web("javascript:alert(1)"));
+        assert!(!is_web("https://a.b/\ncalc"));
     }
 }

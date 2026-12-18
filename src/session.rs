@@ -4,7 +4,8 @@
 // again on the next start: the window's place and size, the sidebar, the workspaces, each
 // workspace's grid or split tree (with zoom, focus and font zoom), each pane's tabs (see 8d),
 // and each tab's kind, folder, name, title, the name given by hand and, for a shell, its
-// scrollback text (best effort, capped). A Claude or Codex pane also
+// scrollback text (best effort, capped). A browser tab keeps its address and opens it
+// again (see 20). A Claude or Codex pane also
 // remembers the agent's session id from its hooks, so it starts again as
 // `claude --resume <id>` or `codex resume <id>`, and so does an agent typed in a plain
 // shell. A shell starts fresh in its saved folder.
@@ -92,6 +93,7 @@ pub enum Kind {
     Claude,
     Codex,
     Shell,
+    Browser,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -108,6 +110,8 @@ pub struct PaneSave {
     /// Its tab's name from its terminal's title, and the one given by hand.
     pub title: Option<String>,
     pub renamed: Option<String>,
+    /// A browser's address.
+    pub url: Option<String>,
 }
 
 /// One pane of the layout: its tabs in order, and which one it shows.
@@ -148,6 +152,7 @@ fn pane_to_json(pane: &PaneSave) -> Value {
         Kind::Claude => "claude",
         Kind::Codex => "codex",
         Kind::Shell => "shell",
+        Kind::Browser => "browser",
     };
     let mut json = json!({
         "kind": kind,
@@ -168,6 +173,9 @@ fn pane_to_json(pane: &PaneSave) -> Value {
     if let Some(renamed) = &pane.renamed {
         json["renamed"] = json!(renamed);
     }
+    if let Some(url) = &pane.url {
+        json["url"] = json!(url);
+    }
     json
 }
 
@@ -179,6 +187,7 @@ fn pane_from_json(json: &Value) -> Option<PaneSave> {
         "claude" => Kind::Claude,
         "codex" => Kind::Codex,
         "shell" => Kind::Shell,
+        "browser" => Kind::Browser,
         _ => return None,
     };
     let agent = json.get("agent").and_then(|agent| {
@@ -196,6 +205,7 @@ fn pane_from_json(json: &Value) -> Option<PaneSave> {
         scrollback: text("scrollback"),
         title: text("title"),
         renamed: text("renamed"),
+        url: text("url"),
     })
 }
 
@@ -614,6 +624,19 @@ impl AiConsole {
 
     /// One pane's save. None for a pane that isn't kept (the setup box).
     fn pane_save(&self, id: u64) -> Option<PaneSave> {
+        if let Some(browser) = self.web.get(id) {
+            return Some(PaneSave {
+                kind: Kind::Browser,
+                model: String::new(),
+                folder: String::new(),
+                name: String::new(),
+                agent: None,
+                scrollback: None,
+                title: None,
+                renamed: None,
+                url: Some(browser.url()),
+            });
+        }
         let chat = self.chats.iter().find(|chat| chat.id == id)?;
         let kind = match chat.tool {
             Some(tool) if tool == CLAUDE => Kind::Claude,
@@ -640,6 +663,7 @@ impl AiConsole {
             scrollback,
             title: chat.title.as_ref().map(ToString::to_string),
             renamed: chat.renamed.as_ref().map(ToString::to_string),
+            url: None,
         })
     }
 
@@ -650,6 +674,11 @@ impl AiConsole {
         resume: bool,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
+        // A browser opens its address again, as a tab where `opening_tab` says.
+        if pane.kind == Kind::Browser {
+            return self.open_browser(None, pane.url.as_deref().unwrap_or_default()).ok();
+        }
+
         // A folder that is gone starts in the workspace's folder, or home, never nowhere.
         let spare = self.workspaces[self.active].folder.clone();
         let folder = [PathBuf::from(&pane.folder), spare, home_folder()]
@@ -898,6 +927,7 @@ mod tests {
             scrollback: Some(text.into()),
             title: None,
             renamed: None,
+            url: None,
         }
     }
 
@@ -911,6 +941,21 @@ mod tests {
             scrollback: None,
             title: None,
             renamed: None,
+            url: None,
+        }
+    }
+
+    fn browser(url: &str) -> PaneSave {
+        PaneSave {
+            kind: Kind::Browser,
+            model: String::new(),
+            folder: String::new(),
+            name: String::new(),
+            agent: None,
+            scrollback: None,
+            title: None,
+            renamed: None,
+            url: Some(url.into()),
         }
     }
 
@@ -919,14 +964,15 @@ mod tests {
         TabsSave { tabs: vec![tab], shown: 0 }
     }
 
-    /// A pane with three tabs, the middle one shown: a Claude chat, a shell its program
-    /// titled, and a shell named by hand.
+    /// A pane with four tabs, the second one shown: a Claude chat, a shell its program
+    /// titled, a shell named by hand, and a browser.
     fn three_tabs() -> TabsSave {
         let mut titled = shell("C:\\a", "make");
         titled.title = Some("build".into());
         let mut renamed = shell("C:\\a", "");
         renamed.renamed = Some("logs".into());
-        TabsSave { tabs: vec![claude("C:\\a", "z"), titled, renamed], shown: 1 }
+        let page = browser("https://example.com/");
+        TabsSave { tabs: vec![claude("C:\\a", "z"), titled, renamed, page], shown: 1 }
     }
 
     /// Two workspaces: a grid of two, and splits (a right split, then the right half split
@@ -1030,11 +1076,11 @@ mod tests {
         json["version"] = json!(7);
         json["tabs_of_the_future"] = json!([1, 2]);
         json["workspaces"][0]["layout"]["grid"][0]["emoji"] = json!("x");
-        json["workspaces"][0]["layout"]["grid"][1] = json!({ "kind": "browser", "url": "x" });
+        json["workspaces"][0]["layout"]["grid"][1] = json!({ "kind": "hologram", "url": "x" });
 
         let back = Session::from_json(&json.to_string()).expect("a newer file still loads");
 
-        // The browser pane this version can't open is dropped; everything else is kept.
+        // The hologram pane this version can't open is dropped; everything else is kept.
         assert_eq!(
             back.workspaces[0].layout,
             LayoutSave::Grid(vec![one(shell("C:\\a", "hi"))])
@@ -1066,6 +1112,8 @@ mod tests {
         assert_eq!(grid[1]["shown"], 1);
         assert_eq!(grid[1]["tabs"][1]["title"], "build");
         assert_eq!(grid[1]["tabs"][2]["renamed"], "logs");
+        assert_eq!(grid[1]["tabs"][3]["kind"], "browser");
+        assert_eq!(grid[1]["tabs"][3]["url"], "https://example.com/");
         assert_eq!(json["workspaces"][1]["zoom"], 2.);
         assert_eq!(Session::from_json(&session.to_json()).unwrap(), session);
 
@@ -1079,11 +1127,11 @@ mod tests {
         // An unreadable tab is dropped and the shown one keeps its place; a pane with no
         // readable tab is dropped.
         let mut pane = tabs_to_json(&three_tabs());
-        pane["tabs"][0] = json!({ "kind": "browser" });
+        pane["tabs"][0] = json!({ "kind": "hologram" });
         let back = tabs_from_json(&pane).unwrap();
-        assert_eq!(back.tabs.len(), 2);
+        assert_eq!(back.tabs.len(), 3);
         assert_eq!(back.tabs[back.shown].title.as_deref(), Some("build"));
-        assert_eq!(tabs_from_json(&json!({ "tabs": [{ "kind": "browser" }] })), None);
+        assert_eq!(tabs_from_json(&json!({ "tabs": [{ "kind": "hologram" }] })), None);
     }
 
     #[test]
