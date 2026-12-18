@@ -1519,6 +1519,8 @@ fn grid_rects(panes: &[u64], area_w: f32, area_h: f32) -> Vec<(u64, Rect)> {
     panes.iter().enumerate().map(|(index, &id)| (id, place(index))).collect()
 }
 
+// 8b. Splits
+
 /// A way to go from a pane, as the arrow keys point.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Dir {
@@ -1752,6 +1754,8 @@ fn neighbor(places: &[(u64, Rect)], from: u64, dir: Dir) -> Option<u64> {
     };
     candidates.min_by(nearest).map(|(id, _, _)| id)
 }
+
+// 8c. Workspaces
 
 /// How a workspace places its panes (see the rule at the top of 8).
 #[derive(Clone, PartialEq, Debug)]
