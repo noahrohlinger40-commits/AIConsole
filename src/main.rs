@@ -155,6 +155,12 @@ impl Status {
             _ => self,
         }
     }
+
+    /// A hook's news sets the status, except on a program that ended. Hooks run in the
+    /// background, so a Stop can land after the program has gone.
+    fn after_hook(self, news: Status) -> Status {
+        if self == Status::Ended { self } else { news }
+    }
 }
 
 fn row_background(focused: bool) -> u32 {
@@ -1472,7 +1478,10 @@ impl AiConsole {
             return;
         };
 
-        live.status = status;
+        if live.status == Status::Ended {
+            return;
+        }
+        live.status = live.status.after_hook(status);
         if let Some(words) = words {
             live.last = short(&words).into();
         }
@@ -2188,10 +2197,13 @@ fn read_hook(json: &str) -> Option<(Status, Option<String>)> {
 }
 
 /// The start of a message on one line, without the stars and backticks Claude marks code
-/// and bold with, short enough for a sidebar row and a toast.
+/// and bold with and any control characters, short enough for a sidebar row and a toast.
 fn short(words: &str) -> String {
     let flat = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let flat = flat.replace(['*', '`'], "");
+    let flat: String = flat
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '*' | '`'))
+        .collect();
 
     if flat.chars().count() <= 200 {
         return flat;
@@ -2569,6 +2581,18 @@ mod tests {
 
         let heard = news.recv_blocking().unwrap();
         assert_eq!(heard, (7, "{\"hook_event_name\":\"Stop\"}".to_string()));
+    }
+
+    #[test]
+    fn late_news_does_not_revive_an_ended_chat() {
+        assert_eq!(Status::Ended.after_hook(Status::Done), Status::Ended);
+        assert_eq!(Status::Working.after_hook(Status::Done), Status::Done);
+    }
+
+    #[test]
+    fn short_drops_control_characters() {
+        // Windows refuses a toast whose text holds one (an escape from colored output).
+        assert_eq!(short("\x1b[31mred\x07 and\u{0}done"), "[31mred anddone");
     }
 
     #[test]
