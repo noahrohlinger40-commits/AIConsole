@@ -4935,8 +4935,8 @@ mod tests {
     /// Everything a program prints within a few seconds, until it ends.
     pub(crate) fn printed(hidden: &mut Hidden, output: &Receiver<Ring>) -> String {
         let mut text = Vec::new();
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        while std::time::Instant::now() < end {
+        let mut end = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < end {
             match output.try_recv() {
                 Ok(Ring::Output(bytes)) => {
                     // ConPTY asks where the cursor is and waits; a terminal always answers.
@@ -4945,7 +4945,8 @@ mod tests {
                     }
                     text.extend(bytes);
                 }
-                Ok(Ring::Ended) => break,
+                // ConPTY can pass on the last lines after the program has ended.
+                Ok(Ring::Ended) => end = end.min(Instant::now() + Duration::from_millis(500)),
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
             }
         }
