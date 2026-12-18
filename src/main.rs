@@ -2170,6 +2170,8 @@ impl AiConsole {
                     }
                     console.notes_open = false;
                     window.focus(&console.focus);
+                    // The box under the row would also take the click and take the focus.
+                    cx.stop_propagation();
                     cx.notify();
                 }))
             })
