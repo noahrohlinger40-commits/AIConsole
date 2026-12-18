@@ -140,10 +140,12 @@ fn number_param(params: &Value, name: &str) -> Result<u64, String> {
 /// The status named on a command line, like "needs-you".
 fn status_named(name: &str) -> Option<Status> {
     match name.to_lowercase().replace([' ', '_'], "-").as_str() {
-        "ready" | "idle" => Some(Status::Ready),
+        "ready" => Some(Status::Ready),
+        "idle" => Some(Status::Idle),
         "working" | "running" => Some(Status::Working),
         "needs-you" | "needs-input" => Some(Status::NeedsYou),
         "done" => Some(Status::Done),
+        "error" => Some(Status::Error),
         _ => None,
     }
 }
@@ -365,7 +367,7 @@ pub fn remove_port_file(settings: &Path) {
 /// The port and token to use: the pane's own AICONSOLE_PORT and AICONSOLE_TOKEN, else the
 /// newest recorded port that still answers. A file left by a crashed app is deleted when
 /// it doesn't.
-fn find_port(settings: &Path) -> Result<(u16, String), String> {
+pub(crate) fn find_port(settings: &Path) -> Result<(u16, String), String> {
     let port = std::env::var("AICONSOLE_PORT").ok().and_then(|port| port.parse().ok());
     if let (Some(port), Ok(token)) = (port, std::env::var("AICONSOLE_TOKEN")) {
         return Ok((port, token));
@@ -522,7 +524,7 @@ pub fn render(method: &str, result: &Value) -> String {
 }
 
 /// Send one request and read the answer line.
-fn ask(port: u16, token: &str, method: &str, params: &Value) -> Result<Value, String> {
+pub(crate) fn ask(port: u16, token: &str, method: &str, params: &Value) -> Result<Value, String> {
     let mut stream = connect(port).map_err(|err| format!("could not reach the app: {err}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
 
@@ -566,7 +568,7 @@ pub fn run(args: &[String]) -> i32 {
 
 /// Where to print. The release app has no console of its own, so it borrows the one it
 /// was started from; with output redirected there is nothing to borrow.
-fn outputs() -> (Box<dyn Write>, Box<dyn Write>) {
+pub(crate) fn outputs() -> (Box<dyn Write>, Box<dyn Write>) {
     #[cfg(windows)]
     {
         use windows::Win32::System::Console::{

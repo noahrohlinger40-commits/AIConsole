@@ -25,14 +25,18 @@
 //   10. Hooks
 //   11. Toasts
 //   11a. Notices
+//   11b. Notification extras
+//   11c. Program status (OSC 7501)
 //   12. Start up
 //   13. Tests
 //   14. Commands, the CLI and the shims (cli.rs)
+//   15. Other agents and the tmux shim (agents.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agents;
 mod cli;
 
 use std::cell::Cell;
@@ -48,9 +52,9 @@ use async_channel::{Receiver, Sender};
 use ghostty_vt::key::{self, Action, Encoder, Key, Mods};
 use ghostty_vt::{mouse, paste};
 use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
-use ghostty_vt::screen::CellWide;
+use ghostty_vt::screen::{CellWide, RowSemanticPrompt};
 use ghostty_vt::style::RgbColor;
-use ghostty_vt::terminal::{Mode, ScrollViewport};
+use ghostty_vt::terminal::{Mode, Point as TermPoint, PointCoordinate, ScrollViewport};
 use ghostty_vt::{Event, Terminal, TerminalOptions};
 use gpui::{
     AnyElement, App, Application, Bounds, ClipboardItem, Context, CursorStyle, Div, ElementId,
@@ -99,7 +103,12 @@ enum Status {
     Ready,
     Working,
     NeedsYou,
+    /// The turn ended and he hasn't looked yet.
     Done,
+    /// The turn ended and he has looked (cmux's Idle).
+    Idle,
+    /// The turn ended on an error, like a rate limit.
+    Error,
     /// The program closed.
     Ended,
 }
@@ -111,6 +120,8 @@ impl Status {
             Status::Working => "Working",
             Status::NeedsYou => "Needs you",
             Status::Done => "Done",
+            Status::Idle => "Idle",
+            Status::Error => "Error",
             Status::Ended => "Ended",
         }
     }
@@ -121,6 +132,8 @@ impl Status {
             Status::Working => 0x6cb6ff,
             Status::NeedsYou => 0xf5c542,
             Status::Done => 0x7ee787,
+            Status::Idle => 0x6e7681,
+            Status::Error => 0xf85149,
             Status::Ended => 0x484f58,
         }
     }
@@ -173,6 +186,7 @@ fn chat_row(chat: &LiveChat, focused: bool) -> Div {
         .text_color(rgb(0xe6edf3))
         .child(name)
         .child(status)
+        .children(program_line(&chat.programs))
         .children(row_details(&chat.info));
 
     // The last thing Claude said comes from the hooks, two lines at most.
@@ -1050,6 +1064,12 @@ enum Shortcut {
     JumpToUnread,
     /// Open or close the notifications panel.
     Notifications,
+    /// Mark the pane with the keys unread, or read (cmux's toggle unread).
+    ToggleUnread,
+    /// Back to the chat where he last sent an agent a message.
+    LastPrompt,
+    /// Show the shell prompt above (true) or below the top line (OSC 133 marks).
+    Prompt(bool),
 }
 
 /// The app's shortcut for a key, if it is one. These are caught before the program in the
@@ -1089,6 +1109,10 @@ fn shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-shift-b" => Shortcut::ToggleSidebar,
         "ctrl-shift-u" => Shortcut::JumpToUnread,
         "ctrl-shift-i" => Shortcut::Notifications,
+        "ctrl-alt-shift-u" => Shortcut::ToggleUnread,
+        "ctrl-shift-j" => Shortcut::LastPrompt,
+        "ctrl-shift-up" => Shortcut::Prompt(true),
+        "ctrl-shift-down" => Shortcut::Prompt(false),
         _ => return None,
     };
     Some(action)
@@ -1130,6 +1154,10 @@ struct LiveChat {
     /// Notices not seen yet (see 11a). The box shows a ring, the sidebar row a badge.
     unread: u32,
     osc: OscScan,
+    /// What programs in it report with OSC 7501, newest last (see 11b).
+    programs: Vec<Program>,
+    /// The shell marked a prompt (OSC 133), so the box shows the prompt jump signs.
+    marks_prompts: bool,
     /// The folder, git branch and ports its sidebar row shows (see 12b).
     info: RowInfo,
 }
@@ -1177,6 +1205,8 @@ impl LiveChat {
             selection: None,
             unread: 0,
             osc: OscScan::new(),
+            programs: Vec::new(),
+            marks_prompts: false,
             info,
         }
     }
@@ -1186,6 +1216,7 @@ impl LiveChat {
     fn feed(&mut self, bytes: &[u8]) -> Vec<Notice> {
         let notices = self.osc.scan(bytes);
         self.terminal.vt_write(bytes);
+        self.take_marks();
 
         // Some programs ask the terminal questions ("where is the cursor?") and wait for
         // the answer, so Ghostty's replies go straight back to the program.
@@ -1321,6 +1352,21 @@ impl LiveChat {
     /// Whether the box shows older lines instead of the newest ones.
     fn scrolled_up(&self) -> bool {
         !self.terminal.is_viewport_active().unwrap_or(true)
+    }
+
+    /// Ctrl+Shift+Up or Down: show the shell prompt above or below the top line, as the
+    /// shell marked them (OSC 133). Below the last prompt is the newest line.
+    fn jump_to_prompt(&mut self, up: bool) {
+        let top = self.terminal.scrollbar().map_or(0, |bar| bar.offset as usize);
+        let prompts = prompt_rows(&self.terminal);
+
+        let place = match prompt_target(&prompts, top, up) {
+            Some(row) => ScrollViewport::Row(row),
+            None if up => return,
+            None => ScrollViewport::Bottom,
+        };
+        self.terminal.scroll_viewport(place);
+        self.screen = self.reader.read(&self.terminal);
     }
 
     /// The cell (column, row) under a mouse spot, held inside the screen.
@@ -1467,6 +1513,28 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     let len = paste::encode(&mut data, bracketed, &mut bytes).unwrap_or(0);
     bytes.truncate(len);
     bytes
+}
+
+/// The rows where a shell prompt starts, counted from the top of the scrollback. The shell
+/// marks them with OSC 133, and Ghostty keeps the mark on each row.
+fn prompt_rows(terminal: &Terminal) -> Vec<usize> {
+    let total = terminal.total_rows().unwrap_or(0);
+    let starts_prompt = |y: usize| {
+        let point = TermPoint::Screen(PointCoordinate { x: 0, y: y as u32 });
+        let row = terminal.grid_ref(point).and_then(|cell| cell.row());
+        matches!(row.and_then(|row| row.semantic_prompt()), Ok(RowSemanticPrompt::Prompt))
+    };
+
+    (0..total).filter(|&y| starts_prompt(y)).collect()
+}
+
+/// Where a prompt jump puts the top line: the nearest prompt above `top` (up) or below it.
+fn prompt_target(prompts: &[usize], top: usize, up: bool) -> Option<usize> {
+    if up {
+        prompts.iter().rev().find(|&&row| row < top).copied()
+    } else {
+        prompts.iter().find(|&&row| row > top).copied()
+    }
 }
 
 /// Claude's start-up questions (trust this folder, new MCP servers) end in this line.
@@ -2033,12 +2101,15 @@ struct AiConsole {
     notes_open: bool,
     /// Whether the window is in front, kept up to date by the window's own news.
     window_active: bool,
+    /// Sounds, the taskbar, close warnings and the last prompt (see 11b).
+    alerts: Alerts,
 }
 
 impl AiConsole {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (clicked, clicks) = async_channel::unbounded();
         let hooks = listen_for_hooks();
+        let (alerts, deliveries) = Alerts::new(window);
 
         let mut console = Self {
             chats: Vec::new(),
@@ -2062,7 +2133,9 @@ impl AiConsole {
             notes: Vec::new(),
             notes_open: false,
             window_active: window.is_window_active(),
+            alerts,
         };
+        console.hear_deliveries(deliveries, window, cx);
 
         // Coming to the front reads the chat that has the keys: redraw to clear its ring.
         cx.observe_window_activation(window, |console, window, cx| {
@@ -2077,8 +2150,16 @@ impl AiConsole {
         }
 
         // Copies of claude and codex that add the hooks, for chats typed in a plain terminal.
-        if let Err(err) = cli::write_shims(&cli::shim_folder(&settings_folder()), &app_path()) {
+        let shims = cli::shim_folder(&settings_folder());
+        if let Err(err) = cli::write_shims(&shims, &app_path()) {
             let problem = format!("Could not save the claude and codex shims: {err}");
+            console.problem = Some(problem.into());
+        }
+
+        // claude-teams and the tmux shim, for Claude's agent teams (see 15).
+        let app = std::env::current_exe().unwrap_or_default();
+        if let Err(err) = agents::write_agent_shims(&shims, &app) {
+            let problem = format!("Could not save the claude-teams shim: {err}");
             console.problem = Some(problem.into());
         }
 
@@ -2125,32 +2206,37 @@ impl AiConsole {
         console
     }
 
-    /// A hook said what a chat is doing: update its row. A chat that needs him or is done
-    /// also sends a notification (see notify_chat).
+    /// A hook said what a chat is doing: update its row. A chat that needs him, is done or
+    /// hit an error also sends a notification (see deliver in 11b).
     fn hook_news(&mut self, chat: u64, json: &str) {
-        let Some((status, words)) = read_hook(json) else {
-            return;
-        };
         let Some(live) = self.chats.iter_mut().find(|live| live.id == chat) else {
             return;
         };
-
-        // Hooks run in the background, so a Stop can land after the program ended.
-        if live.status == Status::Ended {
+        if is_idle_reminder(json) {
+            self.idle_reminder(chat, json);
             return;
         }
+        let Some((status, words)) = hook_status(live.status, json) else {
+            return;
+        };
+
         live.status = status;
         if let Some(words) = words {
             live.last = short(&words).into();
         }
+        if hook_event(json).as_deref() == Some("UserPromptSubmit") {
+            self.alerts.last_prompt = Some(chat);
+        }
 
-        let title = match status {
-            Status::NeedsYou => format!("{} needs you", live.name),
-            Status::Done => format!("{} is done", live.name),
+        let (title, category) = match status {
+            Status::NeedsYou => (format!("{} needs you", live.name), "needs-permission"),
+            Status::Done => (format!("{} is done", live.name), "turn-complete"),
+            Status::Error => (format!("{} hit an error", live.name), "error"),
             _ => return,
         };
         let body = live.last.to_string();
-        self.notify_chat(chat, title, body);
+        let agent = AgentNews { kind: hook_agent(json), category };
+        self.deliver(chat, title, body, Some(agent));
     }
 
     /// A chat wants to be seen: a hook, an escape sequence in its output, or the CLI.
@@ -2158,41 +2244,18 @@ impl AiConsole {
     /// the keys and the window is in front. A toast pops up only while the window is not in
     /// front; in front, the ring and badge already show it, as in cmux.
     fn notify_chat(&mut self, chat: u64, title: String, body: String) {
-        let focused = self.focused == Some(chat);
-        let unread = is_unread(focused, self.window_active);
-        let Some(live) = self.chats.iter_mut().find(|live| live.id == chat) else {
-            return;
-        };
-
-        let said = if body.is_empty() { &title } else { &body };
-        if !said.is_empty() {
-            live.last = short(said).into();
-        }
-
-        let note = Note {
-            chat,
-            chat_name: live.name.clone(),
-            title: title.clone().into(),
-            body: body.clone().into(),
-            at: Instant::now(),
-        };
-        keep_note(&mut self.notes, note);
-
-        if !unread {
-            return;
-        }
-        live.unread += 1;
-        if self.window_active {
-            return;
-        }
-        let title = if title.is_empty() { live.name.to_string() } else { title };
-        live.toast = show_toast(&title, &body, chat, self.clicked.clone()).ok();
+        self.deliver(chat, title, body, None);
     }
 
-    /// Focus, or typing, or the panel's click: that chat's notices are seen.
+    /// Focus, or typing, or the panel's click: that chat's notices are seen. A finished
+    /// turn he has seen is Idle, as in cmux, and finished program reports go.
     fn mark_read(&mut self, chat: u64) {
         if let Some(live) = self.chats.iter_mut().find(|live| live.id == chat) {
             live.unread = 0;
+            if live.status == Status::Done {
+                live.status = Status::Idle;
+            }
+            live.programs.retain(|program| !program.lasts());
         }
     }
 
@@ -2498,7 +2561,12 @@ impl AiConsole {
         // it only when it finds a chat to jump to.
         let keeps_picker = matches!(
             action,
-            Shortcut::ToggleSidebar | Shortcut::JumpToUnread | Shortcut::Notifications
+            Shortcut::ToggleSidebar
+                | Shortcut::JumpToUnread
+                | Shortcut::Notifications
+                | Shortcut::ToggleUnread
+                | Shortcut::LastPrompt
+                | Shortcut::Prompt(_)
         );
         if !keeps_picker {
             self.picking = None;
@@ -2519,7 +2587,7 @@ impl AiConsole {
             Shortcut::Zoom => self.toggle_zoom(),
             Shortcut::ClosePane => {
                 if let Some(pane) = self.focused {
-                    self.close_chat(pane, cx);
+                    self.ask_to_close(pane, cx);
                 }
             }
             Shortcut::NextWorkspace => self.switch_to((self.active + 1) % count),
@@ -2529,6 +2597,13 @@ impl AiConsole {
             Shortcut::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Shortcut::JumpToUnread => self.jump_to_unread(),
             Shortcut::Notifications => self.notes_open = !self.notes_open,
+            Shortcut::ToggleUnread => {
+                if let Some(pane) = self.focused {
+                    self.toggle_unread(pane);
+                }
+            }
+            Shortcut::LastPrompt => self.jump_to_last_prompt(),
+            Shortcut::Prompt(up) => self.jump_to_prompt(up),
         }
     }
 
@@ -2642,8 +2717,10 @@ impl AiConsole {
                         return false;
                     };
                     let notices = chat.feed(&bytes);
+                    // A program that ended leaves only its finished reports (see 11c).
                     if ended {
                         chat.status = Status::Ended;
+                        chat.programs.retain(Program::lasts);
                     }
                     let shell_ended = ended && chat.tool.is_none();
 
@@ -2694,6 +2771,12 @@ impl AiConsole {
             return;
         }
 
+        // While a pane's close waits for his answer, the keys answer it (see 11b).
+        if self.alerts.closing.is_some() {
+            self.closing_key(keystroke, cx);
+            return;
+        }
+
         // Escape closes the notifications panel.
         if self.notes_open && keystroke.key == "escape" {
             self.notes_open = false;
@@ -2736,7 +2819,13 @@ impl AiConsole {
         }
 
         chat.unread = 0;
+        self.alerts.kept_unread = None;
         chat.send_key(keystroke);
+
+        // Codex has no hook for a sent message, so Enter in it counts as one.
+        if chat.tool == Some(CODEX) && keystroke.key == "enter" {
+            self.alerts.last_prompt = Some(chat.id);
+        }
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -3049,7 +3138,7 @@ impl AiConsole {
 
         let close = icon(("close", id as usize), "×", CLOSE_HOVER).on_click(cx.listener(
             move |console, _, window, cx| {
-                console.close_chat(id, cx);
+                console.ask_to_close(id, cx);
                 window.focus(&console.focus);
                 // The box under the × would also take the click and focus the closed chat.
                 cx.stop_propagation();
@@ -3072,6 +3161,7 @@ impl AiConsole {
             .border_color(rgb(0x30363d))
             .text_color(rgb(0x8b949e))
             .child(title)
+            .children(self.alert_signs(chat, cx))
             .child(split_right)
             .child(split_down)
             .child(zoom)
@@ -3094,6 +3184,7 @@ impl AiConsole {
             .overflow_hidden()
             .child(header)
             .child(chat.screen_view(cx))
+            .children(self.close_prompt(id, cx))
             .on_click(cx.listener(move |console, _, window, cx| {
                 console.focused = Some(id);
                 window.focus(&console.focus);
@@ -3245,15 +3336,19 @@ impl AiConsole {
 
     /// The panel on the right: every notification, newest first. A click jumps to its chat.
     fn notes_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        // The panel lies over the panes, so each button keeps its click from the pane
+        // under it (the × sits right on a pane's ×).
         let clear = button("notes-clear", "Clear all").on_click(cx.listener(|console, _, _, cx| {
             console.notes.clear();
             for chat in &mut console.chats {
                 chat.unread = 0;
             }
+            cx.stop_propagation();
             cx.notify();
         }));
         let close = button("notes-close", "×").on_click(cx.listener(|console, _, _, cx| {
             console.notes_open = false;
+            cx.stop_propagation();
             cx.notify();
         }));
         let top = div()
@@ -3316,6 +3411,7 @@ impl AiConsole {
             .bg(rgb(0x161b22))
             .text_color(rgb(0xe6edf3))
             .child(top)
+            .child(self.panel_tools(cx))
             .children(empty)
             .children(rows)
     }
@@ -3345,9 +3441,7 @@ impl Render for AiConsole {
         self.area = (w, h);
 
         // The chat that has the keys, in a window in front, is being looked at.
-        if self.window_active && let Some(id) = self.focused {
-            self.mark_read(id);
-        }
+        self.look_at_focused();
 
         // Every draw fits each pane on screen to its box, so a split, a resize, a zoom, the
         // sidebar or the window changing size all reach its program. Panes of other
@@ -3429,6 +3523,22 @@ fn app_path() -> String {
         .unwrap_or_default()
 }
 
+/// The Claude events the app hears, as cmux hooks them. SubagentStop isn't asked for:
+/// a subagent's end changes nothing here (see read_hook).
+const CLAUDE_EVENTS: [&str; 11] = [
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PermissionRequest",
+    "Notification",
+    "Stop",
+    "StopFailure",
+    "SessionStart",
+    "SessionEnd",
+    "Interrupt",
+];
+
 /// Write Claude's hook settings. It's written fresh each start, so it names this copy.
 /// The hooks run in the background ("async"), so Claude never waits on them.
 fn write_claude_hooks(file: &Path, app: &str) -> std::io::Result<()> {
@@ -3436,14 +3546,8 @@ fn write_claude_hooks(file: &Path, app: &str) -> std::io::Result<()> {
     let hook = serde_json::json!([{
         "hooks": [{ "type": "command", "command": command, "async": true }]
     }]);
-    let settings = serde_json::json!({
-        "hooks": {
-            "UserPromptSubmit": hook,
-            "PermissionRequest": hook,
-            "Notification": hook,
-            "Stop": hook,
-        }
-    });
+    let events = CLAUDE_EVENTS.map(|event| (event.to_string(), hook.clone()));
+    let settings = serde_json::json!({ "hooks": serde_json::Map::from_iter(events) });
 
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
@@ -3454,9 +3558,7 @@ fn write_claude_hooks(file: &Path, app: &str) -> std::io::Result<()> {
 /// `aiconsole notify`: pass a hook's news to the app. Claude sends it on stdin; Codex adds
 /// it as the last word. With no app to reach it just ends, so Claude never shows an error.
 fn notify(last_word: Option<String>) {
-    let chat = std::env::var("AICONSOLE_CHAT");
-    let port = std::env::var("AICONSOLE_PORT").map(|port| port.parse::<u16>());
-    let (Ok(chat), Ok(Ok(port))) = (chat, port) else {
+    let Some((chat, port)) = hook_target() else {
         return;
     };
 
@@ -3469,7 +3571,19 @@ fn notify(last_word: Option<String>) {
             text
         }
     };
+    send_hook(&chat, port, &json);
+}
 
+/// The chat a hook runs in and the app's port, from the chat's settings. None outside
+/// the app, so a hook there does nothing.
+fn hook_target() -> Option<(String, u16)> {
+    let chat = std::env::var("AICONSOLE_CHAT").ok()?;
+    let port = std::env::var("AICONSOLE_PORT").ok()?.parse().ok()?;
+    Some((chat, port))
+}
+
+/// Pass hook news to the app: the chat's id on the first line, then the news.
+fn send_hook(chat: &str, port: u16, json: &str) {
     if let Ok(mut app) = TcpStream::connect(("127.0.0.1", port)) {
         let _ = write!(app, "{chat}\n{json}");
     }
@@ -3528,25 +3642,98 @@ fn read_hook(json: &str) -> Option<(Status, Option<String>)> {
     let event = field("hook_event_name").or_else(|| field("type"))?;
     let words = |name: &str| field(name).map(String::from);
 
+    // Like cmux, a subagent's or teammate's news (it has an agent_id) changes nothing,
+    // since its turn ends inside the main one. Only its question for him counts.
+    if news.get("agent_id").is_some() && event != "PermissionRequest" {
+        return None;
+    }
+
     match event {
-        "UserPromptSubmit" => Some((Status::Working, None)),
+        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => {
+            Some((Status::Working, None))
+        }
         "PermissionRequest" => {
             let tool = field("tool_name").unwrap_or("a tool");
             Some((Status::NeedsYou, Some(format!("Wants to use {tool}"))))
         }
         "Notification" => {
             // Claude notifies about permission too, but 6 seconds after PermissionRequest,
-            // so that one is skipped. It also notifies after a minute of quiet and after a
-            // sign in, which don't need him. The rest (like a question from a tool) count.
+            // so that one is skipped, and after a minute of quiet (see is_idle_reminder).
+            // Only a question for him counts: a tool's or a teammate's, or one from an
+            // older Claude that names no type.
             let kind = field("notification_type").unwrap_or_default();
-            if matches!(kind, "permission_prompt" | "idle_prompt" | "auth_success") {
-                return None;
-            }
-            Some((Status::NeedsYou, words("message")))
+            let asks = ["", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"];
+            asks.contains(&kind).then(|| (Status::NeedsYou, words("message")))
         }
-        "Stop" => Some((Status::Done, words("last_assistant_message"))),
+        "Stop" => {
+            // Background work still running wakes Claude for another turn (cmux calls
+            // this pending), so the chat isn't done yet.
+            let tasks = news.get("background_tasks").and_then(serde_json::Value::as_array);
+            let pending = tasks.is_some_and(|tasks| !tasks.is_empty());
+            let status = if pending { Status::Working } else { Status::Done };
+            Some((status, words("last_assistant_message")))
+        }
+        // The turn ended on an API error; its text is the error, like "Rate limit reached".
+        "StopFailure" => {
+            let said = words("last_assistant_message").or_else(|| words("error"));
+            Some((Status::Error, said))
+        }
+        // A new or resumed session waits for its first message, except the one that
+        // follows a compaction in the middle of a turn. A session's end leaves a shell.
+        "SessionStart" if field("source") == Some("compact") => None,
+        // He pressed Escape (or the session stopped the turn): it waits for him again.
+        "SessionStart" | "SessionEnd" | "Interrupt" => Some((Status::Ready, None)),
         "agent-turn-complete" => Some((Status::Done, words("last-assistant-message"))),
+        // SubagentStop, SubagentStart, TeammateIdle and the rest change nothing.
         _ => None,
+    }
+}
+
+/// A hook's event name: Claude's hook_event_name, or Codex's type.
+fn hook_event(json: &str) -> Option<String> {
+    let news: serde_json::Value = serde_json::from_str(json).ok()?;
+    let event = news.get("hook_event_name").or_else(|| news.get("type"))?;
+    event.as_str().map(String::from)
+}
+
+/// What a hook does to a chat whose status is `current`: read_hook's answer, with two
+/// rules on top. An ended program stays ended (a hook runs in the background and can
+/// land after the program ends). A question for him stays until he answers it, sends a
+/// new message, or the turn ends: a tool hook of the same turn runs in the background
+/// too, can land after the question, and would hide it.
+fn hook_status(current: Status, json: &str) -> Option<(Status, Option<String>)> {
+    if current == Status::Ended {
+        return None;
+    }
+    let (status, words) = read_hook(json)?;
+
+    let tool_news = matches!(
+        hook_event(json).as_deref(),
+        Some("PreToolUse" | "PostToolUse" | "PostToolUseFailure")
+    );
+    if current == Status::NeedsYou && tool_news {
+        return None;
+    }
+    Some((status, words))
+}
+
+/// Claude's idle reminder: about a minute after a turn ends with nothing typed since, it
+/// sends a Notification of type idle_prompt. cmux passes it on (agentIdleReminder).
+fn is_idle_reminder(json: &str) -> bool {
+    let news = serde_json::from_str::<serde_json::Value>(json).unwrap_or_default();
+    news["hook_event_name"] == "Notification"
+        && news["notification_type"] == "idle_prompt"
+        && news.get("agent_id").is_none()
+}
+
+/// Which agent sent a hook, for the notification command: the agent-hook bridge names
+/// it (see 15), Codex's news has a type, and the rest is Claude.
+fn hook_agent(json: &str) -> String {
+    let news = serde_json::from_str::<serde_json::Value>(json).unwrap_or_default();
+    match (news["agent_kind"].as_str(), news.get("type")) {
+        (Some(kind), _) => kind.to_string(),
+        (None, Some(_)) => "codex".into(),
+        (None, None) => "claude".into(),
     }
 }
 
@@ -3579,6 +3766,8 @@ fn register_for_toasts() -> windows::core::Result<()> {
 }
 
 /// What a toast says, in the layout Windows reads: a title line and one line under it.
+/// It makes no sound of its own: the app plays the notification sound (see 11b), so the
+/// sound setting holds for toasts too.
 fn toast_xml(title: &str, body: &str) -> String {
     let escape = |text: &str| {
         text.replace('&', "&amp;")
@@ -3588,7 +3777,8 @@ fn toast_xml(title: &str, body: &str) -> String {
 
     format!(
         "<toast><visual><binding template=\"ToastGeneric\">\
-         <text>{}</text><text>{}</text></binding></visual></toast>",
+         <text>{}</text><text>{}</text></binding></visual>\
+         <audio silent=\"true\"/></toast>",
         escape(title),
         escape(body)
     )
@@ -3658,11 +3848,22 @@ struct OscScan {
     state: Scan,
     /// An OSC 99 notice still arriving in chunks: its id, title and body so far.
     chunked: Option<(String, String, String)>,
+    /// Prompt marks and program reports seen, waiting for the chat to take them (see 11b).
+    marks: Vec<Mark>,
+}
+
+/// What the scan saw that isn't a notice.
+#[derive(Clone, Debug, PartialEq)]
+enum Mark {
+    /// A shell prompt starts (OSC 133;A). Ghostty keeps the mark on its row as well.
+    Prompt,
+    /// A program reports its state (OSC 7501): the text after "7501;".
+    Program(String),
 }
 
 impl OscScan {
     fn new() -> Self {
-        Self { state: Scan::Ground, chunked: None }
+        Self { state: Scan::Ground, chunked: None, marks: Vec::new() }
     }
 
     /// Every notice that finished in these bytes, in order.
@@ -3698,6 +3899,15 @@ impl OscScan {
     /// One whole payload, the text between ESC ] and the end mark.
     fn read(&mut self, payload: &[u8]) -> Option<Notice> {
         let payload = String::from_utf8_lossy(payload);
+
+        if payload == "133;A" || payload.starts_with("133;A;") {
+            self.marks.push(Mark::Prompt);
+            return None;
+        }
+        if let Some(report) = payload.strip_prefix("7501;") {
+            self.marks.push(Mark::Program(report.to_string()));
+            return None;
+        }
 
         if let Some(rest) = payload.strip_prefix("777;notify;") {
             let (title, body) = rest.split_once(';').unwrap_or((rest, ""));
@@ -3809,6 +4019,1032 @@ fn unread_badge(count: u32) -> Div {
         .child(count.to_string())
 }
 
+// 11b. Notification extras
+//
+// What cmux does with each notification besides the panel, ring and badge: a sound, the
+// person's own notification command and hooks, a flashing taskbar button while the window
+// is in the background, and the unread total on the taskbar button. The settings live in
+// %APPDATA%\AIConsole\settings.json under cmux's key names, read fresh for each notice:
+// {"notifications": {"command": "...", "sound": "default" or "none" or "custom_file",
+// "customSoundFilePath": "...", "agentIdleReminder": true, "hooks": [{"id", "command",
+// "timeoutSeconds"}]}, "app": {"warnBeforeClosingAgentSession": true}}.
+
+/// The settings file, which a later settings view will fill out.
+fn settings_file() -> PathBuf {
+    settings_folder().join("settings.json")
+}
+
+/// The notification settings, with cmux's defaults for anything left out.
+#[derive(Clone, Debug, PartialEq)]
+struct NoteSettings {
+    /// Runs on each notification he isn't looking at; empty runs nothing.
+    command: String,
+    /// "default" is Windows' notification sound, "none" is quiet, and "custom_file"
+    /// plays `sound_file`.
+    sound: String,
+    sound_file: String,
+    /// Pass on Claude's reminder a minute after a turn ends with nothing typed.
+    idle_reminder: bool,
+    hooks: Vec<NoteHook>,
+    /// Ask before closing a pane whose agent is in the middle of a turn.
+    warn_close: bool,
+}
+
+/// One notification hook: a command that reads the notice as JSON and may answer.
+#[derive(Clone, Debug, PartialEq)]
+struct NoteHook {
+    id: String,
+    command: String,
+    timeout: Duration,
+}
+
+/// Read the settings file's text. Missing or broken text gives the defaults.
+fn read_note_settings(text: &str) -> NoteSettings {
+    let all: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let notes = &all["notifications"];
+    let words = |value: &serde_json::Value, default: &str| {
+        value.as_str().unwrap_or(default).to_string()
+    };
+    let on = |value: &serde_json::Value| value.as_bool().unwrap_or(true);
+
+    let hooks = notes["hooks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let hooks = hooks
+        .iter()
+        .filter(|hook| on(&hook["enabled"]))
+        .map(|hook| NoteHook {
+            id: words(&hook["id"], "hook"),
+            command: words(&hook["command"], ""),
+            timeout: Duration::from_secs_f64(hook["timeoutSeconds"].as_f64().unwrap_or(10.)),
+        })
+        .filter(|hook| !hook.command.is_empty())
+        .collect();
+
+    NoteSettings {
+        command: words(&notes["command"], ""),
+        sound: words(&notes["sound"], "default"),
+        sound_file: words(&notes["customSoundFilePath"], ""),
+        idle_reminder: on(&notes["agentIdleReminder"]),
+        hooks,
+        warn_close: on(&all["app"]["warnBeforeClosingAgentSession"]),
+    }
+}
+
+fn note_settings() -> NoteSettings {
+    read_note_settings(&std::fs::read_to_string(settings_file()).unwrap_or_default())
+}
+
+/// Change one setting in the file and keep the rest. A file that isn't JSON (one written
+/// by hand with a mistake) is left alone rather than replaced.
+fn save_setting(
+    file: &Path,
+    section: &str,
+    key: &str,
+    value: serde_json::Value,
+) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let mut all: serde_json::Value = if text.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(&text).map_err(std::io::Error::other)?
+    };
+    if !all.is_object() {
+        return Err(std::io::Error::other("settings.json does not hold an object"));
+    }
+
+    if !all[section].is_object() {
+        all[section] = serde_json::json!({});
+    }
+    all[section][key] = value;
+
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(file, serde_json::to_string_pretty(&all).map_err(std::io::Error::other)?)
+}
+
+/// Which agent a notice is about and why, as cmux tells hooks and the command:
+/// turn-complete, needs-permission, idle-reminder, or error.
+#[derive(Clone, Debug, PartialEq)]
+struct AgentNews {
+    kind: String,
+    category: &'static str,
+}
+
+/// What a notice does. cmux's names, except the taskbar flash, which has no cmux twin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Effects {
+    /// A line in the panel and new words on the sidebar row.
+    record: bool,
+    mark_unread: bool,
+    /// A Windows toast.
+    desktop: bool,
+    sound: bool,
+    command: bool,
+    taskbar_flash: bool,
+}
+
+/// cmux's defaults: every notice is recorded. One he isn't looking at is unread, plays
+/// the sound and runs the command. While the window is in the background it also pops a
+/// toast and flashes the taskbar button.
+fn effects_for(unread: bool, window_active: bool, settings: &NoteSettings) -> Effects {
+    let away = unread && !window_active;
+    Effects {
+        record: true,
+        mark_unread: unread,
+        desktop: away,
+        sound: unread && settings.sound != "none",
+        command: unread && !settings.command.is_empty(),
+        taskbar_flash: away,
+    }
+}
+
+/// One notice on its way: what it says, what it does, and the hooks that failed on it.
+#[derive(Clone, Debug)]
+struct Delivery {
+    chat: u64,
+    title: String,
+    body: String,
+    agent: Option<AgentNews>,
+    effects: Effects,
+    settings: NoteSettings,
+    failed: Vec<String>,
+}
+
+/// The settings the notification command gets, AIConsole's names for cmux's
+/// CMUX_NOTIFICATION_* ones. The agent's are set only for an agent's notice.
+fn note_vars(delivery: &Delivery) -> Vec<(&'static str, String)> {
+    let mut vars = vec![
+        ("AICONSOLE_NOTIFICATION_TITLE", delivery.title.clone()),
+        ("AICONSOLE_NOTIFICATION_BODY", delivery.body.clone()),
+        ("AICONSOLE_NOTIFICATION_CHAT", delivery.chat.to_string()),
+    ];
+    if let Some(agent) = &delivery.agent {
+        vars.push(("AICONSOLE_NOTIFICATION_AGENT_KIND", agent.kind.clone()));
+        vars.push(("AICONSOLE_NOTIFICATION_AGENT_CATEGORY", agent.category.to_string()));
+    }
+    vars
+}
+
+/// What each hook reads on stdin, in cmux's shape (version 1). Ids are AIConsole's.
+fn hook_envelope(
+    delivery: &Delivery,
+    place: (u64, &Path),
+    app_focused: bool,
+    looking: bool,
+) -> serde_json::Value {
+    let (workspace, folder) = place;
+    let effects = delivery.effects;
+    let mut envelope = serde_json::json!({
+        "version": 1,
+        "notification": {
+            "workspaceId": workspace.to_string(),
+            "surfaceId": delivery.chat.to_string(),
+            "title": delivery.title,
+            "subtitle": "",
+            "body": delivery.body,
+        },
+        "context": {
+            "cwd": folder.display().to_string(),
+            "configPath": settings_file().display().to_string(),
+            "hookId": "",
+            "appFocused": app_focused,
+            "focusedPanel": looking,
+        },
+        "effects": {
+            "record": effects.record,
+            "markUnread": effects.mark_unread,
+            "desktop": effects.desktop,
+            "sound": effects.sound,
+            "command": effects.command,
+            "taskbarFlash": effects.taskbar_flash,
+        },
+    });
+    if let Some(agent) = &delivery.agent {
+        envelope["agent"] = serde_json::json!({ "kind": agent.kind, "category": agent.category });
+    }
+    envelope
+}
+
+/// Take a hook's answer into the envelope. Nothing printed changes nothing. An answer
+/// changes the effects and text it names; the agent and context stay as they were.
+/// False when the answer isn't a JSON object, so the hook counts as failed.
+fn take_hook_answer(envelope: &mut serde_json::Value, answer: &str) -> bool {
+    if answer.trim().is_empty() {
+        return true;
+    }
+    let Ok(serde_json::Value::Object(answer)) = serde_json::from_str(answer) else {
+        return false;
+    };
+
+    for (section, keep) in [("effects", true), ("notification", false)] {
+        let Some(changes) = answer.get(section).and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for (key, value) in changes {
+            let fits = if keep { value.is_boolean() } else { value.is_string() };
+            if fits && envelope[section].get(key).is_some() {
+                envelope[section][key] = value.clone();
+            }
+        }
+    }
+    true
+}
+
+/// The notice as the hooks left it.
+fn from_envelope(mut delivery: Delivery, envelope: &serde_json::Value) -> Delivery {
+    let text = |key: &str| envelope["notification"][key].as_str().unwrap_or_default().to_string();
+    let effect = |key: &str| envelope["effects"][key].as_bool().unwrap_or(false);
+
+    delivery.title = text("title");
+    delivery.body = text("body");
+    delivery.effects = Effects {
+        record: effect("record"),
+        mark_unread: effect("markUnread"),
+        desktop: effect("desktop"),
+        sound: effect("sound"),
+        command: effect("command"),
+        taskbar_flash: effect("taskbarFlash"),
+    };
+    delivery
+}
+
+/// Run the hooks in order, each reading the notice as the one before left it. A hook that
+/// fails, runs too long or answers with something other than JSON is skipped and named
+/// in `failed`, and the notice goes on as it was, as cmux does.
+fn run_note_hooks(delivery: Delivery, mut envelope: serde_json::Value) -> Delivery {
+    let mut failed = Vec::new();
+
+    for hook in &delivery.settings.hooks {
+        envelope["context"]["hookId"] = serde_json::json!(hook.id);
+        let answer = run_quietly(&hook.command, &envelope.to_string(), hook.timeout);
+        let taken = answer.is_some_and(|answer| take_hook_answer(&mut envelope, &answer));
+        if !taken {
+            failed.push(hook.id.clone());
+        }
+    }
+
+    let mut delivery = from_envelope(delivery, &envelope);
+    delivery.failed = failed;
+    delivery
+}
+
+/// A command line run by cmd with no window: the person's notification command and
+/// hooks. cmux runs these with sh; this is the Windows shell.
+fn quiet_command(command: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut program = std::process::Command::new("cmd.exe");
+    program.args(["/d", "/c"]).raw_arg(command).creation_flags(CREATE_NO_WINDOW);
+    program
+}
+
+/// Run a hook: `input` on its stdin, and its stdout back when it ends well in time.
+/// One that runs too long is ended.
+fn run_quietly(command: &str, input: &str, timeout: Duration) -> Option<String> {
+    use std::process::Stdio;
+
+    let mut child = quiet_command(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    // Writing and reading on their own threads, so a hook that never reads its stdin or
+    // never ends can't hold this one.
+    let mut stdin = child.stdin.take()?;
+    let input = input.to_string();
+    std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let mut stdout = child.stdout.take()?;
+    let (sent, said) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        let _ = sent.send(text);
+    });
+
+    let end = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return said.recv_timeout(Duration::from_secs(1)).ok();
+            }
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if Instant::now() >= end => {
+                let _ = child.kill();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// The notification command, with the notice in its settings. Nothing waits for it.
+fn run_note_command(delivery: &Delivery) {
+    use std::process::Stdio;
+
+    let mut command = quiet_command(&delivery.settings.command);
+    command.envs(note_vars(delivery));
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+
+    if let Ok(mut child) = command.spawn() {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
+/// Test runs on a hidden desktop set AICONSOLE_NO_TOASTS: a sound or a taskbar change
+/// would still reach the real screen. Then the effect is only written to stderr.
+fn held_back(effect: &str) -> bool {
+    let quiet = std::env::var_os("AICONSOLE_NO_TOASTS").is_some();
+    if quiet {
+        eprintln!("aiconsole: held back {effect} (AICONSOLE_NO_TOASTS)");
+    }
+    quiet
+}
+
+/// Windows' notification sound, or the person's own sound file.
+fn play_sound(settings: &NoteSettings) {
+    use windows::Win32::Media::Audio::{
+        PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_NODEFAULT,
+    };
+
+    let custom = settings.sound == "custom_file" && !settings.sound_file.is_empty();
+    if settings.sound == "none" || held_back(&format!("sound {}", settings.sound)) {
+        return;
+    }
+
+    let (name, kind) = if custom {
+        (HSTRING::from(settings.sound_file.as_str()), SND_FILENAME)
+    } else {
+        (HSTRING::from("Notification.Default"), SND_ALIAS)
+    };
+    unsafe {
+        let _ = PlaySoundW(&name, None, kind | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
+/// The window's handle, which the taskbar calls take. 0 when gpui gives none.
+fn window_hwnd(window: &Window) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+        _ => 0,
+    }
+}
+
+/// Flash the taskbar button until the window comes to the front.
+fn flash_taskbar(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx,
+    };
+
+    if hwnd == 0 || held_back("taskbar flash") {
+        return;
+    }
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd: HWND(hwnd as *mut std::ffi::c_void),
+        dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+        uCount: 0,
+        dwTimeout: 0,
+    };
+    unsafe {
+        let _ = FlashWindowEx(&info);
+    }
+}
+
+/// Show the unread total on the taskbar button: a blue dot over the app's icon, with the
+/// count as its text for screen readers. Zero takes the dot away.
+fn show_taskbar_badge(hwnd: isize, unread: u32) {
+    if hwnd == 0 || held_back(&format!("taskbar badge {unread}")) {
+        return;
+    }
+    let _ = set_overlay(hwnd, unread);
+}
+
+fn set_overlay(hwnd: isize, unread: u32) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+
+    let hwnd = HWND(hwnd as *mut std::ffi::c_void);
+    let taskbar: ITaskbarList3 =
+        unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)? };
+    unsafe { taskbar.HrInit()? };
+
+    if unread == 0 {
+        return unsafe { taskbar.SetOverlayIcon(hwnd, HICON::default(), &HSTRING::new()) };
+    }
+    let icon = dot_icon()?;
+    let text = HSTRING::from(format!("{unread} unread"));
+    let shown = unsafe { taskbar.SetOverlayIcon(hwnd, icon, &text) };
+    unsafe {
+        let _ = DestroyIcon(icon);
+    }
+    shown
+}
+
+/// The overlay's picture: a 16 by 16 blue dot (cmux's unread blue) on a clear ground,
+/// one 0xAARRGGBB value per pixel, row by row.
+fn dot_pixels() -> Vec<u32> {
+    let blue = 0xff00_0000 | RING;
+    (0..256)
+        .map(|at| {
+            let (x, y) = ((at % 16) as f32 - 7.5, (at / 16) as f32 - 7.5);
+            if x * x + y * y <= 7.5 * 7.5 { blue } else { 0 }
+        })
+        .collect()
+}
+
+fn dot_icon() -> windows::core::Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+
+    let pixels = dot_pixels();
+    let mask = [0u8; 16 * 16 / 8];
+    unsafe {
+        let color = CreateBitmap(16, 16, 1, 32, Some(pixels.as_ptr().cast()));
+        let mask = CreateBitmap(16, 16, 1, 1, Some(mask.as_ptr().cast()));
+        let info = ICONINFO {
+            fIcon: true.into(),
+            hbmMask: mask,
+            hbmColor: color,
+            ..Default::default()
+        };
+        let icon = CreateIconIndirect(&info);
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        icon
+    }
+}
+
+/// The notification extras' state in the window.
+struct Alerts {
+    /// The window's handle, for the taskbar.
+    hwnd: isize,
+    /// The unread total the taskbar button shows now.
+    badge: u32,
+    /// The chat where he last sent an agent a message, for Ctrl+Shift+J.
+    last_prompt: Option<u64>,
+    /// A pane he marked unread while looking at it: it stays unread until he looks away.
+    kept_unread: Option<u64>,
+    /// The pane whose close waits for his answer, because its agent is mid-turn.
+    closing: Option<u64>,
+    /// Notices back from their hooks.
+    delivered: Sender<Delivery>,
+}
+
+impl Alerts {
+    fn new(window: &Window) -> (Self, Receiver<Delivery>) {
+        let (delivered, deliveries) = async_channel::unbounded();
+        let alerts = Self {
+            hwnd: window_hwnd(window),
+            badge: 0,
+            last_prompt: None,
+            kept_unread: None,
+            closing: None,
+            delivered,
+        };
+        (alerts, deliveries)
+    }
+}
+
+/// cmux warns before closing a pane whose agent is in the middle of a turn.
+fn mid_turn(status: Status) -> bool {
+    matches!(status, Status::Working | Status::NeedsYou)
+}
+
+impl AiConsole {
+    /// Notices whose hooks ran off the window thread come back here.
+    fn hear_deliveries(
+        &mut self,
+        deliveries: Receiver<Delivery>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(delivery) = deliveries.recv().await {
+                let _ = this.update_in(cx, |console, _, cx| {
+                    console.apply(delivery);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// A notice for a chat: work out its effects, let the hooks change them, then apply
+    /// them. Hooks can take seconds, so with any set they run off the window thread.
+    fn deliver(&mut self, chat: u64, title: String, body: String, agent: Option<AgentNews>) {
+        let settings = note_settings();
+        let looking = self.focused == Some(chat);
+        let unread = is_unread(looking, self.window_active);
+        let effects = effects_for(unread, self.window_active, &settings);
+        let hooked = !settings.hooks.is_empty();
+        let failed = Vec::new();
+        let delivery = Delivery { chat, title, body, agent, effects, settings, failed };
+
+        if !hooked {
+            self.apply(delivery);
+            return;
+        }
+
+        let workspace = self.workspaces.iter().find(|w| w.panes().contains(&chat));
+        let live = self.chats.iter().find(|live| live.id == chat);
+        let (Some(workspace), Some(live)) = (workspace, live) else {
+            return;
+        };
+        let place = (workspace.id, live.info.folder.as_path());
+        let envelope = hook_envelope(&delivery, place, self.window_active, looking);
+
+        let back = self.alerts.delivered.clone();
+        std::thread::spawn(move || {
+            let delivery = run_note_hooks(delivery, envelope);
+            let _ = back.send_blocking(delivery);
+        });
+    }
+
+    /// Do what a notice says (see Effects).
+    fn apply(&mut self, delivery: Delivery) {
+        let Some(live) = self.chats.iter_mut().find(|live| live.id == delivery.chat) else {
+            return;
+        };
+        let (title, body) = (&delivery.title, &delivery.body);
+
+        // cmux tells him in the panel when one of his hooks failed.
+        for hook in &delivery.failed {
+            let note = Note {
+                chat: delivery.chat,
+                chat_name: live.name.clone(),
+                title: format!("Notification hook {hook} failed").into(),
+                body: SharedString::default(),
+                at: Instant::now(),
+            };
+            keep_note(&mut self.notes, note);
+        }
+
+        let effects = delivery.effects;
+        if effects.record {
+            let said = if body.is_empty() { title } else { body };
+            if !said.is_empty() {
+                live.last = short(said).into();
+            }
+            let note = Note {
+                chat: delivery.chat,
+                chat_name: live.name.clone(),
+                title: title.clone().into(),
+                body: body.clone().into(),
+                at: Instant::now(),
+            };
+            keep_note(&mut self.notes, note);
+        }
+
+        if effects.mark_unread {
+            live.unread += 1;
+        }
+        if effects.desktop {
+            let title = if title.is_empty() { live.name.to_string() } else { title.clone() };
+            live.toast = show_toast(&title, body, delivery.chat, self.clicked.clone()).ok();
+        }
+        if effects.taskbar_flash {
+            flash_taskbar(self.alerts.hwnd);
+        }
+        if effects.sound {
+            play_sound(&delivery.settings);
+        }
+        if effects.command && !delivery.settings.command.is_empty() {
+            run_note_command(&delivery);
+        }
+    }
+
+    /// Claude's idle reminder: the chat finished a while ago and he hasn't typed since.
+    fn idle_reminder(&mut self, chat: u64, json: &str) {
+        let Some(live) = self.chats.iter().find(|live| live.id == chat) else {
+            return;
+        };
+        let finished = matches!(live.status, Status::Done | Status::Idle);
+        if !finished || !note_settings().idle_reminder {
+            return;
+        }
+
+        let title = format!("{} is waiting for you", live.name);
+        let news = serde_json::from_str::<serde_json::Value>(json).unwrap_or_default();
+        let body = news["message"].as_str().map_or_else(|| live.last.to_string(), String::from);
+        let agent = AgentNews { kind: hook_agent(json), category: "idle-reminder" };
+        self.deliver(chat, title, body, Some(agent));
+    }
+
+    /// Each draw: the pane with the keys in a window in front is being looked at, so its
+    /// notices are read, unless he marked it unread himself and hasn't looked away since.
+    /// The taskbar button's count follows.
+    fn look_at_focused(&mut self) {
+        let focused = self.focused;
+        self.alerts.kept_unread = self.alerts.kept_unread.filter(|&kept| Some(kept) == focused);
+
+        if self.window_active
+            && let Some(id) = focused
+            && self.alerts.kept_unread != Some(id)
+        {
+            self.mark_read(id);
+        }
+
+        let total: u32 = self.chats.iter().map(|chat| chat.unread).sum();
+        if total != self.alerts.badge {
+            self.alerts.badge = total;
+            show_taskbar_badge(self.alerts.hwnd, total);
+        }
+    }
+
+    /// The panel's "Mark all read": every pane's notices are read, and stay listed.
+    fn mark_all_read(&mut self) {
+        let ids: Vec<u64> = self.chats.iter().map(|chat| chat.id).collect();
+        for id in ids {
+            self.mark_read(id);
+        }
+        self.alerts.kept_unread = None;
+    }
+
+    /// Ctrl+Alt+Shift+U or the ○ sign: a read pane becomes unread, an unread one read.
+    fn toggle_unread(&mut self, chat: u64) {
+        let Some(live) = self.chats.iter_mut().find(|live| live.id == chat) else {
+            return;
+        };
+        if live.unread > 0 {
+            self.alerts.kept_unread = None;
+            self.mark_read(chat);
+            return;
+        }
+        live.unread = 1;
+        if self.focused == Some(chat) {
+            self.alerts.kept_unread = Some(chat);
+        }
+    }
+
+    /// Ctrl+Shift+J: back to the chat where he last sent an agent a message.
+    fn jump_to_last_prompt(&mut self) {
+        let alive = |id: &u64| self.chats.iter().any(|chat| chat.id == *id);
+        if let Some(id) = self.alerts.last_prompt.filter(alive) {
+            self.focus_chat(id);
+        }
+    }
+
+    /// Ctrl+Shift+Up or Down in the pane with the keys.
+    fn jump_to_prompt(&mut self, up: bool) {
+        let focused = self.focused;
+        if let Some(chat) = self.chats.iter_mut().find(|chat| Some(chat.id) == focused) {
+            chat.jump_to_prompt(up);
+        }
+    }
+
+    /// The × or Ctrl+Shift+W: a pane whose agent is mid-turn asks first, inside the
+    /// app (cmux's app.warnBeforeClosingAgentSession). Any other closes at once.
+    fn ask_to_close(&mut self, id: u64, cx: &mut Context<Self>) {
+        let busy = self.chats.iter().any(|chat| chat.id == id && mid_turn(chat.status));
+        if busy && note_settings().warn_close {
+            self.focus_chat(id);
+            self.alerts.closing = Some(id);
+            return;
+        }
+        self.close_chat(id, cx);
+    }
+
+    /// While a close waits for his answer: Enter closes, Escape keeps the pane. Other keys
+    /// do nothing, so a stray key can't reach the agent.
+    fn closing_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        let Some(id) = self.alerts.closing else {
+            return;
+        };
+        match keystroke.key.as_str() {
+            "enter" => {
+                self.alerts.closing = None;
+                self.close_chat(id, cx);
+            }
+            "escape" => self.alerts.closing = None,
+            _ => {}
+        }
+    }
+
+    /// The question over a pane whose close waits for his answer.
+    fn close_prompt(&self, id: u64, cx: &mut Context<Self>) -> Option<Div> {
+        if self.alerts.closing != Some(id) {
+            return None;
+        }
+        let name = self.chats.iter().find(|chat| chat.id == id).map(|chat| chat.name.clone());
+
+        let close = button(("close-anyway", id as usize), "Close (Enter)")
+            .text_color(rgb(CLOSE_HOVER))
+            .on_click(cx.listener(move |console, _, window, cx| {
+                console.alerts.closing = None;
+                console.close_chat(id, cx);
+                window.focus(&console.focus);
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        let keep = button(("keep-open", id as usize), "Keep it (Esc)").on_click(cx.listener(
+            |console, _, window, cx| {
+                console.alerts.closing = None;
+                window.focus(&console.focus);
+                cx.stop_propagation();
+                cx.notify();
+            },
+        ));
+
+        let question = format!("{} is still working. Close it anyway?", name.unwrap_or_default());
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0xf5c542))
+            .bg(rgb(0x161b22))
+            .text_color(rgb(TEXT))
+            .child(question)
+            .child(div().flex().gap_2().child(close).child(keep));
+
+        let shade = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::Hsla::from(rgb(BACKGROUND)).opacity(0.85))
+            .child(card);
+        Some(shade)
+    }
+
+    /// The signs a pane's top line gets from here: ○ or ● to mark it unread or read, and
+    /// ⇡ ⇣ to jump between prompts once its shell marks them.
+    fn alert_signs(&self, chat: &LiveChat, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let id = chat.id;
+        let unread_sign = if chat.unread > 0 { "●" } else { "○" };
+        let toggle = icon(("toggle-unread", id as usize), unread_sign, RING).on_click(
+            cx.listener(move |console, _, window, cx| {
+                console.toggle_unread(id);
+                window.focus(&console.focus);
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        );
+        let mut signs = vec![toggle];
+        if !chat.marks_prompts {
+            return signs;
+        }
+
+        for (sign, up) in [("⇡", true), ("⇣", false)] {
+            let jump = icon((sign, id as usize), sign, TEXT).on_click(cx.listener(
+                move |console, _, window, cx| {
+                    console.focus_chat(id);
+                    console.jump_to_prompt(up);
+                    window.focus(&console.focus);
+                    cx.stop_propagation();
+                    cx.notify();
+                },
+            ));
+            signs.push(jump);
+        }
+        signs
+    }
+
+    /// The panel's second row: mark all read, the sound on or off, and the last prompt.
+    fn panel_tools(&self, cx: &mut Context<Self>) -> Div {
+        let read_all = button("notes-read-all", "Mark all read").on_click(cx.listener(
+            |console, _, _, cx| {
+                console.mark_all_read();
+                cx.stop_propagation();
+                cx.notify();
+            },
+        ));
+
+        let sound_on = note_settings().sound != "none";
+        let sound_label = if sound_on { "Sound: on" } else { "Sound: off" };
+        let sound = button("notes-sound", sound_label).on_click(cx.listener(
+            move |console, _, _, cx| {
+                let next = if sound_on { "none" } else { "default" };
+                let saved = save_setting(&settings_file(), "notifications", "sound", next.into());
+                if let Err(err) = saved {
+                    console.problem = Some(format!("Could not save settings.json: {err}").into());
+                }
+                cx.stop_propagation();
+                cx.notify();
+            },
+        ));
+
+        let last = button("notes-last-prompt", "Last prompt").on_click(cx.listener(
+            |console, _, window, cx| {
+                console.jump_to_last_prompt();
+                console.notes_open = false;
+                window.focus(&console.focus);
+                cx.stop_propagation();
+                cx.notify();
+            },
+        ));
+
+        div().flex().gap_2().text_sm().child(read_all).child(sound).child(last)
+    }
+}
+
+// 11c. Program status (OSC 7501)
+//
+// cmux reads the Program Status Protocol: a program prints `ESC ] 7501;state=working:
+// msg=<base64> ESC \` and its pane's sidebar row shows it. Records are kept per pane by
+// id; the row shows the most urgent. Working and blocked ones go when a new prompt starts
+// or the program ends; done and error ones go when he looks at the pane.
+
+/// One program's report.
+#[derive(Clone, Debug, PartialEq)]
+struct Program {
+    /// Empty is the pane's root record; "build/test" sits under "build".
+    id: String,
+    /// idle, working, done, blocked or error.
+    state: String,
+    app: String,
+    title: String,
+    msg: String,
+    progress: Option<u8>,
+}
+
+impl Program {
+    /// Done and error outlast a new prompt and the program's end.
+    fn lasts(&self) -> bool {
+        matches!(self.state.as_str(), "done" | "error")
+    }
+}
+
+/// A pane keeps at most this many records (the protocol asks for at least 64); the one
+/// updated longest ago goes first.
+const PROGRAMS_KEPT: usize = 64;
+
+/// Read a report's text (what follows "7501;"). None when it breaks the protocol's rules:
+/// no known state, a bad id, base64 that doesn't decode, or control characters.
+fn read_report(report: &str) -> Option<Program> {
+    if report.len() > 4096 {
+        return None;
+    }
+
+    let mut program = Program {
+        id: String::new(),
+        state: String::new(),
+        app: String::new(),
+        title: String::new(),
+        msg: String::new(),
+        progress: None,
+    };
+    for pair in report.split(':') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "state" => program.state = value.to_string(),
+            "id" => program.id = value.to_string(),
+            "app" => program.app = value.chars().take(32).collect(),
+            "title" => program.title = base64_text(value)?,
+            "msg" => program.msg = base64_text(value)?,
+            "progress" => program.progress = value.parse().ok().filter(|&n| n <= 100),
+            _ => {}
+        }
+    }
+
+    let states = ["idle", "working", "done", "blocked", "error", "clear"];
+    let good_id = program.id.split('/').all(|part| {
+        let fits = |c: char| c.is_ascii_alphanumeric() || "_.+-".contains(c);
+        (1..=32).contains(&part.len()) && part.chars().all(fits)
+    });
+    let id_ok = program.id.is_empty() || good_id;
+    (states.contains(&program.state.as_str()) && id_ok).then_some(program)
+}
+
+/// Standard base64 (padding optional) holding UTF-8 text with no control characters.
+fn base64_text(text: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    let (mut bits, mut count) = (0u32, 0);
+
+    for c in text.trim_end_matches('=').bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.chars().any(char::is_control)).then_some(text)
+}
+
+/// Take a report into a pane's records. It replaces the record with its id. `clear`
+/// takes away that record and every one under it; with no id, all of them.
+fn take_report(programs: &mut Vec<Program>, report: &str) {
+    let Some(program) = read_report(report) else {
+        return;
+    };
+    let under = |id: &str| {
+        program.id.is_empty() || id == program.id || id.starts_with(&format!("{}/", program.id))
+    };
+
+    if program.state == "clear" {
+        programs.retain(|kept| !under(&kept.id));
+        return;
+    }
+    programs.retain(|kept| kept.id != program.id);
+    programs.push(program);
+    if programs.len() > PROGRAMS_KEPT {
+        programs.remove(0);
+    }
+}
+
+/// The record the row shows, as cmux picks it: waiting on him, then an error, then work
+/// in progress, then finished work. Idle ones aren't shown. A tie goes to the newest.
+fn shown_program(programs: &[Program]) -> Option<&Program> {
+    let order = ["done", "working", "error", "blocked"];
+    let rank = |program: &&Program| order.iter().position(|state| *state == program.state);
+
+    programs.iter().filter(|program| rank(program).is_some()).max_by_key(rank)
+}
+
+/// The row's words for a record: "app: msg" (the app comes from the nearest record above
+/// it when it names none), or its title, or its state, and the percent while it works.
+fn program_text(programs: &[Program], shown: &Program) -> String {
+    let mut app = shown.app.clone();
+    let mut id = shown.id.as_str();
+    while app.is_empty() && !id.is_empty() {
+        id = id.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let parent = programs.iter().find(|program| program.id == id);
+        app = parent.map(|parent| parent.app.clone()).unwrap_or_default();
+    }
+
+    let label = match shown.state.as_str() {
+        "blocked" => "Needs you",
+        "error" => "Error",
+        "working" => "Working",
+        _ => "Done",
+    };
+    let what = [&shown.msg, &shown.title].into_iter().find(|text| !text.is_empty());
+    let mut text = what.map_or(label.to_string(), |what| short(what));
+    if let Some(percent) = shown.progress.filter(|_| shown.state != "done") {
+        text = format!("{text} {percent}%");
+    }
+
+    if app.is_empty() { text } else { format!("{app}: {text}") }
+}
+
+/// The sidebar row's line for the pane's programs, in the state's color.
+fn program_line(programs: &[Program]) -> Option<Div> {
+    let shown = shown_program(programs)?;
+    let color = match shown.state.as_str() {
+        "blocked" => Status::NeedsYou.color(),
+        "error" => Status::Error.color(),
+        "working" => Status::Working.color(),
+        _ => Status::Done.color(),
+    };
+
+    let line = div()
+        .text_xs()
+        .text_color(rgb(color))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .child(program_text(programs, shown));
+    Some(line)
+}
+
+impl LiveChat {
+    /// Take what the scan saw besides notices: prompt marks end the running records, and
+    /// reports update them. A program that asks whether the terminal knows OSC 7501 gets
+    /// the protocol's yes.
+    fn take_marks(&mut self) {
+        for mark in std::mem::take(&mut self.osc.marks) {
+            match mark {
+                Mark::Prompt => {
+                    self.marks_prompts = true;
+                    self.programs.retain(Program::lasts);
+                }
+                Mark::Program(report) if report == "?" => {
+                    let _ = self.hidden.writer.write_all(b"\x1b]7501;?\x1b\\");
+                }
+                Mark::Program(report) => take_report(&mut self.programs, &report),
+            }
+        }
+    }
+}
+
 // 12. Start up
 
 fn main() {
@@ -3816,11 +5052,21 @@ fn main() {
     // `notify` with flags is the command line's own (see 14); without, it is a hook.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flags = args.iter().any(|arg| arg.starts_with("--"));
+
+    // The app linked in as tmux.exe, for Claude's agent teams (see 15).
+    if agents::is_tmux() {
+        std::process::exit(agents::tmux_main(&args));
+    }
     match args.first().map(String::as_str) {
         Some("notify") if !flags => {
             notify(args.last().filter(|_| args.len() > 1).cloned());
             return;
         }
+        Some("agent-hook") => {
+            agents::agent_hook(&args);
+            return;
+        }
+        Some("hooks") => std::process::exit(agents::hooks_command(&args)),
         Some(word) if cli::is_command(word) => std::process::exit(cli::run(&args)),
         _ => {}
     }
@@ -4453,7 +5699,9 @@ mod tests {
         assert_eq!(read_hook(codex), Some((Status::Done, Some("All set".into()))));
 
         assert_eq!(read_hook("not json"), None);
-        assert_eq!(read_hook(r#"{"hook_event_name":"SessionStart"}"#), None);
+        let started = r#"{"hook_event_name":"SessionStart"}"#;
+        assert_eq!(read_hook(started), Some((Status::Ready, None)));
+        assert_eq!(read_hook(r#"{"hook_event_name":"WorktreeCreate"}"#), None);
     }
 
     #[test]
@@ -4483,7 +5731,20 @@ mod tests {
 
         let text = std::fs::read_to_string(&file).unwrap();
         let settings: serde_json::Value = serde_json::from_str(&text).unwrap();
-        for event in ["UserPromptSubmit", "PermissionRequest", "Notification", "Stop"] {
+        let events = [
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "PermissionRequest",
+            "Notification",
+            "Stop",
+            "StopFailure",
+            "SessionStart",
+            "SessionEnd",
+            "Interrupt",
+        ];
+        for event in events {
             let hook = &settings["hooks"][event][0]["hooks"][0];
             assert_eq!(hook["command"], "\"C:/Apps/aiconsole.exe\" notify", "{event}");
             assert_eq!(hook["async"], true, "{event}");
@@ -5033,5 +6294,442 @@ mod tests {
 
         let found = ports_of(std::process::id(), &process_pairs(), &listening_ports());
         assert!(found.contains(&port), "{port} not in {found:?}");
+    }
+
+    // 13b. Agent hooks, notification extras and program status
+
+    #[test]
+    fn more_claude_hooks_are_read() {
+        // Tool hooks mean the turn is running (shapes from Claude's hooks reference).
+        let tool = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"t1"}"#;
+        assert_eq!(read_hook(tool), Some((Status::Working, None)));
+        let done = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash"}"#;
+        assert_eq!(read_hook(done), Some((Status::Working, None)));
+
+        // A turn that ends on an API error is an error, with the error's text.
+        let failed = r#"{"hook_event_name":"StopFailure","error":"rate_limit",
+            "last_assistant_message":"API Error: Rate limit reached"}"#;
+        let said = Some("API Error: Rate limit reached".into());
+        assert_eq!(read_hook(failed), Some((Status::Error, said)));
+        let bare = r#"{"hook_event_name":"StopFailure","error":"server_error"}"#;
+        assert_eq!(read_hook(bare), Some((Status::Error, Some("server_error".into()))));
+
+        // A session starting or ending leaves the chat ready, except after a compaction.
+        let start = r#"{"hook_event_name":"SessionStart","source":"startup"}"#;
+        assert_eq!(read_hook(start), Some((Status::Ready, None)));
+        let compact = r#"{"hook_event_name":"SessionStart","source":"compact"}"#;
+        assert_eq!(read_hook(compact), None);
+        let end = r#"{"hook_event_name":"SessionEnd","reason":"prompt_input_exit"}"#;
+        assert_eq!(read_hook(end), Some((Status::Ready, None)));
+        let stopped = r#"{"hook_event_name":"Interrupt","source":"user"}"#;
+        assert_eq!(read_hook(stopped), Some((Status::Ready, None)));
+
+        // Notices that tell him something but don't ask him anything change nothing.
+        for kind in ["agent_completed", "auth_success", "plugin_notification"] {
+            let told = format!(r#"{{"hook_event_name":"Notification","notification_type":"{kind}",
+                "message":"x"}}"#);
+            assert_eq!(read_hook(&told), None, "{kind}");
+        }
+        let teammate = r#"{"hook_event_name":"Notification",
+            "notification_type":"agent_needs_input","message":"researcher has a question"}"#;
+        let asked = Some("researcher has a question".into());
+        assert_eq!(read_hook(teammate), Some((Status::NeedsYou, asked)));
+
+        // Background tasks still running keep the turn going (cmux's "pending").
+        let pending = r#"{"hook_event_name":"Stop","last_assistant_message":"Started it",
+            "background_tasks":[{"id":"b1","type":"shell","status":"running"}]}"#;
+        assert_eq!(read_hook(pending), Some((Status::Working, Some("Started it".into()))));
+        let none_left = r#"{"hook_event_name":"Stop","background_tasks":[]}"#;
+        assert_eq!(read_hook(none_left), Some((Status::Done, None)));
+    }
+
+    #[test]
+    fn subagent_news_is_quiet() {
+        // A subagent ending, or any hook from inside one (it has an agent_id), changes
+        // nothing: its turn ends inside the main one.
+        let ended = r#"{"hook_event_name":"SubagentStop","agent_id":"a1","agent_type":"Explore",
+            "last_assistant_message":"found it"}"#;
+        assert_eq!(read_hook(ended), None);
+        let inside = r#"{"hook_event_name":"Stop","agent_id":"a1","last_assistant_message":"x"}"#;
+        assert_eq!(read_hook(inside), None);
+        let tool = r#"{"hook_event_name":"PreToolUse","agent_id":"a1","tool_name":"Read"}"#;
+        assert_eq!(read_hook(tool), None);
+        let idle = r#"{"hook_event_name":"TeammateIdle","teammate_name":"researcher"}"#;
+        assert_eq!(read_hook(idle), None);
+
+        // Its question for him still counts.
+        let ask = r#"{"hook_event_name":"PermissionRequest","agent_id":"a1","tool_name":"Bash"}"#;
+        let asked = Some("Wants to use Bash".into());
+        assert_eq!(read_hook(ask), Some((Status::NeedsYou, asked)));
+    }
+
+    #[test]
+    fn a_question_waits_for_him() {
+        let tool = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash"}"#;
+        let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"ok"}"#;
+        let prompt = r#"{"hook_event_name":"UserPromptSubmit","prompt":"go"}"#;
+
+        // A tool hook landing after the question doesn't hide it.
+        assert_eq!(hook_status(Status::NeedsYou, tool), None);
+        assert_eq!(hook_status(Status::Working, tool), Some((Status::Working, None)));
+
+        // The turn ending, or a new message, does.
+        assert_eq!(hook_status(Status::NeedsYou, stop), Some((Status::Done, Some("ok".into()))));
+        assert_eq!(hook_status(Status::NeedsYou, prompt), Some((Status::Working, None)));
+
+        // An ended program stays ended.
+        assert_eq!(hook_status(Status::Ended, stop), None);
+        assert_eq!(hook_status(Status::Ended, prompt), None);
+    }
+
+    #[test]
+    fn the_idle_reminder_and_agent_are_told_apart() {
+        let reminder = r#"{"hook_event_name":"Notification","notification_type":"idle_prompt",
+            "message":"Claude is waiting for your input"}"#;
+        assert!(is_idle_reminder(reminder));
+        let ask = r#"{"hook_event_name":"Notification","notification_type":"permission_prompt"}"#;
+        assert!(!is_idle_reminder(ask));
+        let sub = r#"{"hook_event_name":"Notification","notification_type":"idle_prompt",
+            "agent_id":"a1"}"#;
+        assert!(!is_idle_reminder(sub));
+
+        assert_eq!(hook_agent(reminder), "claude");
+        assert_eq!(hook_agent(r#"{"type":"agent-turn-complete"}"#), "codex");
+        let bridged = r#"{"hook_event_name":"Stop","agent_kind":"gemini"}"#;
+        assert_eq!(hook_agent(bridged), "gemini");
+        assert_eq!(hook_event(bridged).as_deref(), Some("Stop"));
+    }
+
+    #[test]
+    fn idle_and_error_have_their_own_look() {
+        assert_eq!(Status::Idle.label(), "Idle");
+        assert_eq!(Status::Error.label(), "Error");
+        assert_ne!(Status::Idle.color(), Status::Done.color());
+        assert_eq!(Status::Error.color(), 0xf85149);
+
+        // Only a turn in progress makes closing its pane ask first.
+        assert!(mid_turn(Status::Working));
+        assert!(mid_turn(Status::NeedsYou));
+        for status in [Status::Ready, Status::Done, Status::Idle, Status::Error, Status::Ended] {
+            assert!(!mid_turn(status), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn note_settings_use_cmux_keys() {
+        // Nothing set: cmux's defaults.
+        let plain = read_note_settings("");
+        assert_eq!(plain.command, "");
+        assert_eq!(plain.sound, "default");
+        assert!(plain.idle_reminder);
+        assert!(plain.hooks.is_empty());
+        assert!(plain.warn_close);
+        assert_eq!(read_note_settings("not json"), plain);
+
+        let text = r#"{
+            "notifications": {
+                "command": "echo hi",
+                "sound": "custom_file",
+                "customSoundFilePath": "C:/Sounds/ding.wav",
+                "agentIdleReminder": false,
+                "hooks": [
+                    {"id": "slack", "command": "post.cmd", "timeoutSeconds": 2.5},
+                    {"id": "off", "command": "x.cmd", "enabled": false},
+                    {"id": "blank", "command": ""}
+                ]
+            },
+            "app": {"warnBeforeClosingAgentSession": false}
+        }"#;
+        let set = read_note_settings(text);
+        assert_eq!(set.command, "echo hi");
+        assert_eq!(set.sound, "custom_file");
+        assert_eq!(set.sound_file, "C:/Sounds/ding.wav");
+        assert!(!set.idle_reminder);
+        assert!(!set.warn_close);
+        let slack = NoteHook {
+            id: "slack".into(),
+            command: "post.cmd".into(),
+            timeout: Duration::from_millis(2500),
+        };
+        assert_eq!(set.hooks, [slack]);
+    }
+
+    #[test]
+    fn a_saved_setting_keeps_the_rest() {
+        let folder = std::env::temp_dir().join(format!("aiconsole-set-{}", std::process::id()));
+        let file = folder.join("AIConsole").join("settings.json");
+        let _ = std::fs::remove_dir_all(&folder);
+
+        // No file yet: one is made.
+        save_setting(&file, "notifications", "sound", "none".into()).unwrap();
+        assert_eq!(read_note_settings(&std::fs::read_to_string(&file).unwrap()).sound, "none");
+
+        // Other settings stay.
+        let kept = r#"{"browser":{"home":"x"},"notifications":{"command":"echo hi"}}"#;
+        std::fs::write(&file, kept).unwrap();
+        save_setting(&file, "notifications", "sound", "default".into()).unwrap();
+        let all: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(all["browser"]["home"], "x");
+        assert_eq!(all["notifications"]["command"], "echo hi");
+        assert_eq!(all["notifications"]["sound"], "default");
+
+        // A file with a mistake in it is left alone.
+        std::fs::write(&file, "{ broken").unwrap();
+        assert!(save_setting(&file, "notifications", "sound", "none".into()).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn effects_follow_where_he_is_looking() {
+        let plain = read_note_settings("");
+        let quiet = read_note_settings(r#"{"notifications":{"sound":"none","command":"x"}}"#);
+
+        // Looking at it: only recorded.
+        let seen = effects_for(false, true, &plain);
+        assert!(seen.record);
+        assert!(!seen.mark_unread && !seen.desktop && !seen.sound && !seen.taskbar_flash);
+
+        // Another pane, window in front: unread and a sound, no toast or flash.
+        let other = effects_for(true, true, &plain);
+        assert!(other.mark_unread && other.sound);
+        assert!(!other.desktop && !other.taskbar_flash && !other.command);
+
+        // Window in the back: a toast and the taskbar button flashes.
+        let away = effects_for(true, false, &plain);
+        assert!(away.desktop && away.taskbar_flash && away.sound);
+
+        // Sound off, a command set.
+        let set = effects_for(true, false, &quiet);
+        assert!(!set.sound && set.command);
+    }
+
+    fn delivery(settings: &str) -> Delivery {
+        let settings = read_note_settings(settings);
+        Delivery {
+            chat: 7,
+            title: "repo is done".into(),
+            body: "All tests pass".into(),
+            agent: Some(AgentNews { kind: "claude".into(), category: "turn-complete" }),
+            effects: effects_for(true, false, &settings),
+            settings,
+            failed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_hook_answer_changes_only_what_it_names() {
+        let sent = delivery("");
+        let mut envelope = hook_envelope(&sent, (3, Path::new("C:/repo")), false, false);
+        assert_eq!(envelope["version"], 1);
+        assert_eq!(envelope["notification"]["surfaceId"], "7");
+        assert_eq!(envelope["notification"]["workspaceId"], "3");
+        assert_eq!(envelope["agent"]["category"], "turn-complete");
+        assert_eq!(envelope["context"]["cwd"], "C:/repo");
+
+        // Quiet, and a new title. Unknown keys and wrong types are ignored.
+        let answer = r#"{"effects":{"sound":false,"desktop":"no","bogus":true},
+            "notification":{"title":"Build green"},"agent":{"kind":"x"}}"#;
+        assert!(take_hook_answer(&mut envelope, answer));
+        let back = from_envelope(sent.clone(), &envelope);
+        assert_eq!(back.title, "Build green");
+        assert_eq!(back.body, "All tests pass");
+        assert!(!back.effects.sound);
+        assert!(back.effects.desktop);
+        assert_eq!(envelope["agent"]["kind"], "claude");
+
+        // Nothing printed changes nothing; text that isn't a JSON object is a failure.
+        assert!(take_hook_answer(&mut envelope, "  \r\n"));
+        assert!(!take_hook_answer(&mut envelope, "ok"));
+        assert!(!take_hook_answer(&mut envelope, "[1]"));
+    }
+
+    #[test]
+    fn hooks_run_in_order_and_failures_are_named() {
+        // The first reads the notice on stdin (findstr fails without it) and passes it
+        // on. The second turns the sound off. The third fails, the fourth runs too long.
+        let settings = r#"{"notifications":{"hooks":[
+            {"id":"reads","command":"findstr turn-complete"},
+            {"id":"quiet","command":"echo {\"effects\":{\"sound\":false}}"},
+            {"id":"fails","command":"exit /b 3"},
+            {"id":"slow","command":"ping -n 6 127.0.0.1 >nul","timeoutSeconds":0.5}
+        ]}}"#;
+        let sent = delivery(settings);
+        assert!(sent.effects.sound);
+        let envelope = hook_envelope(&sent, (1, Path::new("C:/repo")), false, false);
+
+        let started = Instant::now();
+        let back = run_note_hooks(sent, envelope);
+        assert_eq!(back.failed, ["fails", "slow"]);
+        assert!(!back.effects.sound);
+        assert!(back.effects.desktop);
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn the_command_gets_the_notice_in_its_settings() {
+        let out = std::env::temp_dir().join(format!("aiconsole-cmd-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let command = format!(
+            "echo %AICONSOLE_NOTIFICATION_TITLE%^|%AICONSOLE_NOTIFICATION_BODY%^|\
+             %AICONSOLE_NOTIFICATION_AGENT_KIND%^|%AICONSOLE_NOTIFICATION_AGENT_CATEGORY%>\"{}\"",
+            out.display()
+        );
+        let mut sent = delivery("");
+        sent.settings.command = command;
+        run_note_command(&sent);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut text = String::new();
+        while Instant::now() < deadline && !text.ends_with('\n') {
+            std::thread::sleep(Duration::from_millis(50));
+            text = std::fs::read_to_string(&out).unwrap_or_default();
+        }
+        assert_eq!(text.trim(), "repo is done|All tests pass|claude|turn-complete");
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn the_taskbar_dot_is_round_and_blue() {
+        let pixels = dot_pixels();
+        assert_eq!(pixels.len(), 256);
+        assert_eq!(pixels[8 * 16 + 8], 0xff00_0000 | RING);
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[255], 0);
+
+        // The icon builds from it.
+        let icon = dot_icon().unwrap();
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon).unwrap();
+        }
+    }
+
+    #[test]
+    fn os_effects_are_held_back_on_the_rig() {
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::set_var("AICONSOLE_NO_TOASTS", "1") };
+        assert!(held_back("sound default"));
+        play_sound(&read_note_settings(""));
+        flash_taskbar(1);
+        show_taskbar_badge(1, 2);
+    }
+
+    #[test]
+    fn prompt_marks_and_reports_are_caught() {
+        let mut scan = OscScan::new();
+        assert_eq!(scan.scan(b"\x1b]133;A\x07$ ls\r\n\x1b]133;B\x07"), []);
+        assert_eq!(scan.scan(b"\x1b]133;A;cl=m\x1b\\"), []);
+        assert_eq!(scan.scan(b"\x1b]7501;state=working:msg=SGk\x1b\\"), []);
+        assert_eq!(scan.scan(b"\x1b]7501;?\x07"), []);
+
+        let program = |text: &str| Mark::Program(text.into());
+        let seen = [Mark::Prompt, Mark::Prompt, program("state=working:msg=SGk"), program("?")];
+        assert_eq!(scan.marks, seen);
+
+        // Notices still come through.
+        assert_eq!(scan.scan(b"\x1b]9;Hi\x07"), [notice("", "Hi")]);
+    }
+
+    #[test]
+    fn the_shell_prompts_are_found_and_jumped_to() {
+        let size = TerminalOptions { cols: 20, rows: 4, max_scrollback: 1000 };
+        let mut terminal = Terminal::new(size).unwrap();
+        for n in 0..3 {
+            terminal.vt_write(format!("\x1b]133;A\x07PS> cmd{n}\r\n").as_bytes());
+            terminal.vt_write(b"out\r\nout\r\nout\r\n");
+        }
+        terminal.vt_write(b"\x1b]133;A\x07PS> ");
+
+        // Each prompt is four rows below the one before.
+        let prompts = prompt_rows(&terminal);
+        assert_eq!(prompts, [0, 4, 8, 12]);
+
+        // Up from the bottom goes to the last prompt above the top line; down goes on.
+        assert_eq!(prompt_target(&prompts, 12, true), Some(8));
+        assert_eq!(prompt_target(&prompts, 8, true), Some(4));
+        assert_eq!(prompt_target(&prompts, 0, true), None);
+        assert_eq!(prompt_target(&prompts, 4, false), Some(8));
+        assert_eq!(prompt_target(&prompts, 12, false), None);
+
+        // Ghostty puts the prompt's row on top.
+        terminal.scroll_viewport(ScrollViewport::Row(4));
+        assert_eq!(terminal.scrollbar().unwrap().offset, 4);
+    }
+
+    #[test]
+    fn program_reports_are_read() {
+        let text = "state=working:id=build/test:app=cargo:msg=SGkg8J+Riw:progress=40";
+        let report = read_report(text).unwrap();
+        assert_eq!(report.id, "build/test");
+        assert_eq!(report.state, "working");
+        assert_eq!(report.app, "cargo");
+        assert_eq!(report.msg, "Hi 👋");
+        assert_eq!(report.progress, Some(40));
+
+        // Padding is fine; bad base64, control characters, a bad id or state are not.
+        assert_eq!(base64_text("SGk=").as_deref(), Some("Hi"));
+        assert_eq!(base64_text("SGk").as_deref(), Some("Hi"));
+        assert_eq!(base64_text("S$k"), None);
+        assert_eq!(base64_text("Cg"), None);
+        assert_eq!(read_report("state=working:msg=S$k"), None);
+        assert_eq!(read_report("state=sleeping"), None);
+        assert_eq!(read_report("state=done:id=a//b"), None);
+        assert_eq!(read_report("msg=SGk"), None);
+        assert_eq!(read_report("state=done:progress=140").unwrap().progress, None);
+    }
+
+    #[test]
+    fn program_records_follow_the_protocol() {
+        let mut programs = Vec::new();
+        take_report(&mut programs, "state=working:id=build:app=cargo");
+        take_report(&mut programs, "state=working:id=build/test:msg=dGVzdHM:progress=50");
+        take_report(&mut programs, "state=done:id=lint:app=clippy");
+
+        // Working beats done; the child takes its app from its parent.
+        let shown = shown_program(&programs).unwrap();
+        assert_eq!(program_text(&programs, shown), "cargo: tests 50%");
+
+        // A report replaces its record; blocked beats the rest.
+        take_report(&mut programs, "state=blocked:id=build/test:msg=T0s/");
+        assert_eq!(programs.len(), 3);
+        let shown = shown_program(&programs).unwrap();
+        assert_eq!(program_text(&programs, shown), "cargo: OK?");
+
+        // Clear takes the record and its children; a new prompt keeps only finished ones.
+        take_report(&mut programs, "state=clear:id=build");
+        assert_eq!(programs.len(), 1);
+        take_report(&mut programs, "state=working:id=x");
+        programs.retain(Program::lasts);
+        assert_eq!(program_text(&programs, shown_program(&programs).unwrap()), "clippy: Done");
+
+        // Idle isn't shown, and clear with no id takes everything.
+        take_report(&mut programs, "state=idle:id=y");
+        assert_eq!(shown_program(&programs).unwrap().id, "lint");
+        take_report(&mut programs, "state=clear");
+        assert!(programs.is_empty());
+
+        // Old records go past the limit.
+        for n in 0..70 {
+            take_report(&mut programs, &format!("state=done:id=p{n}"));
+        }
+        assert_eq!(programs.len(), PROGRAMS_KEPT);
+        assert_eq!(programs[0].id, "p6");
+    }
+
+    #[test]
+    fn notification_keys_are_caught() {
+        let key = |text: &str| shortcut(&Keystroke::parse(text).unwrap());
+        assert_eq!(key("ctrl-alt-shift-u"), Some(Shortcut::ToggleUnread));
+        assert_eq!(key("ctrl-shift-j"), Some(Shortcut::LastPrompt));
+        assert_eq!(key("ctrl-shift-up"), Some(Shortcut::Prompt(true)));
+        assert_eq!(key("ctrl-shift-down"), Some(Shortcut::Prompt(false)));
+        assert_eq!(key("ctrl-j"), None);
+    }
+
+    #[test]
+    fn toasts_stay_quiet_so_the_sound_setting_holds() {
+        assert!(toast_xml("a", "b").contains("<audio silent=\"true\"/>"));
     }
 }
