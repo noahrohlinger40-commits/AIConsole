@@ -1138,11 +1138,10 @@ impl LiveChat {
             return;
         };
         let to = self.cell_at(spot, cell_w);
-        self.selection = (to != from).then(|| Selection {
-            from,
-            to,
-            text: selected_text(&self.screen, from, to),
-        });
+        let text = selected_text(&self.screen, from, to);
+
+        // Only blank cells: nothing to copy, so Ctrl+C still goes to the program.
+        self.selection = (to != from && !text.is_empty()).then_some(Selection { from, to, text });
     }
 
     /// The picked letters, but only while the screen still shows what was picked.
@@ -1190,15 +1189,25 @@ impl LiveChat {
                 let cell_w = cell_advance(window);
                 let held = event.pressed_button == Some(MouseButton::Left);
                 if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
+                    // Only a drag changes what is drawn, so only a drag redraws.
                     if held {
                         chat.drag_to(event.position, cell_w);
+                        cx.notify();
                     } else {
                         chat.pressed = None;
                     }
                 }
-                cx.notify();
             }))
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |console, _: &MouseUpEvent, _, _| {
+                    if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
+                        chat.pressed = None;
+                    }
+                }),
+            )
+            // Let go outside the screen: the drag is over there too.
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(move |console, _: &MouseUpEvent, _, _| {
                     if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
@@ -2540,6 +2549,25 @@ mod tests {
 
         chat.send_key(&Keystroke::parse("ctrl-c").unwrap());
         assert_eq!(chat.status, Status::Ready);
+    }
+
+    #[test]
+    fn dragging_over_blank_cells_picks_nothing() {
+        // A pick of only blank cells would copy nothing and keep Ctrl+C from the program.
+        let dir = std::env::temp_dir();
+        let (hidden, _output) = start_hidden_terminal(&["cmd".into()], &dir, &[]).unwrap();
+        let mut chat = LiveChat::new(0, "test".into(), "Haiku", Some(CLAUDE), hidden);
+        chat.screen = small_screen("hello\r\n\r\nworld".as_bytes());
+
+        // From column 2 to column 6 of the empty middle row (cells 10 px wide).
+        chat.pressed = Some((2, 1));
+        chat.drag_to(Point { x: px(65.), y: px(20.) }, 10.);
+        assert!(chat.picked().is_none());
+
+        // A drag over letters still picks them.
+        chat.pressed = Some((0, 0));
+        chat.drag_to(Point { x: px(45.), y: px(5.) }, 10.);
+        assert_eq!(chat.picked().map(|pick| pick.text.as_str()), Some("hello"));
     }
 
     #[test]
