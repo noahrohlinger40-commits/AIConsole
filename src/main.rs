@@ -117,14 +117,16 @@ impl Status {
     }
 
     /// Some keys change the status where no hook would:
-    /// Escape stops Claude or Codex in the middle of a turn, and no hook says so.
+    /// Escape or Ctrl+C stops Claude or Codex in the middle of a turn, and no hook says so.
     /// Enter or an answer's number answers a "Needs you" question, so the chat gets back
     /// to work. Arrows and typing a note only move around in the question.
     /// Codex has no hook for a new message, so its Enter means it starts working.
+    /// A program that ended can't start again, so no key changes Ended.
     fn after_key(self, key: &str, codex: bool) -> Status {
         let answers = key == "enter" || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit());
         match (self, key) {
-            (Status::Working | Status::NeedsYou, "escape") => Status::Ready,
+            (Status::Ended, _) => Status::Ended,
+            (Status::Working | Status::NeedsYou, "escape" | "ctrl-c") => Status::Ready,
             (Status::NeedsYou, _) if answers => Status::Working,
             (_, "enter") if codex => Status::Working,
             _ => self,
@@ -1002,14 +1004,16 @@ impl LiveChat {
         let _ = self.hidden.writer.write_all(&bytes);
         self.shown = true;
 
+        // The key with its Ctrl, Alt or Shift, like "ctrl-c" or "enter".
+        let key = keystroke.unparse();
+
         // Claude sends no hook when he answers No, so the row goes back to Ready here.
-        let key = keystroke.key.as_str();
-        if self.status == Status::NeedsYou && answers_no(&self.screen, key) {
+        if self.status == Status::NeedsYou && answers_no(&self.screen, &key) {
             self.status = Status::Ready;
             return;
         }
         let codex = self.tool == Some(CODEX);
-        self.status = self.status.after_key(key, codex);
+        self.status = self.status.after_key(&key, codex);
     }
 
     /// Send pasted text. When the program asks for it (Claude and Codex do), the text is
@@ -1201,11 +1205,12 @@ impl LiveChat {
 }
 
 /// Claude's start-up questions (trust this folder, new MCP servers) end in this line.
+/// Claude has written it as "Enter to confirm" and "enter to confirm", so case is ignored.
 // This matches Claude's wording, so if Claude rewords it, update this text.
 fn asks_a_question(screen: &[ScreenRow]) -> bool {
     screen
         .iter()
-        .any(|row| row.text.contains("Enter to confirm"))
+        .any(|row| row.text.to_lowercase().contains("enter to confirm"))
 }
 
 /// Whether a key answers Claude's question with No. Claude numbers its answers ("3. No")
@@ -2132,6 +2137,12 @@ fn show_toast(
     page.LoadXml(&HSTRING::from(toast_xml(title, body)))?;
     let toast = ToastNotification::CreateToastNotification(&page)?;
 
+    // One toast per chat: a new one takes the old one's place in Windows' list, since the
+    // app lets go of the old one and a click on it would do nothing. The group is this
+    // app's process, so two open apps never replace each other's toasts.
+    toast.SetTag(&HSTRING::from(chat.to_string()))?;
+    toast.SetGroup(&HSTRING::from(std::process::id().to_string()))?;
+
     let on_click = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
         let _ = clicked.try_send(chat);
         Ok(())
@@ -2465,6 +2476,22 @@ mod tests {
         assert_eq!(Status::Done.after_key("enter", false), Status::Done);
         assert_eq!(Status::Done.after_key("enter", true), Status::Working);
         assert_eq!(Status::Ready.after_key("a", true), Status::Ready);
+
+        // A program that ended stays ended, even when Enter goes to its box.
+        assert_eq!(Status::Ended.after_key("enter", true), Status::Ended);
+    }
+
+    #[test]
+    fn ctrl_c_stops_a_turn() {
+        // Ctrl+C stops Claude like Escape does, and Claude sends no hook for it either
+        // (seen 2026-12-17: the row said Working with Claude stopped).
+        let dir = std::env::temp_dir();
+        let (hidden, _output) = start_hidden_terminal(&["cmd".into()], &dir, &[]).unwrap();
+        let mut chat = LiveChat::new(0, "test".into(), "Haiku", Some(CLAUDE), hidden);
+        chat.status = Status::Working;
+
+        chat.send_key(&Keystroke::parse("ctrl-c").unwrap());
+        assert_eq!(chat.status, Status::Ready);
     }
 
     #[test]
@@ -2534,6 +2561,11 @@ mod tests {
         // The trust question, as Claude drew it on 2026-12-07.
         terminal.vt_write("> No, exit\r\n  Yes, I trust this folder\r\n\r\n".as_bytes());
         terminal.vt_write("Enter to confirm \u{b7} Esc to cancel".as_bytes());
+        assert!(asks_a_question(&reader.read(&terminal)));
+
+        // Claude 2.1.345 writes the same line in lowercase (2026-12-17).
+        terminal.vt_write(b"\x1b[2J\x1b[H");
+        terminal.vt_write("enter to confirm \u{b7} esc to cancel".as_bytes());
         assert!(asks_a_question(&reader.read(&terminal)));
     }
 
