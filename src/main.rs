@@ -111,14 +111,14 @@ impl Status {
     }
 
     /// Some keys change the status where no hook would:
-    /// Escape stops Claude or Codex in the middle of a turn, and no hook says so.
+    /// Escape or Ctrl+C stops Claude or Codex in the middle of a turn, and no hook says so.
     /// Enter or an answer's number answers a "Needs you" question, so the chat gets back
     /// to work. Arrows and typing a note only move around in the question.
     /// Codex has no hook for a new message, so its Enter means it starts working.
     fn after_key(self, key: &str, codex: bool) -> Status {
         let answers = key == "enter" || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit());
         match (self, key) {
-            (Status::Working | Status::NeedsYou, "escape") => Status::Ready,
+            (Status::Working | Status::NeedsYou, "escape" | "ctrl-c") => Status::Ready,
             (Status::NeedsYou, _) if answers => Status::Working,
             (_, "enter") if codex => Status::Working,
             _ => self,
@@ -914,14 +914,16 @@ impl LiveChat {
         let _ = self.hidden.writer.write_all(&bytes);
         self.shown = true;
 
+        // The key with its Ctrl, Alt or Shift, like "ctrl-c" or "enter".
+        let key = keystroke.unparse();
+
         // Claude sends no hook when he answers No, so the row goes back to Ready here.
-        let key = keystroke.key.as_str();
-        if self.status == Status::NeedsYou && answers_no(&self.screen, key) {
+        if self.status == Status::NeedsYou && answers_no(&self.screen, &key) {
             self.status = Status::Ready;
             return;
         }
         let codex = self.tool == Some(CODEX);
-        self.status = self.status.after_key(key, codex);
+        self.status = self.status.after_key(&key, codex);
     }
 
     /// Send pasted text. When the program asks for it (Claude and Codex do), the text is
@@ -2247,6 +2249,19 @@ mod tests {
         assert_eq!(Status::Done.after_key("enter", false), Status::Done);
         assert_eq!(Status::Done.after_key("enter", true), Status::Working);
         assert_eq!(Status::Ready.after_key("a", true), Status::Ready);
+    }
+
+    #[test]
+    fn ctrl_c_stops_a_turn() {
+        // Ctrl+C stops Claude like Escape does, and Claude sends no hook for it either
+        // (seen 2026-12-17: the row said Working with Claude stopped).
+        let dir = std::env::temp_dir();
+        let (hidden, _output) = start_hidden_terminal(&["cmd".into()], &dir, &[]).unwrap();
+        let mut chat = LiveChat::new(0, "test".into(), "Haiku", Some(CLAUDE), hidden);
+        chat.status = Status::Working;
+
+        chat.send_key(&Keystroke::parse("ctrl-c").unwrap());
+        assert_eq!(chat.status, Status::Ready);
     }
 
     #[test]
