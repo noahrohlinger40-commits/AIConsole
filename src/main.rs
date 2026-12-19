@@ -6024,7 +6024,15 @@ fn main() {
         }
         Some("hooks") => std::process::exit(agents::hooks_command(&args)),
         Some(word) if cli::is_command(word) => std::process::exit(cli::run(&args)),
-        _ => {}
+
+        // The app takes no arguments, so a word it doesn't know is a typo, not a request
+        // to open the window.
+        Some(word) => {
+            let mut err = cli::outputs().1;
+            let _ = writeln!(err, "aiconsole: unknown command: {word} (try `aiconsole help`)");
+            std::process::exit(2);
+        }
+        None => {}
     }
 
     // Without it the toasts don't show, but everything else still works.
