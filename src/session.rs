@@ -438,9 +438,10 @@ fn log(folder: &Path, line: &str) {
 
 // 19.3 Agents
 
-/// A session id goes into a command line typed in a shell, so only plain ids are kept.
+/// A session id goes into a command line typed in a shell, so only plain ids are kept. It
+/// starts with a letter or digit, so a program never reads it as a flag.
 fn valid_id(id: &str) -> bool {
-    !id.is_empty()
+    id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id.len() <= 100
         && id
             .chars()
@@ -914,6 +915,15 @@ pub fn saved_window(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_session_id_cannot_start_like_a_flag() {
+        assert!(super::valid_id("abc-123_x"));
+        assert!(super::valid_id("0f3a"));
+        assert!(!super::valid_id("--yolo"));
+        assert!(!super::valid_id("-r"));
+        assert!(!super::valid_id("_x"));
+    }
+
     use super::*;
     use ghostty_vt::TerminalOptions;
 
@@ -1284,7 +1294,7 @@ mod props {
         (
             prop::sample::select(vec![Kind::Claude, Kind::Codex, Kind::Shell, Kind::Browser]),
             (text(), text(), text()),
-            prop::option::of((text(), "[a-zA-Z0-9_-]{1,20}")),
+            prop::option::of((text(), "[a-zA-Z0-9][a-zA-Z0-9_-]{0,19}")),
             prop::option::of("[a-z \n]{0,30}"),
             (prop::option::of(text()), prop::option::of(text()), prop::option::of(text())),
         )
