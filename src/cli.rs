@@ -37,7 +37,6 @@ pub struct Call {
 /// Runs on its own thread, so a slow client never holds up the hooks.
 pub fn serve(first: String, rest: BufReader<TcpStream>, calls: async_channel::Sender<Call>) {
     let mut rest = rest;
-    let _ = rest.get_ref().set_read_timeout(Some(Duration::from_secs(600)));
     let mut line = first;
 
     loop {
@@ -55,9 +54,10 @@ pub fn serve(first: String, rest: BufReader<TcpStream>, calls: async_channel::Se
             return;
         }
 
-        line = String::new();
-        if !matches!(rest.read_line(&mut line), Ok(n) if n > 0) {
-            return;
+        // A client may idle between requests, but each line is capped in size.
+        match super::read_line_within(&mut rest, Duration::from_secs(600)) {
+            Some(next) => line = next,
+            None => return,
         }
     }
 }
@@ -2150,7 +2150,7 @@ mod tests {
         assert!(!stale.exists());
 
         // A live listener's file is found.
-        let (port, ..) = listen_for_hooks().unwrap();
+        let (port, ..) = listen_for_hooks(TOKEN).unwrap();
         write_port_file(&settings, port, "tok").unwrap();
         assert_eq!(find_port(&settings), Ok((port, "tok".to_string())));
 
@@ -2160,7 +2160,7 @@ mod tests {
 
     #[test]
     fn commands_reach_the_app_over_tcp() {
-        let (port, news, calls) = listen_for_hooks().unwrap();
+        let (port, news, calls) = listen_for_hooks(TOKEN).unwrap();
 
         // The window's side: answer each request the way the table does.
         std::thread::spawn(move || {
@@ -2184,7 +2184,7 @@ mod tests {
 
         // The same listener still takes a hook afterwards.
         let mut hook = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(hook, "4\n{{\"hook_event_name\":\"Stop\"}}").unwrap();
+        write!(hook, "4 {TOKEN}\n{{\"hook_event_name\":\"Stop\"}}").unwrap();
         drop(hook);
         assert_eq!(news.recv_blocking().unwrap().0, 4);
 
@@ -2195,6 +2195,45 @@ mod tests {
         assert_eq!(nope, Err("unknown method: nope".to_string()));
         let guess = ask(port, "guess", "system.ping", &json!({}));
         assert_eq!(guess, Err("missing or wrong token".to_string()));
+    }
+
+    #[test]
+    fn a_slow_client_does_not_block_the_others() {
+        let (port, _news, calls) = listen_for_hooks(TOKEN).unwrap();
+        std::thread::spawn(move || {
+            while let Ok(call) = calls.recv_blocking() {
+                let _ = call.reply.send(answer(&call.line, TOKEN, fake_table));
+            }
+        });
+
+        // This client sends half a line and stops; it holds its own thread only.
+        let mut stuck = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stuck.write_all(b"{\"id\":1,").unwrap();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        writeln!(stream, "{}", signed(r#"{"id":2,"method":"system.ping"}"#)).unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert!(line.contains("pong"), "{line}");
+    }
+
+    #[test]
+    fn a_hook_without_the_token_is_dropped() {
+        let (port, news, _calls) = listen_for_hooks(TOKEN).unwrap();
+
+        let mut bare = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(bare, "4\n{{\"hook_event_name\":\"Stop\"}}").unwrap();
+        drop(bare);
+        let mut wrong = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(wrong, "4 nope\n{{\"hook_event_name\":\"Stop\"}}").unwrap();
+        drop(wrong);
+
+        // The one with the token arrives, and it is the first thing that does.
+        let mut real = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(real, "5 {TOKEN}\n{{\"hook_event_name\":\"Stop\"}}").unwrap();
+        drop(real);
+        assert_eq!(news.recv_blocking().unwrap().0, 5);
     }
 
     #[test]

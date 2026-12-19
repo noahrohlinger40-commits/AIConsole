@@ -2593,7 +2593,8 @@ struct AiConsole {
 impl AiConsole {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (clicked, clicks) = async_channel::unbounded();
-        let hooks = listen_for_hooks();
+        let token = cli::new_token();
+        let hooks = listen_for_hooks(&token);
         let (alerts, deliveries) = Alerts::new(window);
 
         let mut console = Self {
@@ -2613,7 +2614,7 @@ impl AiConsole {
             focus: cx.focus_handle(),
             connections: [Connection::Checking; 2],
             port: hooks.as_ref().map(|(port, ..)| *port),
-            token: cli::new_token(),
+            token,
             clicked,
             notes: Vec::new(),
             notes_open: false,
@@ -4468,7 +4469,7 @@ fn write_claude_hooks(file: &Path, app: &str) -> std::io::Result<()> {
 /// `aiconsole notify`: pass a hook's news to the app. Claude sends it on stdin; Codex adds
 /// it as the last word. With no app to reach it just ends, so Claude never shows an error.
 fn notify(last_word: Option<String>) {
-    let Some((chat, port)) = hook_target() else {
+    let Some((chat, port, token)) = hook_target() else {
         return;
     };
 
@@ -4481,22 +4482,65 @@ fn notify(last_word: Option<String>) {
             text
         }
     };
-    send_hook(&chat, port, &json);
+    send_hook(&chat, port, &token, &json);
 }
 
-/// The chat a hook runs in and the app's port, from the chat's settings. None outside
-/// the app, so a hook there does nothing.
-fn hook_target() -> Option<(String, u16)> {
+/// The chat a hook runs in, the app's port and this run's token, from the chat's settings.
+/// None outside the app, so a hook there does nothing.
+fn hook_target() -> Option<(String, u16, String)> {
     let chat = std::env::var("AICONSOLE_CHAT").ok()?;
     let port = std::env::var("AICONSOLE_PORT").ok()?.parse().ok()?;
-    Some((chat, port))
+    let token = std::env::var("AICONSOLE_TOKEN").ok()?;
+    Some((chat, port, token))
 }
 
-/// Pass hook news to the app: the chat's id on the first line, then the news.
-fn send_hook(chat: &str, port: u16, json: &str) {
+/// Pass hook news to the app: "<chat id> <token>" on the first line, then the news.
+fn send_hook(chat: &str, port: u16, token: &str, json: &str) {
     if let Ok(mut app) = TcpStream::connect(("127.0.0.1", port)) {
-        let _ = write!(app, "{chat}\n{json}");
+        let _ = write!(app, "{chat} {token}\n{json}");
     }
+}
+
+/// The longest request or hook line the listener reads, and how long a connection has to
+/// send its first line.
+const MAX_LINE: usize = 1 << 20;
+const FIRST_LINE_WAIT: Duration = Duration::from_secs(5);
+
+/// One line from a connection, without waiting past `wait` in all (a client that dribbles a
+/// byte at a time runs out of time) or growing past MAX_LINE. None if it did neither.
+pub(crate) fn read_line_within(reader: &mut std::io::BufReader<TcpStream>, wait: Duration) -> Option<String> {
+    use std::io::BufRead;
+
+    let end = Instant::now() + wait;
+    let mut line = Vec::new();
+
+    loop {
+        let left = end.checked_duration_since(Instant::now())?;
+        reader.get_ref().set_read_timeout(Some(left)).ok()?;
+
+        let buffered = reader.fill_buf().ok()?;
+        if buffered.is_empty() {
+            return None;
+        }
+
+        let stop = buffered.iter().position(|&byte| byte == b'\n');
+        let used = stop.map_or(buffered.len(), |at| at + 1);
+        line.extend_from_slice(&buffered[..used]);
+        reader.consume(used);
+
+        if line.len() > MAX_LINE {
+            return None;
+        }
+        if stop.is_some() {
+            return String::from_utf8(line).ok();
+        }
+    }
+}
+
+/// Who a hook line names: its chat's id, if the token after it is this run's.
+fn hook_chat(first: &str, token: &str) -> Option<u64> {
+    let (chat, heard) = first.trim_end().split_once(' ')?;
+    (heard == token).then(|| chat.parse().ok())?
 }
 
 /// What the listener hands the window: hook news, and command requests (see 14).
@@ -4505,37 +4549,37 @@ type Listening = (u16, Receiver<(u64, String)>, Receiver<cli::Call>);
 /// Listen for hooks on a free port on this PC only. Each hook connects once and sends
 /// its chat's id on the first line, then the news. A connection whose first line is JSON
 /// is instead a command channel (see 14), served on its own thread.
-fn listen_for_hooks() -> Option<Listening> {
+fn listen_for_hooks(token: &str) -> Option<Listening> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let port = listener.local_addr().ok()?.port();
     let (doorbell, news) = async_channel::unbounded();
     let (commands, calls) = async_channel::unbounded();
+    let token = token.to_string();
 
     std::thread::spawn(move || {
-        for hook in listener.incoming().flatten() {
-            // A hook that never finishes sending must not stop the ones after it.
-            let _ = hook.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut reader = std::io::BufReader::new(hook);
-            let mut first = String::new();
-            if std::io::BufRead::read_line(&mut reader, &mut first).is_err() {
-                continue;
-            }
+        for connection in listener.incoming().flatten() {
+            // Each connection gets its own thread, so one that never finishes sending
+            // can't stop the ones after it.
+            let (doorbell, commands, token) = (doorbell.clone(), commands.clone(), token.clone());
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(connection);
+                let Some(first) = read_line_within(&mut reader, FIRST_LINE_WAIT) else {
+                    return;
+                };
 
-            if first.starts_with('{') {
-                let commands = commands.clone();
-                std::thread::spawn(move || cli::serve(first, reader, commands));
-                continue;
-            }
+                if first.starts_with('{') {
+                    cli::serve(first, reader, commands);
+                    return;
+                }
 
-            let mut json = String::new();
-            let _ = reader.take(1 << 20).read_to_string(&mut json);
-
-            let Some(chat) = first.strip_suffix('\n').and_then(|chat| chat.parse().ok()) else {
-                continue;
-            };
-            if doorbell.send_blocking((chat, json)).is_err() {
-                break;
-            }
+                // Hook news must name this run's token, like a command does.
+                let Some(chat) = hook_chat(&first, &token) else {
+                    return;
+                };
+                let mut json = String::new();
+                let _ = reader.take(MAX_LINE as u64).read_to_string(&mut json);
+                let _ = doorbell.send_blocking((chat, json));
+            });
         }
     });
 
@@ -6635,11 +6679,11 @@ mod tests {
 
     #[test]
     fn hooks_reach_the_app() {
-        let (port, news, _calls) = listen_for_hooks().unwrap();
+        let (port, news, _calls) = listen_for_hooks("tok").unwrap();
 
-        // What `aiconsole notify` sends: the chat's id, then the news.
+        // What `aiconsole notify` sends: the chat's id and the token, then the news.
         let mut hook = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(hook, "7\n{{\"hook_event_name\":\"Stop\"}}").unwrap();
+        write!(hook, "7 tok\n{{\"hook_event_name\":\"Stop\"}}").unwrap();
         drop(hook);
 
         let heard = news.recv_blocking().unwrap();

@@ -117,7 +117,7 @@ pub fn agent_hook(args: &[String]) {
     if (agent, event) == ("cursor", "beforeSubmitPrompt") {
         println!("{}", json!({ "continue": true }));
     }
-    let Some((chat, port)) = hook_target() else {
+    let Some((chat, port, token)) = hook_target() else {
         return;
     };
 
@@ -126,7 +126,7 @@ pub fn agent_hook(args: &[String]) {
         let _ = std::io::stdin().read_to_string(&mut input);
     }
     if let Some(news) = bridge(agent, event, &input) {
-        send_hook(&chat, port, &news.to_string());
+        send_hook(&chat, port, &token, &news.to_string());
     }
 }
 
