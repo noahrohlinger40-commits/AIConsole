@@ -422,7 +422,9 @@ fn listen(
             if let (Some(webview), Some(args)) = (webview, args) {
                 let url = read_text(|text| args.Uri(text));
                 args.SetHandled(true)?;
-                webview.Navigate(&HSTRING::from(url))?;
+                if is_web_address(&url) {
+                    webview.Navigate(&HSTRING::from(url))?;
+                }
             }
             Ok(())
         }));
@@ -579,6 +581,13 @@ enum Typed {
 }
 
 // 20.4 Addresses
+
+/// Whether a page may be opened without the owner typing it: http, https and about:blank.
+/// A saved session or a page's new window must not reach javascript: or file: addresses.
+pub fn is_web_address(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower == "about:blank"
+}
 
 /// Where the address bar goes for what was typed: a web address as typed, a host like
 /// "example.com" or "localhost:3000" with its scheme added, a file path as a file address,
@@ -1846,6 +1855,16 @@ fn heard(page: &mut Page, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_addresses_open_on_their_own() {
+        for ok in ["http://a.b", "https://a.b/c", " HTTPS://A.B", "about:blank"] {
+            assert!(is_web_address(ok), "{ok}");
+        }
+        for bad in ["javascript:alert(1)", "file:///C:/x", "data:text/html,x", "about:srcdoc", ""] {
+            assert!(!is_web_address(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn typed_addresses_become_urls_or_searches() {

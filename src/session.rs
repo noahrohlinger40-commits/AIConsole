@@ -675,9 +675,11 @@ impl AiConsole {
         resume: bool,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
-        // A browser opens its address again, as a tab where `opening_tab` says.
+        // A browser opens its address again, as a tab where `opening_tab` says. Only a web
+        // address does: a tampered file must not load javascript: or file: pages.
         if pane.kind == Kind::Browser {
-            return self.open_browser(None, pane.url.as_deref().unwrap_or_default()).ok();
+            let url = pane.url.as_deref().filter(|url| crate::browser::is_web_address(url));
+            return self.open_browser(None, url.unwrap_or_default()).ok();
         }
 
         // A folder that is gone starts in the workspace's folder, or home, never nowhere.
