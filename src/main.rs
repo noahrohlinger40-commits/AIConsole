@@ -2556,6 +2556,9 @@ struct AiConsole {
     area: (f32, f32),
     /// Where the panes area starts in the window, for dragging a divider.
     panes_at: Rc<Cell<Point<Pixels>>>,
+
+    /// Each tab strip's scroll position, by its first tab (see pane_title).
+    tab_scrolls: std::cell::RefCell<std::collections::HashMap<u64, gpui::ScrollHandle>>,
     /// The divider being dragged.
     dragging: Option<Divider>,
     /// The setup box's chat, while it is open.
@@ -2606,6 +2609,7 @@ impl AiConsole {
             renaming: None,
             area: (0., 0.),
             panes_at: Rc::default(),
+            tab_scrolls: Default::default(),
             dragging: None,
             setup: None,
             picking: None,
@@ -4266,6 +4270,11 @@ impl AiConsole {
             return self.tab_handle(id, name, cx).flex_1().min_w(px(0.));
         }
 
+        // A strip too narrow for its tabs scrolls, and keeps the shown tab in view.
+        let scroll = self.tab_scrolls.borrow_mut().entry(tabs[0]).or_default().clone();
+        if let Some(shown) = tabs.iter().position(|&tab| tab == id) {
+            scroll.scroll_to_item(shown);
+        }
         let tabs = tabs.iter().map(|&tab| self.tab(tab, tab == id, cx));
 
         div()
@@ -4275,7 +4284,8 @@ impl AiConsole {
             .flex()
             .items_center()
             .gap_1()
-            .overflow_hidden()
+            .overflow_x_scroll()
+            .track_scroll(&scroll)
             .children(tabs)
     }
 
@@ -4308,10 +4318,8 @@ impl AiConsole {
             .child(self.name_field(id, self.tab_label(id).to_string()))
             .child(close);
 
-        self.tab_handle(id, look, cx)
-            .flex_shrink()
-            .min_w(px(48.))
-            .max_w(px(200.))
+        // Tabs keep their size (up to 140) and the strip scrolls, so the shown one is whole.
+        self.tab_handle(id, look, cx).flex_none().min_w(px(48.)).max_w(px(140.))
     }
 
     /// What makes a tab act like one: a click shows it, a double click renames it, and it
@@ -5720,14 +5728,17 @@ impl AiConsole {
             .border_color(rgb(0xf5c542))
             .bg(rgb(0x161b22))
             .text_color(rgb(TEXT))
+            .max_w_full()
             .child(question)
-            .child(div().flex().gap_2().child(close).child(keep));
+            .child(div().flex().flex_wrap().gap_2().child(close).child(keep));
 
+        // The card never grows past the pane: its words wrap and its buttons stack.
         let shade = div()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
+            .p_2()
             .flex()
             .items_center()
             .justify_center()

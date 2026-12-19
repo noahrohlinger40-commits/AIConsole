@@ -195,32 +195,41 @@ impl AiConsole {
         let down = act("▼", "find-newer", 0xe6edf3, |chat| chat.find_step(false));
         let close = act("×", "find-close", CLOSE_HOVER, |chat| chat.find = None);
 
+        // The typed words shrink first, so the bar fits a narrow pane with its query in view.
         let typed = if find.query.is_empty() {
-            div().w(px(150.)).text_color(rgb(0x6e7681)).child("Find")
+            div().w(px(150.)).min_w_0().truncate().text_color(rgb(0x6e7681)).child("Find")
         } else {
-            div().w(px(150.)).truncate().child(format!("{}▏", find.query))
+            div().w(px(150.)).min_w_0().truncate().child(format!("{}▏", find.query))
         };
+        let count = div().flex_none().min_w(px(70.)).text_color(rgb(0x8b949e)).child(find.count());
 
+        let bar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x388bfd))
+            .bg(rgb(0x161b22))
+            .text_color(rgb(0xe6edf3))
+            .child(typed)
+            .child(count)
+            .child(div().flex_none().child(up))
+            .child(div().flex_none().child(down))
+            .child(div().flex_none().child(close));
+
+        // A strip as wide as the pane, with the bar at its right end and never wider than it.
         Some(
             div()
                 .absolute()
                 .top(px(HEADER + 14.))
+                .left(px(14.))
                 .right(px(14.))
                 .flex()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(0x388bfd))
-                .bg(rgb(0x161b22))
-                .text_color(rgb(0xe6edf3))
-                .child(typed)
-                .child(div().min_w(px(70.)).text_color(rgb(0x8b949e)).child(find.count()))
-                .child(up)
-                .child(down)
-                .child(close),
+                .justify_end()
+                .child(bar),
         )
     }
 }
