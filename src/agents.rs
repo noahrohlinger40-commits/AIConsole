@@ -981,3 +981,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
+
+// Property tests (proptest).
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn tmux_words_never_panic(
+            words in prop::collection::vec(
+                prop_oneof![
+                    "\\PC{0,10}",
+                    prop::sample::select(vec![
+                        "split-window", "send-keys", "capture-pane", "list-panes", "display-message",
+                        "new-window", "kill-pane", "select-pane", "-t", "-h", "-v", "-P", "-F",
+                        "-p", "-l", "-c", "%2", "%x", "#{pane_id}", "Enter", "C-c", "--", "-e",
+                    ]).prop_map(String::from),
+                ],
+                0..10,
+            ),
+            current in prop::option::of(0u64..9),
+        ) {
+            let mut ask = |_: &str, _: Value| -> Result<Value, String> {
+                Ok(json!([{"id": 2, "kind": "terminal", "name": "a", "folder": "C:/x",
+                    "focused": true, "workspace": 1}]))
+            };
+            let _ = run_tmux(&words, current, &mut ask);
+        }
+
+        #[test]
+        fn tmux_key_names_never_panic(word in "\\PC{0,12}") {
+            let _ = key_name(&word);
+        }
+    }
+}

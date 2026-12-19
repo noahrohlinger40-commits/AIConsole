@@ -2524,3 +2524,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
+
+// Property tests (proptest).
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn request_lines_never_panic(line in "\\PC{0,200}") {
+            let _ = parse_request(&line);
+            let _ = answer(&line, "tok", |_, _| Ok(json!({})));
+        }
+
+        #[test]
+        fn command_lines_never_panic(
+            words in prop::collection::vec(
+                prop_oneof![
+                    "\\PC{0,12}",
+                    prop::sample::select(vec![
+                        "new", "split", "send", "read-screen", "list", "focus", "tab", "browser",
+                        "--json", "--name", "--right", "--dir", "--", "-", "--x=y", "notify",
+                    ]).prop_map(String::from),
+                ],
+                0..8,
+            ),
+            chat in prop::option::of("[0-9a-z]{0,4}"),
+        ) {
+            let _ = build_call(&words, chat.as_deref(), "C:/x");
+            let mut with_browser = vec!["browser".to_string()];
+            with_browser.extend(words);
+            let _ = build_call(&with_browser, chat.as_deref(), "C:/x");
+        }
+
+        #[test]
+        fn cli_colors_never_panic(text in "\\PC{0,20}") {
+            let _ = parse_color(&text);
+        }
+    }
+}

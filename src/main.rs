@@ -7845,3 +7845,186 @@ mod tests {
         assert!(toast_xml("a", "b").contains("<audio silent=\"true\"/>"));
     }
 }
+
+// Property tests (proptest): the pure parts, with any input.
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn tree(splits: &[(usize, bool, bool)]) -> Node {
+        let mut node = Node::Pane(0);
+        for (i, (pick, across, before)) in splits.iter().enumerate() {
+            let panes = node.panes();
+            node.split_at(panes[pick % panes.len()], i as u64 + 1, *across, *before);
+        }
+        node
+    }
+
+    fn dir() -> impl Strategy<Value = Dir> {
+        prop_oneof![Just(Dir::Left), Just(Dir::Right), Just(Dir::Up), Just(Dir::Down)]
+    }
+
+    fn shares(node: &Node, out: &mut Vec<f32>) {
+        if let Node::Split { share, first, second, .. } = node {
+            out.push(*share);
+            shares(first, out);
+            shares(second, out);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn grid_shape_fits_every_chat(n in 0usize..100) {
+            let (cols, rows) = grid_shape(n);
+            prop_assert!((1..=4).contains(&cols) && (1..=2).contains(&rows));
+            prop_assert!(cols * rows >= n.min(8));
+            let (c2, r2) = grid_shape(n + 1);
+            prop_assert!(c2 * r2 >= cols * rows, "never shrinks as chats are added");
+        }
+
+        #[test]
+        fn resize_keeps_shares_in_bounds(
+            splits in prop::collection::vec((0usize..16, any::<bool>(), any::<bool>()), 0..12),
+            moves in prop::collection::vec((0usize..16, dir()), 0..60),
+        ) {
+            let mut node = tree(&splits);
+            for (pick, d) in moves {
+                let panes = node.panes();
+                node.resize(panes[pick % panes.len()], d);
+            }
+            let mut all = Vec::new();
+            shares(&node, &mut all);
+            for s in all {
+                prop_assert!((MIN_SHARE - 1e-4..=1. - MIN_SHARE + 1e-4).contains(&s), "{s}");
+            }
+        }
+
+        #[test]
+        fn halves_add_up(w in 40f32..4000., h in 40f32..4000., share in 0.1f32..0.9, across: bool) {
+            let room = Rect { x: 3., y: 5., w, h };
+            let (a, b) = halves(room, across, share);
+            let (la, lb, total) = if across { (a.w, b.w, room.w) } else { (a.h, b.h, room.h) };
+            prop_assert!((la + GAP + lb - total).abs() < 0.01);
+            prop_assert!(la >= 0. && lb >= 0.);
+        }
+
+        #[test]
+        fn equalize_gives_every_part_the_same_room(
+            splits in prop::collection::vec((0usize..16, any::<bool>(), any::<bool>()), 0..12),
+        ) {
+            let mut node = tree(&splits);
+            node.equalize();
+            let mut all = Vec::new();
+            shares(&node, &mut all);
+            for s in all {
+                prop_assert!(s > 0. && s < 1., "{s}");
+            }
+            // Rows of equal parts: with only one direction used, every pane gets the same width.
+            let room = Rect { x: 0., y: 0., w: 8000., h: 8000. };
+            let mut out = Vec::new();
+            node.rects(room, &mut out);
+            prop_assert_eq!(out.len(), node.panes().len());
+            for (_, r) in &out {
+                prop_assert!(r.w >= 0. && r.h >= 0. && r.x >= 0. && r.y >= 0.);
+                prop_assert!(r.x + r.w <= room.w + 0.01 && r.y + r.h <= room.h + 0.01);
+            }
+        }
+
+        #[test]
+        fn removing_a_pane_keeps_the_rest(
+            splits in prop::collection::vec((0usize..16, any::<bool>(), any::<bool>()), 1..12),
+            pick in 0usize..16,
+        ) {
+            let node = tree(&splits);
+            let mut panes = node.panes();
+            let gone = panes[pick % panes.len()];
+            panes.retain(|p| *p != gone);
+            let left = node.remove(gone).map(|n| n.panes()).unwrap_or_default();
+            prop_assert_eq!(left, panes);
+        }
+
+        #[test]
+        fn osc_scanner_never_panics_on_bytes(
+            bytes in prop::collection::vec(any::<u8>(), 0..600),
+            cut in 0usize..600,
+        ) {
+            let mut scan = OscScan::new();
+            let cut = cut.min(bytes.len());
+            scan.scan(&bytes[..cut]);
+            scan.scan(&bytes[cut..]);
+        }
+
+        #[test]
+        fn osc_scanner_never_panics_on_real_numbers(
+            number in prop::sample::select(vec!["0", "2", "7", "9", "99", "133", "777", "7501"]),
+            payload in "[ -~\u{80}-\u{3ff}]{0,200}",
+            st: bool,
+        ) {
+            let end = if st { "\x1b\\" } else { "\x07" };
+            let text = format!("junk\x1b]{number};{payload}{end}tail");
+            let mut scan = OscScan::new();
+            for chunk in text.as_bytes().chunks(7) {
+                scan.scan(chunk);
+            }
+        }
+
+        #[test]
+        fn read_hook_never_panics(text in "\\PC{0,200}") {
+            let _ = read_hook(&text);
+            let _ = hook_event(&text);
+            let _ = is_idle_reminder(&text);
+            let _ = hook_agent(&text);
+        }
+
+        #[test]
+        fn read_hook_survives_odd_fields(
+            event in prop::sample::select(vec![
+                "Stop", "UserPromptSubmit", "PreToolUse", "Notification", "SessionEnd", "x", "",
+            ]),
+            message in "\\PC{0,60}",
+            kind in prop::sample::select(vec!["permission_prompt", "idle_prompt", "", "zz"]),
+        ) {
+            let json = serde_json::json!({
+                "hook_event_name": event, "message": message, "notification_type": kind,
+                "last_assistant_message": message, "type": event,
+            }).to_string();
+            let _ = read_hook(&json);
+            for status in [Status::Working, Status::NeedsYou, Status::Done, Status::Ended] {
+                let _ = hook_status(status, &json);
+            }
+        }
+
+        #[test]
+        fn ended_chats_stay_ended(text in "\\PC{0,200}") {
+            prop_assert_eq!(hook_status(Status::Ended, &text), None);
+        }
+
+        #[test]
+        fn osc7_and_git_never_panic(text in "\\PC{0,200}") {
+            let _ = osc7_folder(&text);
+            let _ = osc7_folder(&format!("file://host/{text}"));
+            let _ = parse_git_status(&text);
+        }
+
+        #[test]
+        fn pasted_text_never_panics_and_never_ends_a_line_twice(text in "\\PC{0,300}") {
+            let plain = paste_bytes(&text, false);
+            prop_assert!(!plain.contains(&b'\n'), "a bare LF would press Enter");
+            let _ = paste_bytes(&text, true);
+        }
+
+        #[test]
+        fn crlf_pastes_as_one_enter(a in "[a-z]{1,8}", b in "[a-z]{1,8}") {
+            let both = paste_bytes(&format!("{a}\r\n{b}"), false);
+            prop_assert_eq!(both, format!("{a}\r{b}").into_bytes());
+        }
+
+        #[test]
+        fn short_is_one_clean_line(text in "\\PC{0,500}") {
+            let out = short(&text);
+            prop_assert!(out.chars().count() <= 200);
+            prop_assert!(!out.contains('\n'));
+        }
+    }
+}

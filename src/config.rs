@@ -471,3 +471,47 @@ some-unknown-key = whatever
         assert_eq!(zoom_step(14., zoom, None), 0.);
     }
 }
+
+// Property tests (proptest).
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn config_text_never_panics(text in "\\PC{0,400}") {
+            let _ = from_text(&text, None);
+            let _ = json_lines(&text);
+            let _ = read_json(&text);
+        }
+
+        #[test]
+        fn config_lines_with_real_keys_and_junk_values_never_panic(
+            key in prop::sample::select(vec![
+                "font-size", "background", "foreground", "cursor-color", "theme", "palette",
+                "scrollback-limit", "font-family", "cursor-style", "window-padding-x",
+            ]),
+            value in "\\PC{0,40}",
+        ) {
+            let _ = from_text(&format!("{key} = {value}\n{key}={value}"), None);
+        }
+
+        #[test]
+        fn colors_never_panic(text in "\\PC{0,20}") {
+            let _ = parse_color(&text);
+        }
+
+        #[test]
+        fn zoom_stays_within_the_font_limits(
+            base in 6f32..40., zoom in -50f32..50., step in prop::option::of(-10f32..10.),
+        ) {
+            let out = zoom_step(base, zoom, step);
+            if step.is_some() {
+                prop_assert!(base + out >= LEAST_FONT - 1e-3 && base + out <= MOST_FONT + 1e-3);
+            } else {
+                prop_assert_eq!(out, 0.);
+            }
+        }
+    }
+}

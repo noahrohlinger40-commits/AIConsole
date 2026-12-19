@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc a60e671a4c3c44828a2766d7e5dc3189e309f4f637d39858d5becc92ac780d39 # shrinks to session = Session { window: None, sidebar_open: false, active: 0, workspaces: [WorkspaceSave { name: None, folder: "", layout: Splits(Split { across: false, share: 0.1, first: Pane(TabsSave { tabs: [PaneSave { kind: Claude, model: "", folder: "", name: "", agent: None, scrollback: None, title: None, renamed: None, url: None }], shown: 0 }), second: Pane(TabsSave { tabs: [PaneSave { kind: Claude, model: "", folder: "", name: "", agent: Some(("", ".5_")), scrollback: None, title: None, renamed: None, url: None }], shown: 0 }) }), zoomed: Some(1), focused: Some(0), zoom: 2.5 }] }

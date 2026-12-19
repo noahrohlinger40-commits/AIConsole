@@ -177,3 +177,36 @@ mod tests {
         assert!(!is_web("https://a.b/\ncalc"));
     }
 }
+
+// Property tests (proptest).
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn urls_are_real_slices_that_never_overlap(text in "\\PC{0,200}") {
+            let mut end = 0;
+            for range in urls_in(&text) {
+                prop_assert!(range.start >= end && range.start < range.end && range.end <= text.len());
+                prop_assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end));
+                end = range.end;
+            }
+        }
+
+        #[test]
+        fn a_pasted_url_is_found_whole(path in "[a-z0-9/]{1,20}", pre in "[a-z ]{0,10}") {
+            let url = format!("https://example.com/{path}");
+            let text = format!("{pre} {url}.");
+            let found: Vec<_> = urls_in(&text).into_iter().map(|r| text[r].to_string()).collect();
+            prop_assert_eq!(found, vec![url]);
+        }
+
+        #[test]
+        fn url_at_and_is_web_never_panic(text in "\\PC{0,200}", byte in 0usize..400) {
+            let _ = url_at(&text, byte);
+            let _ = is_web(&text);
+        }
+    }
+}

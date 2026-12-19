@@ -370,3 +370,69 @@ mod tests {
         }
     }
 }
+
+// Property tests (proptest).
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn fuzzy_never_panics(query in "\\PC{0,30}", text in "\\PC{0,60}") {
+            let _ = fuzzy(&query, &text);
+        }
+
+        #[test]
+        fn an_empty_query_matches_everything_equally(text in "\\PC{0,60}") {
+            prop_assert_eq!(fuzzy("", &text), Some(0));
+        }
+
+        #[test]
+        fn a_subsequence_always_matches_and_scores_within_bounds(
+            text in "[a-z ]{1,40}",
+            keep in prop::collection::vec(any::<bool>(), 40),
+        ) {
+            let query: String = text.chars().zip(keep).filter(|(_, k)| *k).map(|(c, _)| c).collect();
+            let score = fuzzy(&query, &text);
+            prop_assert!(score.is_some(), "{query:?} in {text:?}");
+            let n = query.chars().filter(|c| !c.is_whitespace()).count() as i32;
+            // At best every letter is adjacent (10) and starts a word (8).
+            prop_assert!(score.unwrap() <= 18 * n);
+            prop_assert!(score.unwrap() >= -(text.len() as i32));
+        }
+
+        #[test]
+        fn an_exact_match_beats_a_scattered_one(word in "[a-z]{3,8}") {
+            let spread: String = word.chars().flat_map(|c| [c, 'x', 'x']).collect();
+            prop_assert!(fuzzy(&word, &word) >= fuzzy(&word, &spread));
+        }
+
+        #[test]
+        fn filter_is_a_sorted_stable_subset(
+            titles in prop::collection::vec("[a-z ]{0,12}", 0..20),
+            query in "[a-z]{0,3}",
+        ) {
+            let entries: Vec<Entry> = titles.iter().map(|title| Entry {
+                title: title.clone(), hint: String::new(), pick: Pick::Pane(0),
+            }).collect();
+            let out = filter(entries, &query);
+            let scores: Vec<i32> = out.iter().map(|e| fuzzy(&query, &e.title).unwrap()).collect();
+            prop_assert!(scores.windows(2).all(|w| w[0] >= w[1]), "best first: {scores:?}");
+            prop_assert!(out.len() <= titles.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod props_keys {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn show_keys_never_panics(keys in "\\PC{0,40}") {
+            let _ = show_keys(&keys);
+        }
+    }
+}

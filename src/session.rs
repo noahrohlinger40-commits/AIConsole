@@ -1269,3 +1269,104 @@ mod tests {
         assert_eq!(saved_window(&away, &[screen]), None);
     }
 }
+
+// Property tests (proptest).
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn text() -> impl Strategy<Value = String> {
+        "[a-zA-Z0-9 _:.\\\\-]{0,12}"
+    }
+
+    fn pane() -> impl Strategy<Value = PaneSave> {
+        (
+            prop::sample::select(vec![Kind::Claude, Kind::Codex, Kind::Shell, Kind::Browser]),
+            (text(), text(), text()),
+            prop::option::of((text(), "[a-zA-Z0-9_-]{1,20}")),
+            prop::option::of("[a-z \n]{0,30}"),
+            (prop::option::of(text()), prop::option::of(text()), prop::option::of(text())),
+        )
+            .prop_map(|(kind, (model, folder, name), agent, scrollback, (title, renamed, url))| {
+                PaneSave { kind, model, folder, name, agent, scrollback, title, renamed, url }
+            })
+    }
+
+    fn tabs() -> impl Strategy<Value = TabsSave> {
+        prop::collection::vec(pane(), 1..4).prop_flat_map(|tabs| {
+            let n = tabs.len();
+            (Just(tabs), 0..n).prop_map(|(tabs, shown)| TabsSave { tabs, shown })
+        })
+    }
+
+    fn node() -> impl Strategy<Value = NodeSave> {
+        tabs().prop_map(NodeSave::Pane).prop_recursive(3, 8, 2, |inner| {
+            (any::<bool>(), 0.1f32..0.9, inner.clone(), inner).prop_map(
+                |(across, share, first, second)| NodeSave::Split {
+                    across,
+                    share,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                },
+            )
+        })
+    }
+
+    fn workspace() -> impl Strategy<Value = WorkspaceSave> {
+        let layout = prop_oneof![
+            prop::collection::vec(tabs(), 1..4).prop_map(LayoutSave::Grid),
+            node().prop_map(LayoutSave::Splits),
+        ];
+        (prop::option::of(text()), text(), layout, 0f32..4.).prop_map(
+            |(name, folder, layout, zoom)| {
+                let n = layout.panes().len();
+                WorkspaceSave {
+                    name,
+                    folder,
+                    layout,
+                    zoomed: (n > 1).then_some(n - 1),
+                    focused: Some(0),
+                    zoom: (zoom * 4.).round() / 4.,
+                }
+            },
+        )
+    }
+
+    fn session() -> impl Strategy<Value = Session> {
+        (
+            prop::option::of((0f32..2000., 0f32..2000., 100f32..3000., 100f32..3000., any::<bool>())),
+            any::<bool>(),
+            prop::collection::vec(workspace(), 1..4),
+        )
+            .prop_map(|(window, sidebar_open, workspaces)| Session {
+                window: window.map(|(x, y, w, h, maximized)| WindowSave { x, y, w, h, maximized }),
+                sidebar_open,
+                active: 0,
+                workspaces,
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn a_session_survives_the_json_round_trip(session in session()) {
+            let back = Session::from_json(&session.to_json());
+            prop_assert_eq!(back, Ok(session));
+        }
+
+        #[test]
+        fn any_text_loads_or_is_refused_never_panics(text in "\\PC{0,300}") {
+            let _ = Session::from_json(&text);
+        }
+
+        #[test]
+        fn a_damaged_session_file_never_panics(session in session(), at in 0usize..4000, byte: u8) {
+            let mut bytes = session.to_json().into_bytes();
+            if !bytes.is_empty() {
+                let at = at % bytes.len();
+                bytes[at] = byte;
+            }
+            let _ = Session::from_json(&String::from_utf8_lossy(&bytes));
+        }
+    }
+}

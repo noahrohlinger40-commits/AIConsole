@@ -312,3 +312,64 @@ mod tests {
         assert_eq!(find.current, start);
     }
 }
+
+// Property tests (proptest).
+#[cfg(test)]
+mod props {
+    use super::*;
+    use ghostty_vt::TerminalOptions;
+    use proptest::prelude::*;
+
+    fn lines(count: usize) -> Terminal {
+        let size = TerminalOptions { cols: 20, rows: 3, max_scrollback: 100_000 };
+        let mut terminal = Terminal::new(size).unwrap();
+        for i in 0..count {
+            terminal.vt_write(format!("row {i} two\r\n").as_bytes());
+        }
+        terminal
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(40))]
+
+        #[test]
+        fn stepping_a_full_lap_returns_to_the_start(count in 1usize..30, older: bool) {
+            let terminal = lines(count);
+            let mut find = Find::new(&terminal).unwrap();
+            find.set_query(&terminal, "two".into());
+            prop_assert_eq!(find.total, count);
+            prop_assert!(find.current >= 1 && find.current <= count);
+
+            let start = find.current;
+            for _ in 0..count {
+                find.step(&terminal, older);
+                prop_assert!(find.current >= 1 && find.current <= count);
+            }
+            prop_assert_eq!(find.current, start);
+        }
+
+        #[test]
+        fn next_then_previous_is_where_it_began(count in 1usize..30, laps in 0usize..5) {
+            let terminal = lines(count);
+            let mut find = Find::new(&terminal).unwrap();
+            find.set_query(&terminal, "two".into());
+            let start = find.current;
+            for _ in 0..laps {
+                find.step(&terminal, true);
+            }
+            for _ in 0..laps {
+                find.step(&terminal, false);
+            }
+            prop_assert_eq!(find.current, start);
+        }
+
+        #[test]
+        fn any_query_never_panics(count in 0usize..10, query in "\\PC{0,12}") {
+            let terminal = lines(count);
+            let mut find = Find::new(&terminal).unwrap();
+            find.set_query(&terminal, query);
+            find.step(&terminal, true);
+            let _ = find.count();
+        }
+    }
+}
