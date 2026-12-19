@@ -1239,7 +1239,8 @@ pub fn shim_text(tool: Tool, app: &str) -> String {
         format!("rem AIConsole shim: runs the real {program} with the hook settings added."),
         "setlocal".to_string(),
         "set \"REAL=\"".to_string(),
-        format!("for /f \"delims=\" %%F in ('where {program} 2^>nul') do ("),
+        // $PATH: searches the folders on PATH only; a plain `where` tries the current one first.
+        format!("for /f \"delims=\" %%F in ('where $PATH:{program} 2^>nul') do ("),
         "  if not defined REAL if /i not \"%%~dpF\"==\"%~dp0\" (".to_string(),
         "    for %%X in (.exe .cmd .bat .com) do if /i \"%%~xF\"==\"%%X\" set \"REAL=%%F\"".into(),
         "  )".to_string(),
@@ -2241,7 +2242,7 @@ mod tests {
         let app = "C:/Apps/aiconsole.exe";
 
         let claude = shim_text(CLAUDE, app);
-        assert!(claude.contains("where claude"), "{claude}");
+        assert!(claude.contains("where $PATH:claude"), "{claude}");
         assert!(claude.contains(r#""--settings" ""#), "{claude}");
         assert!(claude.contains(r#"claude-hooks.json" %*"#), "{claude}");
 
