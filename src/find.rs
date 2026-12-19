@@ -195,15 +195,17 @@ impl AiConsole {
         let down = act("▼", "find-newer", 0xe6edf3, |chat| chat.find_step(false));
         let close = act("×", "find-close", CLOSE_HOVER, |chat| chat.find = None);
 
-        // The typed words shrink first, so the bar fits a narrow pane with its query in view.
+        // In a narrow pane the typed words shrink (and end in "…"); the rest keeps its size, so
+        // the bar stays inside the pane.
         let typed = if find.query.is_empty() {
             div().w(px(150.)).min_w_0().truncate().text_color(rgb(0x6e7681)).child("Find")
         } else {
             div().w(px(150.)).min_w_0().truncate().child(format!("{}▏", find.query))
         };
-        let count = div().flex_none().min_w(px(70.)).text_color(rgb(0x8b949e)).child(find.count());
+        let count = div().flex_none().text_color(rgb(0x8b949e)).child(find.count());
 
         let bar = div()
+            .min_w_0()
             .flex()
             .items_center()
             .gap_2()
