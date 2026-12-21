@@ -1300,6 +1300,8 @@ struct LiveChat {
     screen_at: Rc<Cell<Point<Pixels>>>,
     /// The cell the mouse went down on, while the button is held.
     pressed: Option<(usize, usize)>,
+    /// The press went to the program, so the drag and the let-go go there too.
+    to_program: bool,
     selection: Option<Selection>,
     /// Notices not seen yet (see 11a). The box shows a ring, the sidebar row a badge.
     unread: u32,
@@ -1367,6 +1369,7 @@ impl LiveChat {
             toast: None,
             screen_at: Rc::default(),
             pressed: None,
+            to_program: false,
             selection: None,
             unread: 0,
             osc: OscScan::new(),
@@ -1496,11 +1499,31 @@ impl LiveChat {
         let (cell_w, cell_h) = self.cell_px;
         let width = u32::from(self.terminal.cols().unwrap_or(COLS)) * cell_w;
         let height = u32::from(self.terminal.rows().unwrap_or(ROWS)) * cell_h;
+        let button = if up { mouse::Button::Four } else { mouse::Button::Five };
+        let middle = mouse::Position { x: width as f32 / 2., y: height as f32 / 2. };
+
+        let once = self.mouse_bytes(mouse::Action::Press, button, middle, false);
+        once.repeat(clicks)
+    }
+
+    /// One mouse event as the program asked to hear it (its tracking mode and number
+    /// format), from Ghostty's encoder. `held` says a button is down. Empty when the
+    /// program's mode doesn't want this event.
+    fn mouse_bytes(
+        &mut self,
+        action: mouse::Action,
+        button: mouse::Button,
+        at: mouse::Position,
+        held: bool,
+    ) -> Vec<u8> {
+        let (cell_w, cell_h) = self.cell_px;
         self.mouse
             .set_options_from_terminal(&self.terminal)
+            .set_any_button_pressed(held)
+            .set_track_last_cell(true)
             .set_size(mouse::EncoderSize {
-                screen_width: width,
-                screen_height: height,
+                screen_width: u32::from(self.terminal.cols().unwrap_or(COLS)) * cell_w,
+                screen_height: u32::from(self.terminal.rows().unwrap_or(ROWS)) * cell_h,
                 cell_width: cell_w,
                 cell_height: cell_h,
                 padding_top: 0,
@@ -1513,17 +1536,24 @@ impl LiveChat {
         let Ok(mut event) = mouse::Event::new() else {
             return bytes;
         };
-        let button = if up { mouse::Button::Four } else { mouse::Button::Five };
-        let middle = mouse::Position { x: width as f32 / 2., y: height as f32 / 2. };
         event
-            .set_action(mouse::Action::Press)
+            .set_action(action)
             .set_button(Some(button))
-            .set_position(middle);
-
-        for _ in 0..clicks {
-            let _ = self.mouse.encode_to_vec(&event, &mut bytes);
-        }
+            .set_position(at);
+        let _ = self.mouse.encode_to_vec(&event, &mut bytes);
         bytes
+    }
+
+    /// The left button at the middle of the cell under a window spot.
+    fn left_at(&mut self, action: mouse::Action, spot: Point<Pixels>, cell_w: f32) -> Vec<u8> {
+        let (col, row) = self.cell_at(spot, cell_w);
+        let (w, h) = self.cell_px;
+        let at = mouse::Position {
+            x: (col as f32 + 0.5) * w as f32,
+            y: (row as f32 + 0.5) * h as f32,
+        };
+        let held = action != mouse::Action::Release;
+        self.mouse_bytes(action, mouse::Button::Left, at, held)
     }
 
     /// Every line the terminal still holds, oldest first: what scrolled off, then the screen.
@@ -1582,10 +1612,35 @@ impl LiveChat {
         (col.min(cols - 1), row.min(self.screen.len().saturating_sub(1)))
     }
 
-    /// The mouse went down: a drag from here picks letters. A plain click picks none.
-    fn press_at(&mut self, spot: Point<Pixels>, cell_w: f32) {
-        self.pressed = Some(self.cell_at(spot, cell_w));
+    /// The mouse went down. A program that asked for the mouse hears it (the bytes come
+    /// back), unless Shift is held, which picks letters instead. A drag from here picks
+    /// letters. A plain click picks none.
+    fn press_at(&mut self, spot: Point<Pixels>, cell_w: f32, shift: bool) -> Vec<u8> {
         self.selection = None;
+        if self.terminal.is_mouse_tracking().unwrap_or(false) && !shift {
+            self.to_program = true;
+            return self.left_at(mouse::Action::Press, spot, cell_w);
+        }
+
+        self.pressed = Some(self.cell_at(spot, cell_w));
+        Vec::new()
+    }
+
+    /// The mouse button came up. The program hears it when it heard the press.
+    fn release_at(&mut self, spot: Point<Pixels>, cell_w: f32) -> Vec<u8> {
+        if !std::mem::take(&mut self.to_program) {
+            return Vec::new();
+        }
+        self.left_at(mouse::Action::Release, spot, cell_w)
+    }
+
+    /// The mouse moved with the button held on the program (empty unless its mode asks
+    /// to hear motion).
+    fn motion_at(&mut self, spot: Point<Pixels>, cell_w: f32) -> Vec<u8> {
+        if !self.to_program {
+            return Vec::new();
+        }
+        self.left_at(mouse::Action::Motion, spot, cell_w)
     }
 
     /// The mouse moved with the button held: pick everything from the press to here.
@@ -1652,6 +1707,13 @@ impl LiveChat {
                             cx.notify();
                         }
 
+                        // A drag the program owns: it hears the motion if it asked to.
+                        if !held {
+                            chat.to_program = false;
+                        }
+                        let motion = chat.motion_at(event.position, cell_w);
+                        let _ = chat.hidden.writer.write_all(&motion);
+
                         // Only a drag that began in this box changes what is drawn, so only
                         // that redraws. Every box hears every move in the window.
                         if !held {
@@ -1693,16 +1755,19 @@ impl LiveChat {
                             cx.notify();
                             return;
                         }
-                        chat.press_at(event.position, cell_w);
+                        let bytes = chat.press_at(event.position, cell_w, event.modifiers.shift);
+                        let _ = chat.hidden.writer.write_all(&bytes);
                     }
                     cx.notify();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |console, _: &MouseUpEvent, _, cx| {
+                cx.listener(move |console, event: &MouseUpEvent, window, cx| {
                     if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
                         chat.pressed = None;
+                        let bytes = chat.release_at(event.position, cell_advance(window));
+                        let _ = chat.hidden.writer.write_all(&bytes);
 
                         // copy-on-select: letting go of a pick copies it.
                         let picked = chat.picked().map(|pick| pick.text.clone());
@@ -1715,9 +1780,11 @@ impl LiveChat {
             // Let go outside the screen: the drag is over there too.
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(move |console, _: &MouseUpEvent, _, _| {
+                cx.listener(move |console, event: &MouseUpEvent, window, _| {
                     if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
                         chat.pressed = None;
+                        let bytes = chat.release_at(event.position, cell_advance(window));
+                        let _ = chat.hidden.writer.write_all(&bytes);
                     }
                 }),
             );
@@ -6821,6 +6888,67 @@ mod tests {
 
         chat.send_key(&Keystroke::parse("ctrl-c").unwrap());
         assert_eq!(chat.status, Status::Ready);
+    }
+
+    /// A chat whose program has turned on the mouse the way Claude does.
+    fn chat_with_mouse(program_bytes: &[u8]) -> LiveChat {
+        let dir = std::env::temp_dir();
+        let (hidden, _output) = start_hidden_terminal(&["cmd".into()], &dir, &[]).unwrap();
+        let mut chat = LiveChat::new(0, "test".into(), "Haiku", Some(CLAUDE), hidden);
+        chat.terminal.vt_write(program_bytes);
+        chat.screen = small_screen(b"");
+        chat
+    }
+
+    /// The window spot in the middle of a cell (cells 10 px wide).
+    fn spot_in(col: usize, row: usize) -> Point<Pixels> {
+        let cfg = config::now();
+        Point {
+            x: px(cfg.pad_x + col as f32 * 10. + 5.),
+            y: px(cfg.pad_y + row as f32 * config::row_height() + 5.),
+        }
+    }
+
+    #[test]
+    fn a_click_reaches_a_program_that_asks_for_the_mouse() {
+        // Mouse tracking (1000) with SGR numbers (1006), as Claude asks for them.
+        let mut chat = chat_with_mouse(b"\x1b[?1000h\x1b[?1006h");
+
+        // Column 4, row 2 (counting from 0) is column 5, row 3 for the program.
+        let bytes = chat.press_at(spot_in(4, 2), 10., false);
+        assert_eq!(bytes, b"\x1b[<0;5;3M");
+        assert!(chat.pressed.is_none());
+
+        // Letting go says so, at the cell where it happened.
+        assert_eq!(chat.release_at(spot_in(4, 2), 10.), b"\x1b[<0;5;3m");
+    }
+
+    #[test]
+    fn motion_goes_to_a_program_that_asks_for_it() {
+        // Button motion (1002): moves with the button held are reported, with 32 added.
+        let mut chat = chat_with_mouse(b"\x1b[?1002h\x1b[?1006h");
+        chat.press_at(spot_in(1, 0), 10., false);
+        assert_eq!(chat.motion_at(spot_in(3, 1), 10.), b"\x1b[<32;4;2M");
+
+        // Plain tracking (1000) hears the press and the let-go, but no motion.
+        let mut chat = chat_with_mouse(b"\x1b[?1000h\x1b[?1006h");
+        chat.press_at(spot_in(1, 0), 10., false);
+        assert!(chat.motion_at(spot_in(3, 1), 10.).is_empty());
+    }
+
+    #[test]
+    fn without_the_mouse_or_with_shift_a_drag_picks_letters() {
+        // A plain shell has no mouse tracking: the press starts a pick, nothing is sent.
+        let mut chat = chat_with_mouse(b"");
+        assert!(chat.press_at(spot_in(4, 2), 10., false).is_empty());
+        assert_eq!(chat.pressed, Some((4, 2)));
+        assert!(chat.release_at(spot_in(4, 2), 10.).is_empty());
+
+        // Shift keeps the pick even when the program has the mouse.
+        let mut chat = chat_with_mouse(b"\x1b[?1000h\x1b[?1006h");
+        assert!(chat.press_at(spot_in(4, 2), 10., true).is_empty());
+        assert_eq!(chat.pressed, Some((4, 2)));
+        assert!(chat.release_at(spot_in(4, 2), 10.).is_empty());
     }
 
     #[test]
