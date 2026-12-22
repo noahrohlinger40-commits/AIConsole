@@ -50,6 +50,7 @@ mod find;
 mod links;
 mod palette;
 mod session;
+mod ssh;
 mod termui;
 
 use std::cell::Cell;
@@ -72,7 +73,7 @@ use ghostty_vt::terminal::{Mode, Point as TermPoint, PointCoordinate, ScrollView
 use ghostty_vt::{Event, Terminal, TerminalOptions};
 use gpui::{
     AnyElement, App, Application, Bounds, ClipboardItem, Context, CursorStyle, Div, ElementId,
-    FocusHandle,
+    ExternalPaths, FocusHandle,
     FontStyle, FontWeight, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollWheelEvent, SharedString, Stateful,
     StrikethroughStyle, StyledText, TextRun, TitlebarOptions, UnderlineStyle, Window,
@@ -558,8 +559,8 @@ struct Hidden {
 enum Ring {
     /// The program printed these bytes.
     Output(Vec<u8>),
-    /// The program ended.
-    Ended,
+    /// The program ended, with this exit code when Windows gave one.
+    Ended(Option<u32>),
 }
 
 /// Start a program in a hidden terminal, plus a thread that reads everything it prints
@@ -650,8 +651,8 @@ fn start_hidden_terminal(
     // so the reader can't tell. This thread waits on the program itself instead.
     let ended = doorbell.clone();
     std::thread::spawn(move || {
-        let _ = program.wait();
-        let _ = ended.send_blocking(Ring::Ended);
+        let code = program.wait().ok().map(|status| status.exit_code());
+        let _ = ended.send_blocking(Ring::Ended(code));
     });
 
     // The reader thread: wait for the program to print, then ring the doorbell.
@@ -1326,6 +1327,8 @@ struct LiveChat {
     /// hand. The tab, the pane's top line and the sidebar row show one of them (see 8d).
     title: Option<SharedString>,
     renamed: Option<SharedString>,
+    /// What an SSH pane remembers between connections (see ssh.rs).
+    ssh: ssh::Link,
 }
 
 impl LiveChat {
@@ -1383,6 +1386,7 @@ impl LiveChat {
             agent: None,
             title: None,
             renamed: None,
+            ssh: ssh::Link::default(),
         }
     }
 
@@ -1404,6 +1408,8 @@ impl LiveChat {
                 Event::PwdChanged(uri) => {
                     if let Some(folder) = osc7_folder(&uri) {
                         self.info.folder = folder;
+                    } else {
+                        self.ssh.dir = ssh::remote_dir(&uri);
                     }
                 }
                 // OSC 0 or 2: the program named its terminal. Windows' own name for it, the
@@ -2212,6 +2218,8 @@ struct Workspace {
     focused: Option<u64>,
     /// The tabs of each pane that has more than one, in order (see 8d).
     tabs: Vec<Vec<u64>>,
+    /// The host of an SSH workspace: its panes run ssh to it (see ssh.rs).
+    remote: Option<ssh::Remote>,
 }
 
 impl Workspace {
@@ -2224,6 +2232,7 @@ impl Workspace {
             zoomed: None,
             focused: None,
             tabs: Vec::new(),
+            remote: None,
         }
     }
 
@@ -3034,9 +3043,14 @@ impl AiConsole {
         let folder = workspace.folder.clone();
         let target = self.focused.filter(|id| workspace.panes().contains(id));
 
-        let (words, shell) = shell_command();
-        let name = folder_name(&folder).into();
-        let chat = self.open_box(&words, &folder, name, shell, None, cx)?;
+        let (words, shell, name) = match &workspace.remote {
+            Some(remote) => (remote.ssh_words(), "ssh", remote.target.clone()),
+            None => {
+                let (words, shell) = shell_command();
+                (words, shell, folder_name(&folder))
+            }
+        };
+        let chat = self.open_box(&words, &folder, name.into(), shell, None, cx)?;
         chat.shown = true;
         let id = chat.id;
 
@@ -3315,17 +3329,7 @@ impl AiConsole {
         // where the app is.
         let id = self.next_id;
         self.next_id += 1;
-        let mut env = vec![
-            ("AICONSOLE_CHAT", id.to_string()),
-            ("AICONSOLE_WORKSPACE", workspace.id.to_string()),
-            // The names cmux gives its panes, so scripts written for cmux find them.
-            ("CMUX_SURFACE_ID", id.to_string()),
-            ("CMUX_WORKSPACE_ID", workspace.id.to_string()),
-        ];
-        if let Some(port) = self.port {
-            env.push(("AICONSOLE_PORT", port.to_string()));
-            env.push(("AICONSOLE_TOKEN", self.token.clone()));
-        }
+        let env = self.pane_env(id, workspace.id);
 
         let (hidden, output) = match start_hidden_terminal(words, folder, &env) {
             Ok(started) => started,
@@ -3353,38 +3357,64 @@ impl AiConsole {
         self.focused = Some(id);
         self.problem = None;
 
-        // Way 2, the doorbell: this task sleeps until the chat's threads ring,
-        // so the window never waits on Claude and never freezes.
+        self.watch_chat(id, output, cx);
+        self.chats.last_mut()
+    }
+
+    /// What a pane's program is told: which chat and workspace it is, and where the app is.
+    fn pane_env(&self, id: u64, workspace: u64) -> Vec<(&'static str, String)> {
+        let mut env = vec![
+            ("AICONSOLE_CHAT", id.to_string()),
+            ("AICONSOLE_WORKSPACE", workspace.to_string()),
+            // The names cmux gives its panes, so scripts written for cmux find them.
+            ("CMUX_SURFACE_ID", id.to_string()),
+            ("CMUX_WORKSPACE_ID", workspace.to_string()),
+        ];
+        if let Some(port) = self.port {
+            env.push(("AICONSOLE_PORT", port.to_string()));
+            env.push(("AICONSOLE_TOKEN", self.token.clone()));
+        }
+        env
+    }
+
+    /// Way 2, the doorbell: a task that sleeps until the chat's threads ring, so the window
+    /// never waits on Claude and never freezes. A reconnect starts a new one.
+    fn watch_chat(&mut self, id: u64, output: Receiver<Ring>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             while let Ok(first) = output.recv().await {
                 // Take everything else that piled up, then draw once.
                 let mut bytes = Vec::new();
-                let mut ended = false;
+                let mut ended = None;
                 let rings =
                     std::iter::once(first).chain(std::iter::from_fn(|| output.try_recv().ok()));
 
                 for ring in rings {
                     match ring {
                         Ring::Output(more) => bytes.extend(more),
-                        Ring::Ended => ended = true,
+                        Ring::Ended(code) => ended = Some(code),
                     }
                 }
 
                 // The chat may have been closed; then this task is done too.
                 let fed = this.update(cx, |console, cx| {
+                    let dropped = ended.is_some_and(|code| console.ssh_dropped(id, code));
                     let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) else {
                         return false;
                     };
                     let notices = chat.feed(&bytes);
                     // A program that ended leaves only its finished reports (see 11c).
-                    if ended {
+                    if ended.is_some() {
                         chat.status = Status::Ended;
                         chat.programs.retain(Program::lasts);
                     }
-                    let shell_ended = ended && chat.tool.is_none();
+                    let shell_ended = ended.is_some() && chat.tool.is_none() && !dropped;
 
                     for notice in notices {
                         console.notify_chat(id, notice.title, notice.body);
+                    }
+                    // A dropped SSH connection stays and tries again.
+                    if dropped {
+                        console.ssh_lost(id, cx);
                     }
                     cx.notify();
 
@@ -3401,8 +3431,6 @@ impl AiConsole {
             }
         })
         .detach();
-
-        self.chats.last_mut()
     }
 
     /// The × on a box: end that chat, and hand the keys to the tab shown in its place, else
@@ -3471,6 +3499,10 @@ impl AiConsole {
 
         // A browser pane takes its own keys (see 20).
         if self.browser_key(keystroke, cx) {
+            return;
+        }
+
+        if self.reconnect_on_key(keystroke, cx) {
             return;
         }
 
@@ -3894,6 +3926,13 @@ impl AiConsole {
             .children(self.find_bar(chat, cx))
             .children(self.close_prompt(id, cx))
             .children(cx.has_active_drag().then(|| self.drop_zones(id, cx)))
+            // Files dropped on an SSH pane are copied to its host.
+            .on_drop(cx.listener(move |console, files: &ExternalPaths, _, cx| {
+                if let Err(problem) = console.upload(id, files.paths().to_vec(), cx) {
+                    console.problem = Some(problem.into());
+                }
+                cx.notify();
+            }))
             .on_click(cx.listener(move |console, _, window, cx| {
                 console.focused = Some(id);
                 window.focus(&console.focus);
@@ -6325,12 +6364,8 @@ fn parse_git_status(text: &str) -> Option<(String, bool)> {
     Some((branch, dirty))
 }
 
-/// The folder in an OSC 7 report (`file://host/C:/Users/me/My%20Folder`).
-fn osc7_folder(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let path = &rest[rest.find('/')?..];
-
-    // Undo %20 and the like.
+/// A path from a URI with %20 and the like undone.
+fn unescape_uri(path: &str) -> Option<String> {
     let bytes = path.as_bytes();
     let mut raw = Vec::new();
     let mut i = 0;
@@ -6347,9 +6382,16 @@ fn osc7_folder(uri: &str) -> Option<PathBuf> {
             }
         }
     }
+    String::from_utf8(raw).ok()
+}
+
+/// The folder in an OSC 7 report (`file://host/C:/Users/me/My%20Folder`).
+fn osc7_folder(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path = &rest[rest.find('/')?..];
 
     // "/C:/Users" is C:\Users on Windows.
-    let text = String::from_utf8(raw).ok()?;
+    let text = unescape_uri(path)?;
     let text = text.strip_prefix('/').filter(|t| t.as_bytes().get(1) == Some(&b':'));
     let text = text?.replace('/', "\\");
     Some(PathBuf::from(text))
@@ -7388,7 +7430,7 @@ mod tests {
                     text.extend(bytes);
                 }
                 // ConPTY can pass on the last lines after the program has ended.
-                Ok(Ring::Ended) => end = end.min(Instant::now() + Duration::from_millis(500)),
+                Ok(Ring::Ended(_)) => end = end.min(Instant::now() + Duration::from_millis(500)),
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
             }
         }
