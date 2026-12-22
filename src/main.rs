@@ -51,6 +51,7 @@ mod find;
 mod links;
 mod palette;
 mod session;
+mod settings;
 mod ssh;
 mod termextras;
 mod termui;
@@ -79,7 +80,7 @@ use gpui::{
     FontStyle, FontWeight, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollWheelEvent, SharedString, Stateful,
     StrikethroughStyle, StyledText, TextRun, TitlebarOptions, UnderlineStyle, Window,
-    WindowBounds, WindowOptions, canvas, div, font, prelude::*, px, rgb, size,
+    WindowBounds, WindowOptions, canvas, div, font, prelude::*, px, size,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use windows::Data::Xml::Dom::XmlDocument;
@@ -96,6 +97,12 @@ const MAX_CHATS: usize = 8;
 
 /// The normal text and background colors (0xRRGGBB). The terminal's own font, size and
 /// colors come from the config (see 15); these are the app's.
+/// A color as the window draws it. Everything is written in the dark theme's colors, and the
+/// theme in the settings file (see 21) swaps them, so this stands in for gpui's own `rgb`.
+fn rgb(color: u32) -> gpui::Rgba {
+    gpui::rgb(settings::remap(color))
+}
+
 const TEXT: u32 = 0xe6edf3;
 const BACKGROUND: u32 = 0x0d1117;
 /// The background of selected letters.
@@ -961,7 +968,7 @@ fn selected_text(screen: &[ScreenRow], from: (usize, usize), to: (usize, usize))
 fn highlight(pieces: &[Piece], range: Range<usize>) -> Vec<Piece> {
     let cfg = config::now();
     restyle(pieces, range, |look| Look {
-        bg: Some(cfg.select_bg.unwrap_or(SELECTED)),
+        bg: Some(cfg.select_bg.unwrap_or_else(|| settings::remap(SELECTED))),
         fg: cfg.select_fg.or(look.fg),
         ..look
     })
@@ -1039,6 +1046,16 @@ fn key_bytes(encoder: &mut Encoder, terminal: &Terminal, keystroke: &Keystroke) 
     encoder.set_options_from_terminal(terminal);
     let _ = encoder.encode_to_vec(&event, &mut bytes);
     bytes
+}
+
+/// Shift+Enter in Claude is a line break, not a send. Claude reads Shift+Enter only when the
+/// terminal reports it through a keyboard mode it asked for, and ConPTY, the Windows
+/// terminal layer between this app and the program, gives no promise of that. Ctrl+J, the
+/// plain line feed, is Claude's own line break in every terminal, so that is what is sent.
+fn newline_bytes(tool: Option<Tool>, keystroke: &Keystroke) -> Option<Vec<u8>> {
+    let mods = &keystroke.modifiers;
+    let plain_shift = mods.shift && !mods.control && !mods.alt && !mods.platform;
+    (tool == Some(CLAUDE) && keystroke.key == "enter" && plain_shift).then(|| vec![b'\n'])
 }
 
 /// Map gpui's key name ("a", "7", "enter", "up") to Ghostty's key.
@@ -1170,6 +1187,10 @@ enum Shortcut {
     Color,
     Describe,
     Lane,
+    /// Custom command number n from the settings file (see 21).
+    Custom(usize),
+    /// Open aiconsole.json in an editor.
+    OpenSettings,
 }
 
 /// Every shortcut the palette lists: the action, its name, and its keys as gpui writes them.
@@ -1227,6 +1248,7 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::ZoomOut, "Smaller font", "ctrl--"),
     (Shortcut::ZoomReset, "Reset font size", "ctrl-0"),
     (Shortcut::ReloadConfig, "Reload config", "ctrl-<"),
+    (Shortcut::OpenSettings, "Open settings file", "ctrl-,"),
     (Shortcut::OpenBrowser, "Open browser (new tab)", "ctrl-shift-l"),
     // A browser pane's own keys, caught only while it has the keys (see 20.3).
     (Shortcut::Browser(PageKey::Address), "Browser: address bar", "ctrl-l"),
@@ -1261,9 +1283,18 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::Lane, "Next workspace status lane", "ctrl-alt-shift-m"),
 ];
 
-/// The app's shortcut for a key, if it is one. These are caught before the program in the
-/// box sees the key. Ctrl with a plain letter is never one: it stays the program's.
+/// The app's shortcut for a key, if it is one: the settings file's keys first (see 21), then
+/// the default keys of the actions the file left alone.
 fn shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
+    if let settings::Found::Action(action) = settings::lookup(&[keystroke.unparse()]) {
+        return Some(action);
+    }
+    default_shortcut(keystroke).filter(|&action| !settings::is_freed(action))
+}
+
+/// The default keys. These are caught before the program in the box sees the key. Ctrl with
+/// a plain letter is never one: it stays the program's.
+fn default_shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
     // gpui writes keys as "ctrl-alt-shift-d", always in that order.
     let keys = keystroke.unparse();
     let arrow = |name: &str| match name {
@@ -1330,6 +1361,7 @@ fn shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl--" => Shortcut::ZoomOut,
         "ctrl-0" => Shortcut::ZoomReset,
         "ctrl-<" | "ctrl-shift-," => Shortcut::ReloadConfig,
+        "ctrl-," => Shortcut::OpenSettings,
         "ctrl-shift-p" => Shortcut::Palette,
         "ctrl-shift-l" => Shortcut::OpenBrowser,
         "ctrl-alt-shift-u" => Shortcut::ToggleUnread,
@@ -1542,7 +1574,8 @@ impl LiveChat {
 
     fn send_key(&mut self, keystroke: &Keystroke) {
         self.jump_to_newest();
-        let bytes = key_bytes(&mut self.keys, &self.terminal, keystroke);
+        let bytes = newline_bytes(self.tool, keystroke)
+            .unwrap_or_else(|| key_bytes(&mut self.keys, &self.terminal, keystroke));
         let _ = self.hidden.writer.write_all(&bytes);
         self.shown = true;
 
@@ -3684,6 +3717,8 @@ impl AiConsole {
                 let look = &mut self.workspaces[self.active].look;
                 look.lane = Lane::after(look.lane);
             }
+            Shortcut::Custom(index) => self.run_custom(index, cx),
+            Shortcut::OpenSettings => self.open_settings_file(),
         }
     }
 
@@ -3916,8 +3951,7 @@ impl AiConsole {
         }
 
         // The app's own keys never reach the program.
-        if let Some(action) = shortcut(keystroke) {
-            self.run_shortcut(action, cx);
+        if self.app_key(keystroke, cx) {
             return;
         }
 
@@ -5738,34 +5772,15 @@ fn note_settings() -> NoteSettings {
     read_note_settings(&std::fs::read_to_string(settings_file()).unwrap_or_default())
 }
 
-/// Change one setting in the file and keep the rest. It is read like every reader reads it,
-/// comments and trailing commas allowed, and written back as plain JSON, so the comments
-/// go. A file with a mistake in it is left alone rather than replaced.
+/// Change one setting in the file and keep the rest: comments, layout and the other keys stay
+/// as the person wrote them (see 21.1). A file with a mistake in it is left alone.
 fn save_setting(
     file: &Path,
     section: &str,
     key: &str,
     value: serde_json::Value,
 ) -> std::io::Result<()> {
-    let text = std::fs::read_to_string(file).unwrap_or_default();
-    let mut all: serde_json::Value = if text.trim().is_empty() {
-        serde_json::json!({})
-    } else {
-        config::read_json(&text).map_err(std::io::Error::other)?
-    };
-    if !all.is_object() {
-        return Err(std::io::Error::other("aiconsole.json does not hold an object"));
-    }
-
-    if !all[section].is_object() {
-        all[section] = serde_json::json!({});
-    }
-    all[section][key] = value;
-
-    if let Some(folder) = file.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    std::fs::write(file, serde_json::to_string_pretty(&all).map_err(std::io::Error::other)?)
+    settings::save(file, section, key, value)
 }
 
 /// Which agent a notice is about and why, as cmux tells hooks and the command:
@@ -6731,6 +6746,7 @@ fn main() {
     // Without it the toasts don't show, but everything else still works.
     let _ = register_for_toasts();
     config::set(config::load());
+    settings::reload();
 
     Application::new().run(|cx: &mut App| {
         // Closing the window ends the app.
@@ -8672,6 +8688,36 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
 
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_sound_toggle_keeps_the_comments_and_layout() {
+        let folder = std::env::temp_dir().join(format!("aic-comments-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("aiconsole.json");
+
+        let mine = "// my settings\n{\n  // quiet at night\n  \"notifications\": {\n    \"sound\": \"default\", // loud\n  },\n  \"terminal\": {\"font-size\": 15,},\n}\n";
+        std::fs::write(&file, mine).unwrap();
+        save_setting(&file, "notifications", "sound", "none".into()).unwrap();
+
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(saved, mine.replace("\"default\"", "\"none\""));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn shift_enter_in_claude_is_a_line_feed_and_nothing_else_changes() {
+        let key = |text: &str| Keystroke::parse(text).unwrap();
+
+        assert_eq!(newline_bytes(Some(CLAUDE), &key("shift-enter")), Some(vec![b'\n']));
+
+        // Plain Enter still sends, and Codex and plain terminals keep Ghostty's own bytes.
+        assert_eq!(newline_bytes(Some(CLAUDE), &key("enter")), None);
+        assert_eq!(newline_bytes(Some(CODEX), &key("shift-enter")), None);
+        assert_eq!(newline_bytes(None, &key("shift-enter")), None);
+        assert_eq!(newline_bytes(Some(CLAUDE), &key("ctrl-shift-enter")), None);
+        assert_eq!(newline_bytes(Some(CLAUDE), &key("alt-enter")), None);
     }
 
     #[test]

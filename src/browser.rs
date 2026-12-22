@@ -21,9 +21,10 @@ use std::path::Path;
 use std::rc::Rc;
 
 use async_channel::Sender;
+use crate::rgb;
 use gpui::{
     Bounds, Context, Div, Keystroke, MouseButton, Pixels, SharedString, Stateful, Window, canvas,
-    div, fill, prelude::*, px, rgb,
+    div, fill, prelude::*, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{Value, json};
@@ -808,7 +809,7 @@ impl Browsers {
                         gpui::point(px(part.x), px(part.y)),
                         gpui::size(px(part.w), px(part.h)),
                     );
-                    window.paint_quad(fill(bounds, rgb(config::background())));
+                    window.paint_quad(fill(bounds, gpui::rgb(config::background())));
                 }
             },
         )

@@ -5,11 +5,11 @@
 // picked row and Escape closes the palette.
 
 use gpui::{
-    Context, Div, Keystroke, ParentElement, Stateful, Styled, Window, div, px, rgb,
+    Context, Div, Keystroke, ParentElement, Stateful, Styled, Window, div, px,
 };
 use gpui::{InteractiveElement, StatefulInteractiveElement};
 
-use crate::{ACTIONS, AiConsole, Shortcut, button};
+use crate::{ACTIONS, AiConsole, Shortcut, button, rgb};
 
 /// How many rows show at once.
 const SHOWN: usize = 12;
@@ -111,6 +111,16 @@ fn show_keys(keys: &str) -> String {
         .join("+")
 }
 
+/// Keys as people read them: several keys joined by commas, and a chord's keystrokes by spaces.
+fn show_chords(keys: &str) -> String {
+    let chords: Vec<String> = keys
+        .split(", ")
+        .filter(|chord| !chord.is_empty())
+        .map(|chord| chord.split(' ').map(show_keys).collect::<Vec<_>>().join(" "))
+        .collect();
+    chords.join(", ")
+}
+
 impl AiConsole {
     /// Every action, then every workspace, then every pane.
     pub fn palette_entries(&self) -> Vec<Entry> {
@@ -118,10 +128,20 @@ impl AiConsole {
             .iter()
             .map(|&(action, title, keys)| Entry {
                 title: title.to_string(),
-                hint: show_keys(keys),
+                hint: show_chords(&crate::settings::hint(action, keys)),
                 pick: Pick::Action(action),
             })
             .collect();
+
+        // The custom commands of the settings file (see 21).
+        for (index, command) in crate::settings::commands().into_iter().enumerate() {
+            let action = Shortcut::Custom(index);
+            entries.push(Entry {
+                title: command.name,
+                hint: show_chords(&crate::settings::hint(action, "")),
+                pick: Pick::Action(action),
+            });
+        }
 
         for (index, workspace) in self.workspaces.iter().enumerate() {
             let hint = if index < 9 { format!("Ctrl+Alt+{}", index + 1) } else { String::new() };

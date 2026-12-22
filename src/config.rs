@@ -192,10 +192,33 @@ fn set_color(value: &str, into: &mut Option<u32>) -> bool {
 /// aiconsole.json read the way cmux reads its own file: // comment lines and trailing
 /// commas are allowed. Every reader of the file goes through this.
 pub fn read_json(text: &str) -> Result<serde_json::Value, String> {
+    // A // comment runs to the end of its line, whether it has the line to itself or follows
+    // a value. Slashes inside a string are not one (a link).
     let mut clean = String::new();
-    for line in text.lines().filter(|line| !line.trim_start().starts_with("//")) {
-        clean.push_str(line);
-        clean.push('\n');
+    let (mut quoted, mut escaped, mut comment) = (false, false, false);
+    let mut last = ' ';
+    for c in text.chars() {
+        if comment {
+            if c == '\n' {
+                comment = false;
+                clean.push(c);
+            }
+            continue;
+        }
+        if !quoted && c == '/' && last == '/' {
+            clean.pop();
+            comment = true;
+            last = ' ';
+            continue;
+        }
+        match (quoted, escaped, c) {
+            (true, true, _) => escaped = false,
+            (true, false, '\\') => escaped = true,
+            (_, false, '"') => quoted = !quoted,
+            _ => {}
+        }
+        clean.push(c);
+        last = c;
     }
 
     // A comma before a closing bracket is allowed in cmux's file, not in JSON.
@@ -333,11 +356,11 @@ pub fn row_height() -> f32 {
 }
 
 pub fn text_color() -> u32 {
-    now().fg.unwrap_or(crate::TEXT)
+    now().fg.unwrap_or_else(|| crate::settings::remap(crate::TEXT))
 }
 
 pub fn background() -> u32 {
-    now().bg.unwrap_or(crate::BACKGROUND)
+    now().bg.unwrap_or_else(|| crate::settings::remap(crate::BACKGROUND))
 }
 
 /// The zoom after Ctrl+=, Ctrl+- (a step of 1 point) or Ctrl+0 (`None`), kept inside the limits.
@@ -469,6 +492,20 @@ some-unknown-key = whatever
         }
         assert_eq!(14. + zoom, LEAST_FONT);
         assert_eq!(zoom_step(14., zoom, None), 0.);
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::read_json;
+
+    #[test]
+    fn comments_may_follow_a_value_and_links_are_not_comments() {
+        let text = "// top\n{\n  \"a\": 1, // after\n  \"url\": \"http://x.y/z\", // c\n  \"q\": \"say \\\"//\\\"\",\n}\n";
+        let all = read_json(text).unwrap();
+        assert_eq!(all["a"], 1);
+        assert_eq!(all["url"], "http://x.y/z");
+        assert_eq!(all["q"], "say \"//\"");
     }
 }
 
