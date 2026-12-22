@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
-use gpui::Context;
+use gpui::{Context, Keystroke};
 
+use crate::settings::{self, Found};
 use crate::{AiConsole, config};
 
 /// How often the config files are checked for a change.
@@ -18,6 +19,8 @@ pub struct TermUi {
     pub palette: Option<crate::palette::PaletteState>,
     /// The config files' times at the last load.
     stamp: Vec<Option<SystemTime>>,
+    /// The keys pressed so far of a chord from the settings file (see 21).
+    chord: Vec<String>,
 }
 
 impl AiConsole {
@@ -52,8 +55,47 @@ impl AiConsole {
         }
     }
 
+    /// An app key, or the next key of a chord: true when it was one and has been dealt with.
+    /// A chord's first keys wait for the rest; a key that breaks the chord is then looked at
+    /// again as a new first key, and Escape just ends the chord.
+    pub fn app_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let mut keys = std::mem::take(&mut self.term.chord);
+        keys.push(keystroke.unparse());
+
+        match settings::lookup(&keys) {
+            Found::Action(action) => {
+                self.run_shortcut(action, cx);
+                return true;
+            }
+            Found::Chord => {
+                self.term.chord = keys;
+                return true;
+            }
+            Found::Nothing if keys.len() == 1 => {}
+            Found::Nothing => {
+                if keystroke.key == "escape" {
+                    return true;
+                }
+                return self.app_key(keystroke, cx);
+            }
+        }
+
+        // One key that is no chord: the default keys.
+        match crate::shortcut(keystroke) {
+            Some(action) => {
+                self.run_shortcut(action, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Ctrl+Shift+, or a changed file: read the config again and give it to every pane.
     pub fn reload_config(&mut self) {
+        let problems = settings::reload();
+        if let Some(first) = problems.first() {
+            self.problem = Some(first.clone().into());
+        }
         let cfg = config::load();
         config::set(cfg);
         let cfg = config::now();
