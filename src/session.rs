@@ -31,6 +31,7 @@ use super::{
     AiConsole, CLAUDE, CODEX, Layout, Node, Tool, Workspace, chat_command, folder_name,
     home_folder, settings_folder, shell_command,
 };
+use crate::ssh::Remote;
 
 /// How often a change is looked for. A change is on disk within this long.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
@@ -63,6 +64,8 @@ pub struct WindowSave {
 pub struct WorkspaceSave {
     pub name: Option<String>,
     pub folder: String,
+    /// The host of an SSH workspace, as `Remote::to_words` gives it; empty for none.
+    pub remote: Vec<String>,
     pub layout: LayoutSave,
     /// The zoomed and the focused pane, by their place in `layout.panes()`.
     pub zoomed: Option<usize>,
@@ -288,6 +291,7 @@ fn workspace_to_json(workspace: &WorkspaceSave) -> Value {
     json!({
         "name": workspace.name,
         "folder": workspace.folder,
+        "remote": workspace.remote,
         "zoomed": workspace.zoomed,
         "focused": workspace.focused,
         "zoom": workspace.zoom,
@@ -314,6 +318,11 @@ fn workspace_from_json(json: &Value) -> Option<WorkspaceSave> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
+        remote: json
+            .get("remote")
+            .and_then(Value::as_array)
+            .map(|words| words.iter().filter_map(|w| w.as_str().map(String::from)).collect())
+            .unwrap_or_default(),
         layout,
         zoomed: index("zoomed"),
         focused: index("focused"),
@@ -616,6 +625,7 @@ impl AiConsole {
         WorkspaceSave {
             name: workspace.name.as_ref().map(ToString::to_string),
             folder: workspace.folder.display().to_string(),
+            remote: workspace.remote.as_ref().map(Remote::to_words).unwrap_or_default(),
             layout,
             zoomed: place(kept.zoomed),
             focused: place(focused),
@@ -702,7 +712,10 @@ impl AiConsole {
         });
 
         let (chat, agent) = if pane.kind == Kind::Shell {
-            let (words, shell) = shell_command();
+            let (words, shell) = match &self.workspaces[self.active].remote {
+                Some(remote) => (remote.ssh_words(), "ssh"),
+                None => shell_command(),
+            };
             let chat = self.open_box(&words, &folder, name.into(), shell, None, cx)?;
 
             if let Some(text) = &pane.scrollback {
@@ -763,6 +776,7 @@ impl AiConsole {
             };
             let mut workspace = Workspace::new(id, folder);
             workspace.name = saved.name.clone().map(Into::into);
+            workspace.remote = Remote::parse(&saved.remote).ok();
             self.workspaces.push(workspace);
             self.active = self.workspaces.len() - 1;
             if saved.zoom != 0. {
@@ -1015,6 +1029,7 @@ mod tests {
                 WorkspaceSave {
                     name: None,
                     folder: "C:\\a".into(),
+                    remote: vec!["me@lab".into(), "-p".into(), "22".into()],
                     layout: LayoutSave::Grid(vec![one(shell("C:\\a", "hi")), three_tabs()]),
                     zoomed: None,
                     focused: Some(1),
@@ -1023,6 +1038,7 @@ mod tests {
                 WorkspaceSave {
                     name: Some("Docs".into()),
                     folder: "D:\\b c".into(),
+                    remote: Vec::new(),
                     layout: LayoutSave::Splits(split),
                     zoomed: Some(2),
                     focused: Some(0),
@@ -1336,6 +1352,7 @@ mod props {
                 WorkspaceSave {
                     name,
                     folder,
+                    remote: Vec::new(),
                     layout,
                     zoomed: (n > 1).then_some(n - 1),
                     focused: Some(0),

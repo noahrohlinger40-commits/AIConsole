@@ -268,6 +268,16 @@ impl AiConsole {
                 Ok(json!({ "workspace": id }))
             }
 
+            // A workspace whose panes run ssh to a host, and a file copied to it (see ssh.rs).
+            "workspace.ssh" => self.ssh_call(params, cx),
+
+            "chat.upload" => {
+                let id = self.known_chat(params)?;
+                let file = text_param(params, "path")?;
+                self.upload(id, vec![PathBuf::from(file)], cx)?;
+                Ok(json!({}))
+            }
+
             "workspace.select" => {
                 let id = number_param(params, "workspace")?;
                 let index = self.workspace_index(id);
@@ -623,6 +633,8 @@ const HELP: &[(&str, &str, &str)] = &[
     ("list-workspaces", "", "list the workspaces"),
     ("current-workspace", "", "show the workspace on screen"),
     ("new-workspace", "", "start a workspace"),
+    ("ssh", "USER@HOST [-p PORT] [-i KEYFILE] [--name N]", "start a workspace of ssh panes"),
+    ("upload", "FILE [--chat N]", "copy a file to the host of an SSH pane"),
     ("select-workspace", "N", "bring a workspace on screen"),
     ("close-workspace", "N", "close a workspace and end its programs"),
     ("rename-workspace", "NAME [--workspace N]", "rename a workspace"),
@@ -857,6 +869,8 @@ pub fn build_call(
         "list-workspaces" => ("workspace.list", json!({})),
         "current-workspace" => ("workspace.current", json!({})),
         "new-workspace" => ("workspace.new", json!({})),
+        "ssh" => ("workspace.ssh", json!({ "args": words, "name": flag("name") })),
+        "upload" => ("chat.upload", json!({ "chat": target()?, "path": said })),
         // `select-workspace 3` or `select-workspace --workspace 3`.
         "select-workspace" => ("workspace.select", json!({ "workspace": workspace()? })),
         "close-workspace" => ("workspace.close", json!({ "workspace": workspace()? })),
@@ -1301,7 +1315,7 @@ const METHODS: &[&str] = &[
     "sidebar.set_progress", "sidebar.clear_progress", "sidebar.log", "sidebar.list_log",
     "sidebar.clear_log", "sidebar.state",
     "workspace.list", "workspace.current", "workspace.new", "workspace.create",
-    "workspace.select", "workspace.close", "workspace.rename",
+    "workspace.select", "workspace.close", "workspace.rename", "workspace.ssh", "chat.upload",
 ];
 
 /// cmux's names for a method or a param, as ours: `workspace.create` is `workspace.new`,
