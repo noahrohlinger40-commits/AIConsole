@@ -38,6 +38,7 @@
 //   19. Session restore (session.rs)
 //   20. Browser panes (browser.rs)
 //   21. Other agents and the tmux shim (agents.rs)
+//   22. The window shell: tray, windows, links, updates (shell.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -52,6 +53,7 @@ mod links;
 mod palette;
 mod session;
 mod settings;
+mod shell;
 mod ssh;
 mod termextras;
 mod termui;
@@ -80,7 +82,7 @@ use gpui::{
     FontStyle, FontWeight, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollWheelEvent, SharedString, Stateful,
     StrikethroughStyle, StyledText, TextRun, TitlebarOptions, UnderlineStyle, Window,
-    WindowBounds, WindowOptions, canvas, div, font, prelude::*, px, size,
+    WindowBounds, WindowHandle, WindowOptions, canvas, div, font, prelude::*, px, size,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use windows::Data::Xml::Dom::XmlDocument;
@@ -1191,6 +1193,10 @@ enum Shortcut {
     Custom(usize),
     /// Open aiconsole.json in an editor.
     OpenSettings,
+    /// Another window, full screen, and quit the whole app (see 22).
+    NewWindow,
+    FullScreen,
+    Quit,
 }
 
 /// Every shortcut the palette lists: the action, its name, and its keys as gpui writes them.
@@ -1241,6 +1247,9 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::LastPrompt, "Back to the last prompt sent", "ctrl-shift-j"),
     (Shortcut::Prompt(true), "Jump to the prompt above", "ctrl-shift-up"),
     (Shortcut::Prompt(false), "Jump to the prompt below", "ctrl-shift-down"),
+    (Shortcut::NewWindow, "New window", "ctrl-alt-n"),
+    (Shortcut::FullScreen, "Full screen", "f11"),
+    (Shortcut::Quit, "Quit AIConsole", "ctrl-shift-q"),
     (Shortcut::Find, "Find in pane", "ctrl-shift-f"),
     (Shortcut::Clear, "Clear screen and scrollback", "ctrl-shift-k"),
     (Shortcut::CopyMode, "Copy mode", "ctrl-shift-m"),
@@ -1381,6 +1390,9 @@ fn default_shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-alt-shift-c" => Shortcut::Color,
         "ctrl-alt-shift-r" => Shortcut::Describe,
         "ctrl-alt-shift-m" => Shortcut::Lane,
+        "ctrl-alt-n" => Shortcut::NewWindow,
+        "f11" => Shortcut::FullScreen,
+        "ctrl-shift-q" => Shortcut::Quit,
         _ => return None,
     };
     Some(action)
@@ -3116,10 +3128,19 @@ struct AiConsole {
     web: browser::Browsers,
     /// Sounds, the taskbar, close warnings and the last prompt (see 11b).
     alerts: Alerts,
+    /// This window's number, 1 for the first. Each window has workspaces of its own, and
+    /// only window 1 keeps the session (see 22).
+    number: u32,
+    handle: WindowHandle<AiConsole>,
+    /// A close or a quit waiting for his answer, and his yes to the window's close.
+    leaving: Option<shell::Leaving>,
+    leave_ok: bool,
+    /// A newer release, when the check found one.
+    update: Option<SharedString>,
 }
 
 impl AiConsole {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(number: u32, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (clicked, clicks) = async_channel::unbounded();
         let token = cli::new_token();
         let hooks = listen_for_hooks(&token);
@@ -3156,6 +3177,11 @@ impl AiConsole {
             opening_tab: None,
             web: browser::Browsers::new(window, cx),
             alerts,
+            number,
+            handle: window.window_handle().downcast().expect("the window shows an AiConsole"),
+            leaving: None,
+            leave_ok: false,
+            update: None,
         };
         console.hear_deliveries(deliveries, window, cx);
 
@@ -3188,7 +3214,7 @@ impl AiConsole {
         // The hooks' doorbell: news about a chat updates its row. A port file lets
         // `aiconsole list` and the rest find this app from outside.
         if let Some((port, news, calls)) = hooks {
-            let _ = cli::write_port_file(&settings_folder(), port, &console.token);
+            let _ = cli::write_port_file(&settings_folder(), port, &console.token, number);
 
             cx.spawn_in(window, async move |this, cx| {
                 while let Ok(call) = calls.recv().await {
@@ -3228,6 +3254,9 @@ impl AiConsole {
         console.watch_config(cx);
         console.watch_session(window, cx);
         console.check_tools(true, cx);
+        if number == 1 {
+            console.watch_updates(cx);
+        }
         console
     }
 
@@ -3719,6 +3748,9 @@ impl AiConsole {
             }
             Shortcut::Custom(index) => self.run_custom(index, cx),
             Shortcut::OpenSettings => self.open_settings_file(),
+            Shortcut::NewWindow => self.new_window(cx),
+            Shortcut::FullScreen => self.toggle_fullscreen(cx),
+            Shortcut::Quit => self.quit(cx),
         }
     }
 
@@ -3929,6 +3961,12 @@ impl AiConsole {
         }
         if self.describing.is_some() {
             self.describe_key(keystroke);
+            return;
+        }
+
+        // While a window's close or a quit waits for his answer, the keys answer it (see 22).
+        if self.leaving.is_some() {
+            self.leaving_key(&keystroke.key, cx);
             return;
         }
 
@@ -4760,7 +4798,10 @@ impl Render for AiConsole {
         }
 
         // Pages show only in panes drawn now, when nothing is drawn over them (see 20).
-        let overlays = self.notes_open || self.picking.is_some() || self.term.palette.is_some();
+        let overlays = self.notes_open
+            || self.picking.is_some()
+            || self.term.palette.is_some()
+            || self.leaving.is_some();
         let covered = overlays || cx.has_active_drag();
         let shown: Vec<u64> = drawn.iter().map(|&(id, _)| id).filter(|_| !covered).collect();
         self.web.before_draw(window, &shown, self.focused);
@@ -4800,6 +4841,7 @@ impl Render for AiConsole {
                 cx.notify();
             }))
             .children(problem)
+            .children(self.update_line())
             .child(right);
 
         // The background goes under everything, around the pages (see 20).
@@ -4812,6 +4854,7 @@ impl Render for AiConsole {
             .child(panel)
             .children(self.notes_open.then(|| self.notes_panel(cx)))
             .children(self.palette_view(cx))
+            .children(self.leaving_prompt(cx))
     }
 }
 
@@ -6731,6 +6774,15 @@ fn main() {
             return;
         }
         Some("hooks") => std::process::exit(agents::hooks_command(&args)),
+
+        // An aiconsole:// link (see 22): the app that is running follows it; with none
+        // running, this run starts the app and follows it there.
+        Some(url) if shell::is_url(url) => {
+            if shell::send_url(url) {
+                return;
+            }
+        }
+        Some(word) if shell::is_local(word) => std::process::exit(shell::command(&args)),
         Some(word) if cli::is_command(word) => std::process::exit(cli::run(&args)),
 
         // The app takes no arguments, so a word it doesn't know is a typo, not a request
@@ -6749,7 +6801,7 @@ fn main() {
     settings::reload();
 
     Application::new().run(|cx: &mut App| {
-        // Closing the window ends the app.
+        // Closing the last window ends the app.
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -6757,43 +6809,76 @@ fn main() {
         })
         .detach();
 
-        // The last session (see 19), read before the window opens so it opens in its place.
-        let saved = session::load_from(&session::session_file());
-        let screens: Vec<_> = cx.displays().iter().map(|screen| screen.bounds()).collect();
-        let placed = saved.as_ref().and_then(|saved| session::saved_window(saved, &screens));
+        // The tray icon and the hide-all key (see 22.2), never on the test rig.
+        let (tray, news) = async_channel::unbounded();
+        if shell::start_tray(tray) {
+            cx.spawn(async move |cx| {
+                while let Ok(event) = news.recv().await {
+                    let _ = cx.update(|cx| shell::handle(event, cx));
+                }
+            })
+            .detach();
+        }
 
-        let bounds = Bounds::centered(None, size(px(1360.), px(760.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(placed.unwrap_or(WindowBounds::Windowed(bounds))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("AIConsole".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        cx.open_window(options, |window, cx| {
-            let console = cx.new(|cx| AiConsole::new(window, cx));
-            if let Some(saved) = saved {
-                console.update(cx, |console, cx| console.restore_session(saved, cx));
-            }
-
-            // Closing the window saves the session one last time.
-            let closing = console.clone();
-            window.on_window_should_close(cx, move |window, cx| {
-                closing.update(cx, |console, _| console.save_session(window));
-                true
-            });
-
-            let focus = console.read(cx).focus.clone();
-            window.focus(&focus);
-            console
-        })
-        .expect("could not open the AIConsole window");
+        open_console_window(cx);
         cx.activate(true);
     });
 
+    shell::stop_tray();
     cli::remove_port_file(&settings_folder());
+}
+
+/// Open a window of the app. The first one restores the last session and follows a link that
+/// started the app; the others start empty, a little down and to the right of the one before.
+fn open_console_window(cx: &mut App) {
+    let number = shell::next_window_number();
+    let first = number == 1;
+
+    // The last session (see 19), read before the window opens so it opens in its place.
+    let saved = session::load_from(&session::session_file()).filter(|_| first);
+    let screens: Vec<_> = cx.displays().iter().map(|screen| screen.bounds()).collect();
+    let placed = saved.as_ref().and_then(|saved| session::saved_window(saved, &screens));
+
+    let mut bounds = Bounds::centered(None, size(px(1360.), px(760.)), cx);
+    let step = px(32. * ((number - 1) % 6) as f32);
+    bounds.origin.x += step;
+    bounds.origin.y += step;
+    let options = WindowOptions {
+        window_bounds: Some(placed.unwrap_or(WindowBounds::Windowed(bounds))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("AIConsole".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let opened = cx.open_window(options, |window, cx| {
+        let console = cx.new(|cx| AiConsole::new(number, window, cx));
+        if let Some(saved) = saved {
+            console.update(cx, |console, cx| console.restore_session(saved, cx));
+        }
+        if first && let Some(url) = shell::take_start_url() {
+            let _ = console.update(cx, |console, cx| console.open_link(&url, cx));
+        }
+
+        // Closing the window saves the session one last time, and asks first when agents
+        // are mid-turn (see 22.1).
+        let closing = console.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            closing.update(cx, |console, cx| {
+                console.save_session(window);
+                cx.notify();
+                console.may_close()
+            })
+        });
+
+        let focus = console.read(cx).focus.clone();
+        window.focus(&focus);
+        console
+    });
+    if first {
+        opened.expect("could not open the AIConsole window");
+    }
 }
 
 // 12b. Row details: folder, git branch and listening ports
@@ -8964,6 +9049,17 @@ mod tests {
         assert_eq!(key("ctrl-shift-up"), Some(Shortcut::Prompt(true)));
         assert_eq!(key("ctrl-shift-down"), Some(Shortcut::Prompt(false)));
         assert_eq!(key("ctrl-j"), None);
+    }
+
+    #[test]
+    fn window_keys_are_caught() {
+        let key = |text: &str| shortcut(&Keystroke::parse(text).unwrap());
+        assert_eq!(key("ctrl-alt-n"), Some(Shortcut::NewWindow));
+        assert_eq!(key("f11"), Some(Shortcut::FullScreen));
+        assert_eq!(key("ctrl-shift-q"), Some(Shortcut::Quit));
+        // Plain Ctrl+Q and Ctrl+N stay the program's.
+        assert_eq!(key("ctrl-q"), None);
+        assert_eq!(key("ctrl-n"), None);
     }
 
     #[test]

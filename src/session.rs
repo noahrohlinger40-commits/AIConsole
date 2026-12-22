@@ -890,6 +890,10 @@ impl AiConsole {
 
     /// Write the session if it changed since the last write.
     pub fn save_session(&mut self, window: &Window) {
+        // Only the first window keeps the session (see 22).
+        if self.number != 1 {
+            return;
+        }
         let text = self.snapshot(window).to_json();
         if text == self.saved {
             return;

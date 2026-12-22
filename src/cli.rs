@@ -291,6 +291,9 @@ impl AiConsole {
             | "surface.move" | "surface.reorder" | "surface.drag_to_split"
             | "workspace.equalize" => self.surface_call(method, params, cx),
 
+            // Windows, the URL scheme and full screen (see 22).
+            window if window.starts_with("window.") => self.window_method(window, params, cx),
+
             _ => self.cmux_method(method, params, cx),
         }
     }
@@ -330,7 +333,11 @@ impl AiConsole {
     /// A new chat in the workspace on screen: a model starts Claude or Codex, a command
     /// starts that program, and neither starts a plain terminal, as + Terminal does
     /// (where a typed `claude` goes through the shim).
-    fn chat_new(&mut self, params: &Value, cx: &mut Context<Self>) -> Result<Value, String> {
+    pub(crate) fn chat_new(
+        &mut self,
+        params: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
         let folder = PathBuf::from(text_param(params, "folder")?);
         let model = params.get("model").and_then(Value::as_str);
         let command = params.get("command").and_then(Value::as_str);
@@ -530,54 +537,93 @@ impl AiConsole {
 
 // 14.2 Port files
 
-/// Where an app records its port: <settings>\ports\<process id>.txt.
+/// Where an app records its port: <settings>\ports\<process id>-<window number>.txt, one
+/// file for each of its windows.
 fn ports_folder(settings: &Path) -> PathBuf {
     settings.join("ports")
 }
 
-/// Record this app's port and token (two lines) so a CLI run outside it can find the app.
-/// The file is in the person's own settings folder, which other users can't read.
-pub fn write_port_file(settings: &Path, port: u16, token: &str) -> std::io::Result<()> {
+/// Record a window's port and token (two lines) and its number (a third) so a CLI run
+/// outside it can find the window. The file is in the person's own settings folder, which
+/// other users can't read.
+pub fn write_port_file(
+    settings: &Path,
+    port: u16,
+    token: &str,
+    window: u32,
+) -> std::io::Result<()> {
     let folder = ports_folder(settings);
     std::fs::create_dir_all(&folder)?;
-    let file = folder.join(format!("{}.txt", std::process::id()));
-    std::fs::write(file, format!("{port}\n{token}"))
+    let file = folder.join(format!("{}-{window}.txt", std::process::id()));
+    std::fs::write(file, format!("{port}\n{token}\n{window}"))
 }
 
-pub fn remove_port_file(settings: &Path) {
-    let file = ports_folder(settings).join(format!("{}.txt", std::process::id()));
+/// Take one window's file away, as it closes.
+pub fn remove_window_port_file(settings: &Path, window: u32) {
+    let file = ports_folder(settings).join(format!("{}-{window}.txt", std::process::id()));
     let _ = std::fs::remove_file(file);
 }
 
+/// Take away every file of this app, as it ends.
+pub fn remove_port_file(settings: &Path) {
+    let mine = format!("{}-", std::process::id());
+    let files = std::fs::read_dir(ports_folder(settings)).into_iter().flatten().flatten();
+    for file in files {
+        if file.file_name().to_string_lossy().starts_with(&mine) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
+/// A window that answers: its number, port and token.
+pub(crate) struct Window {
+    pub number: u32,
+    pub port: u16,
+    pub token: String,
+}
+
+/// Every window that still answers, newest file first. A file left by a crashed app is
+/// deleted when nothing answers on its port.
+pub(crate) fn live_windows(settings: &Path) -> Vec<Window> {
+    let mut files: Vec<_> = std::fs::read_dir(ports_folder(settings))
+        .map(|dir| dir.flatten().collect())
+        .unwrap_or_default();
+    files.sort_by_key(|file| file.metadata().and_then(|meta| meta.modified()).ok());
+
+    let mut found = Vec::new();
+    for file in files.iter().rev() {
+        let text = std::fs::read_to_string(file.path()).unwrap_or_default();
+        let mut lines = text.lines();
+        let port = lines.next().and_then(|port| port.trim().parse::<u16>().ok());
+        let token = lines.next().unwrap_or_default().trim().to_string();
+        let number = lines.next().and_then(|number| number.trim().parse().ok()).unwrap_or(1);
+
+        match port.filter(|&port| connect(port).is_ok()) {
+            Some(port) => found.push(Window { number, port, token }),
+            None => {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+    found
+}
+
 /// The port and token to use: the pane's own AICONSOLE_PORT and AICONSOLE_TOKEN, else the
-/// newest recorded port that still answers. A file left by a crashed app is deleted when
-/// it doesn't.
+/// newest window that still answers, or window AICONSOLE_WINDOW when that is set.
 pub(crate) fn find_port(settings: &Path) -> Result<(u16, String), String> {
     let port = std::env::var("AICONSOLE_PORT").ok().and_then(|port| port.parse().ok());
     if let (Some(port), Ok(token)) = (port, std::env::var("AICONSOLE_TOKEN")) {
         return Ok((port, token));
     }
 
-    let mut files: Vec<_> = std::fs::read_dir(ports_folder(settings))
-        .map(|dir| dir.flatten().collect())
-        .unwrap_or_default();
-    files.sort_by_key(|file| file.metadata().and_then(|meta| meta.modified()).ok());
-
-    for file in files.iter().rev() {
-        let text = std::fs::read_to_string(file.path()).unwrap_or_default();
-        let mut lines = text.lines();
-        let port = lines.next().and_then(|port| port.trim().parse::<u16>().ok());
-        let token = lines.next().unwrap_or_default().trim().to_string();
-
-        let alive = port.filter(|&port| connect(port).is_ok()).map(|port| (port, token));
-        match alive {
-            Some(port) => return Ok(port),
-            None => {
-                let _ = std::fs::remove_file(file.path());
-            }
-        }
+    let wanted = std::env::var("AICONSOLE_WINDOW").ok().and_then(|number| number.parse().ok());
+    let windows = live_windows(settings);
+    let pick = windows.into_iter().find(|window| wanted.is_none_or(|n: u32| n == window.number));
+    match (pick, wanted) {
+        (Some(window), _) => Ok((window.port, window.token)),
+        (None, Some(number)) => Err(format!("window {number} is not open")),
+        (None, None) => Err("AIConsole is not running".into()),
     }
-    Err("AIConsole is not running".into())
 }
 
 fn connect(port: u16) -> std::io::Result<TcpStream> {
@@ -637,6 +683,13 @@ const HELP: &[(&str, &str, &str)] = &[
     ("upload", "FILE [--chat N]", "copy a file to the host of an SSH pane"),
     ("select-workspace", "N", "bring a workspace on screen"),
     ("close-workspace", "N", "close a workspace and end its programs"),
+    ("list-windows", "", "list the open windows"),
+    ("new-window", "", "open another window"),
+    ("focus-window", "N", "bring a window to the front"),
+    ("toggle-fullscreen", "", "put the window in or out of full screen"),
+    ("install", "", "register the aiconsole:// links for this user"),
+    ("uninstall", "", "take the aiconsole:// links away"),
+    ("check-update", "", "ask GitHub whether a newer release is out"),
     ("rename-workspace", "NAME [--workspace N]", "rename a workspace"),
     ("browser", "[surface:N] COMMAND [ARGS]", "drive a browser: open, navigate, click, ..."),
     ("completion", "powershell", "print the PowerShell tab-completion script"),
@@ -874,6 +927,10 @@ pub fn build_call(
         // `select-workspace 3` or `select-workspace --workspace 3`.
         "select-workspace" => ("workspace.select", json!({ "workspace": workspace()? })),
         "close-workspace" => ("workspace.close", json!({ "workspace": workspace()? })),
+
+        // The windows commands that are not about all windows at once run in main (see 22).
+        "new-window" => ("window.new", json!({})),
+        "toggle-fullscreen" => ("window.fullscreen", json!({})),
         "rename-workspace" => {
             let name = flag("name").map_or(said.clone(), |name| name.to_string());
             let params = json!({ "workspace": flag("workspace"), "chat": own(), "name": name });
@@ -1316,6 +1373,7 @@ const METHODS: &[&str] = &[
     "sidebar.clear_log", "sidebar.state",
     "workspace.list", "workspace.current", "workspace.new", "workspace.create",
     "workspace.select", "workspace.close", "workspace.rename", "workspace.ssh", "chat.upload",
+    "window.info", "window.new", "window.show", "window.fullscreen", "window.url",
 ];
 
 /// cmux's names for a method or a param, as ours: `workspace.create` is `workspace.new`,
@@ -2166,10 +2224,36 @@ mod tests {
 
         // A live listener's file is found.
         let (port, ..) = listen_for_hooks(TOKEN).unwrap();
-        write_port_file(&settings, port, "tok").unwrap();
+        write_port_file(&settings, port, "tok", 1).unwrap();
         assert_eq!(find_port(&settings), Ok((port, "tok".to_string())));
 
         remove_port_file(&settings);
+        let _ = std::fs::remove_dir_all(&settings);
+    }
+
+    #[test]
+    fn each_window_has_its_own_port_file() {
+        let settings = std::env::temp_dir().join(format!("aic-windows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&settings);
+
+        // Two windows of this run, each with a live listener.
+        let (one, ..) = listen_for_hooks(TOKEN).unwrap();
+        let (two, ..) = listen_for_hooks(TOKEN).unwrap();
+        write_port_file(&settings, one, "a", 1).unwrap();
+        write_port_file(&settings, two, "b", 2).unwrap();
+
+        let mut numbers: Vec<u32> = live_windows(&settings).iter().map(|w| w.number).collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [1, 2]);
+
+        // Closing window 2 takes only its file away.
+        remove_window_port_file(&settings, 2);
+        let left: Vec<u32> = live_windows(&settings).iter().map(|w| w.number).collect();
+        assert_eq!(left, [1]);
+
+        // Ending the app takes the rest.
+        remove_port_file(&settings);
+        assert!(live_windows(&settings).is_empty());
         let _ = std::fs::remove_dir_all(&settings);
     }
 
@@ -2383,7 +2467,9 @@ mod tests {
             let words = if *name == "browser" { "url" } else { "left 1" };
             let text = format!("{name} {words}");
             let args: Vec<String> = text.split(' ').map(String::from).collect();
-            if matches!(*name, "help" | "completion") {
+            // These run on this side, with no app to ask (see 22).
+            let local = ["list-windows", "focus-window", "install", "uninstall", "check-update"];
+            if matches!(*name, "help" | "completion") || local.contains(name) {
                 continue;
             }
             let built = build_call(&args, Some("1"), "");
