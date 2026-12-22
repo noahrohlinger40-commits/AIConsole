@@ -55,6 +55,7 @@ dependencies = [
  "proptest",
  "raw-window-handle",
  "serde_json",
+ "ureq",
  "webview2-com",
  "windows 0.61.3",
  "windows-registry 0.5.3",

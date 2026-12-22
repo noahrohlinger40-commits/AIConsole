@@ -1,0 +1,1036 @@
+// 22. The window shell: the tray icon and the hide-all key, more windows, full screen, the
+// quit question, the aiconsole:// links, the installer's registry entries and the update
+// check.
+//
+// Anything here that could reach the person's real session from the test rig (a tray icon,
+// a global key, a registry write, a web request) is skipped while AICONSOLE_NO_TOASTS is
+// set, like toasts are.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::time::Duration;
+
+use async_channel::Sender;
+use gpui::{App, Context, Div, Window, WindowHandle, div, prelude::*, rgb};
+use serde_json::{Value, json};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_NOREPEAT, MOD_WIN, RegisterHotKey,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HWND_MESSAGE,
+    IDI_APPLICATION, IsIconic, IsWindowVisible, LoadIconW, MF_STRING, MSG, PostMessageW,
+    RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSW,
+};
+use windows::core::{HSTRING, w};
+
+use super::{
+    AiConsole, BACKGROUND, TEXT, button, cli, config, mid_turn, note_settings, settings_folder,
+    window_hwnd,
+};
+
+/// Whether this is the test rig (AICONSOLE_NO_TOASTS set).
+pub fn on_rig() -> bool {
+    std::env::var_os("AICONSOLE_NO_TOASTS").is_some()
+}
+
+// 22.1 Windows
+
+/// How many windows this run has opened. A closed window's number is not used again, so
+/// `focus-window 2` never lands on a newer window.
+static OPENED: AtomicU32 = AtomicU32::new(0);
+
+pub fn next_window_number() -> u32 {
+    OPENED.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// What closing a window or the app waits to hear.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Leaving {
+    Window,
+    App,
+}
+
+/// The question over the window while agents are mid-turn.
+pub fn leave_question(leaving: Leaving, busy: usize) -> String {
+    let who = match busy {
+        1 => "1 chat is still working".to_string(),
+        n => format!("{n} chats are still working"),
+    };
+    match leaving {
+        Leaving::Window => format!("{who}. Close this window anyway?"),
+        Leaving::App => format!("{who}. Quit AIConsole anyway?"),
+    }
+}
+
+/// Whether leaving needs an answer first: agents are mid-turn and the warning is on (the
+/// same setting as the pane close warning).
+pub fn needs_answer(busy: usize, warn: bool) -> bool {
+    busy > 0 && warn
+}
+
+fn hwnd(raw: isize) -> HWND {
+    HWND(raw as *mut std::ffi::c_void)
+}
+
+/// Put a window in front, also when it was hidden by the hide-all key or minimized.
+pub fn bring_front(window: &Window) {
+    let handle = hwnd(window_hwnd(window));
+    unsafe {
+        let how = if IsIconic(handle).as_bool() { SW_RESTORE } else { SW_SHOW };
+        let _ = ShowWindow(handle, how);
+    }
+    window.activate_window();
+}
+
+/// Every open window of this app.
+fn consoles(cx: &App) -> Vec<WindowHandle<AiConsole>> {
+    cx.windows().into_iter().filter_map(|window| window.downcast::<AiConsole>()).collect()
+}
+
+/// The handle of each window's native window.
+fn native_windows(cx: &mut App) -> Vec<isize> {
+    let handles = consoles(cx);
+    handles.iter().filter_map(|h| h.update(cx, |_, window, _| window_hwnd(window)).ok()).collect()
+}
+
+/// The hide-all key hides while any window shows, and shows them all otherwise.
+pub fn should_hide(visible: &[bool]) -> bool {
+    visible.iter().any(|&shown| shown)
+}
+
+fn toggle_all(cx: &mut App) {
+    let all = native_windows(cx);
+    let visible: Vec<bool> =
+        all.iter().map(|&raw| unsafe { IsWindowVisible(hwnd(raw)).as_bool() }).collect();
+
+    if should_hide(&visible) {
+        for raw in all {
+            let _ = unsafe { ShowWindow(hwnd(raw), SW_HIDE) };
+        }
+    } else {
+        show_all(cx);
+    }
+}
+
+/// Show every window again and put the first in front.
+fn show_all(cx: &mut App) {
+    for (n, handle) in consoles(cx).into_iter().enumerate() {
+        let _ = handle.update(cx, |_, window, _| {
+            let raw = hwnd(window_hwnd(window));
+            let _ = unsafe { ShowWindow(raw, SW_SHOW) };
+            if n == 0 {
+                bring_front(window);
+            }
+        });
+    }
+}
+
+/// How many chats are mid-turn across every window.
+fn busy_everywhere(cx: &App) -> usize {
+    consoles(cx).iter().filter_map(|h| h.read(cx).ok()).map(AiConsole::busy_chats).sum()
+}
+
+/// Quit the app now: each window saves its session first, as closing a window does.
+pub fn quit_app(cx: &mut App) {
+    for handle in consoles(cx) {
+        let _ = handle.update(cx, |console, window, _| console.save_session(window));
+    }
+    cx.quit();
+}
+
+/// Quit, asking first (in the first window) when agents are mid-turn.
+pub fn request_quit(cx: &mut App) {
+    let busy = busy_everywhere(cx);
+    if !needs_answer(busy, note_settings().warn_close) {
+        quit_app(cx);
+        return;
+    }
+
+    show_all(cx);
+    if let Some(first) = consoles(cx).first() {
+        let _ = first.update(cx, |console, _, cx| {
+            console.leaving = Some(Leaving::App);
+            cx.notify();
+        });
+    }
+}
+
+/// Open another window of the app, with workspaces of its own.
+pub fn open_window(cx: &mut App) {
+    super::open_console_window(cx);
+}
+
+impl AiConsole {
+    /// How many chats of this window are mid-turn.
+    pub fn busy_chats(&self) -> usize {
+        self.chats.iter().filter(|chat| mid_turn(chat.status)).count()
+    }
+
+    /// The window's close button: true to close now. With agents mid-turn it asks first.
+    pub fn may_close(&mut self) -> bool {
+        if self.leave_ok || !needs_answer(self.busy_chats(), note_settings().warn_close) {
+            return true;
+        }
+        self.leaving = Some(Leaving::Window);
+        false
+    }
+
+    /// Run something on this window after the current update is over (a window can't be
+    /// reached from inside its own update).
+    pub fn on_window(&self, cx: &mut Context<Self>, job: impl FnOnce(&mut Window) + 'static) {
+        let handle = self.handle;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| job(window));
+        });
+    }
+
+    /// F11: the window in or out of full screen.
+    pub fn toggle_fullscreen(&self, cx: &mut Context<Self>) {
+        self.on_window(cx, |window| window.toggle_fullscreen());
+    }
+
+    /// Ctrl+Alt+N: another window.
+    pub fn new_window(&self, cx: &mut Context<Self>) {
+        cx.defer(open_window);
+    }
+
+    /// Ctrl+Shift+Q: quit the app, with the question when it is needed.
+    pub fn quit(&self, cx: &mut Context<Self>) {
+        cx.defer(request_quit);
+    }
+
+    /// While the leave question waits: Enter leaves, Escape stays. Other keys do nothing.
+    pub fn leaving_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(leaving) = self.leaving else {
+            return;
+        };
+        match key {
+            "enter" => {
+                self.leaving = None;
+                self.leave_ok = true;
+                let handle = self.handle;
+                cx.defer(move |cx| match leaving {
+                    Leaving::App => quit_app(cx),
+                    Leaving::Window => {
+                        let _ = handle.update(cx, |console, window, _| {
+                            console.save_session(window);
+                            window.remove_window();
+                        });
+                    }
+                });
+            }
+            "escape" => self.leaving = None,
+            _ => {}
+        }
+    }
+
+    /// The question over the whole window while a leave waits for the answer.
+    pub fn leaving_prompt(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let leaving = self.leaving?;
+        let question = leave_question(leaving, self.window_or_app_busy(leaving, cx));
+
+        let leave = button("leave-anyway", "Leave (Enter)")
+            .text_color(rgb(super::CLOSE_HOVER))
+            .on_click(cx.listener(|console, _, _, cx| {
+                console.leaving_key("enter", cx);
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        let stay = button("stay-open", "Stay (Esc)").on_click(cx.listener(|console, _, _, cx| {
+            console.leaving_key("escape", cx);
+            cx.stop_propagation();
+            cx.notify();
+        }));
+
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0xf5c542))
+            .bg(rgb(0x161b22))
+            .text_color(rgb(TEXT))
+            .max_w_full()
+            .child(question)
+            .child(div().flex().flex_wrap().gap_2().child(leave).child(stay));
+
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .p_2()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::Hsla::from(rgb(BACKGROUND)).opacity(0.85))
+                .child(card),
+        )
+    }
+
+    /// The count the question names: this window's, or every window's when quitting.
+    fn window_or_app_busy(&self, leaving: Leaving, cx: &Context<Self>) -> usize {
+        match leaving {
+            Leaving::Window => self.busy_chats(),
+            Leaving::App => busy_everywhere(cx).max(self.busy_chats()),
+        }
+    }
+
+    /// The line under the title when a newer release is out.
+    pub fn update_line(&self) -> Option<Div> {
+        let words = self.update.clone()?;
+        Some(div().px_4().pt_2().text_color(rgb(super::RING)).child(words))
+    }
+
+    /// Ask GitHub once, a few seconds after the first window opens, whether a newer release
+    /// is out. One small request per start; nothing is installed.
+    pub fn watch_updates(&mut self, cx: &mut Context<Self>) {
+        if on_rig() || !update_check_on() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(8)).await;
+            let found = cx.background_executor().spawn(async { latest_release() }).await;
+
+            let _ = this.update(cx, |console, cx| {
+                if let Ok((tag, page)) = found
+                    && newer(&tag, env!("CARGO_PKG_VERSION"))
+                {
+                    console.update = Some(format!("AIConsole {tag} is out: {page}").into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The window methods of the command channel (see 14.1), and the links (see 22.4).
+    pub fn window_method(
+        &mut self,
+        method: &str,
+        params: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        match method {
+            "window.info" => Ok(json!({
+                "window": self.number,
+                "workspaces": self.workspaces.len(),
+                "chats": self.chats.len(),
+                "busy": self.busy_chats(),
+            })),
+            "window.new" => {
+                self.new_window(cx);
+                Ok(json!({}))
+            }
+            "window.show" => {
+                self.on_window(cx, bring_front_window);
+                Ok(json!({}))
+            }
+            "window.fullscreen" => {
+                self.toggle_fullscreen(cx);
+                Ok(json!({}))
+            }
+            "window.url" => {
+                let url = params["url"].as_str().ok_or("missing param: url")?;
+                self.open_link(url, cx)
+            }
+            _ => Err(format!("unknown method: {method}")),
+        }
+    }
+
+    /// Do what an aiconsole:// link says. It comes from outside the app, so it is checked
+    /// here: a folder must be a real local folder, and no link can run a command.
+    pub fn open_link(&mut self, url: &str, cx: &mut Context<Self>) -> Result<Value, String> {
+        match parse_url(url)? {
+            UrlAction::Show => {}
+            UrlAction::NewWindow => self.new_window(cx),
+            UrlAction::Focus(id) => {
+                if !self.chats.iter().any(|chat| chat.id == id) && self.web.get(id).is_none() {
+                    return Err(format!("no chat {id}"));
+                }
+                self.focus_chat(id);
+            }
+            UrlAction::NewChat { folder, model } => {
+                check_folder(&folder)?;
+                let model = model.unwrap_or_else(|| URL_MODEL.to_string());
+                let params = json!({ "folder": folder.display().to_string(), "model": model });
+                self.chat_new(&params, cx)?;
+            }
+        }
+        self.on_window(cx, bring_front_window);
+        Ok(json!({}))
+    }
+}
+
+fn bring_front_window(window: &mut Window) {
+    bring_front(window);
+}
+
+impl Drop for AiConsole {
+    /// A closed window leaves the list of windows the command line can reach.
+    fn drop(&mut self) {
+        cli::remove_window_port_file(&settings_folder(), self.number);
+    }
+}
+
+// 22.2 The tray icon and the hide-all key
+
+/// What the tray icon and the hide-all key ask for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    ToggleAll,
+    Show,
+    NewChat,
+    NewWindow,
+    Quit,
+}
+
+/// The menu: its numbers (never 0, which means nothing was picked), words and events.
+const MENU: [(usize, &str, Event); 4] = [
+    (1, "Show AIConsole", Event::Show),
+    (2, "New chat", Event::NewChat),
+    (3, "New window", Event::NewWindow),
+    (4, "Quit", Event::Quit),
+];
+
+fn menu_event(id: usize) -> Option<Event> {
+    MENU.iter().find(|(number, ..)| *number == id).map(|(.., event)| *event)
+}
+
+/// The hide-all key: Win+Alt+H (H for hide). Win+Alt letters are mostly free (the Xbox Game
+/// Bar uses G, R and a few more), Ctrl+Alt letters are AltGr on many keyboards, and Win+H
+/// alone is dictation.
+pub const HIDE_ALL_KEY: &str = "Win+Alt+H";
+const HIDE_ALL_ID: i32 = 1;
+
+const TRAY_MESSAGE: u32 = WM_APP + 1;
+
+/// Where the tray window sends its events.
+static EVENTS: Mutex<Option<Sender<Event>>> = Mutex::new(None);
+
+/// The tray window's handle, for taking the icon away at the end.
+static TRAY: AtomicIsize = AtomicIsize::new(0);
+
+/// Start the tray icon and the hide-all key on a thread of their own. Not on the test rig,
+/// where an icon or a key would reach the real session. Says whether it started.
+pub fn start_tray(events: Sender<Event>) -> bool {
+    start_tray_unless(on_rig(), events)
+}
+
+fn start_tray_unless(rig: bool, events: Sender<Event>) -> bool {
+    if rig {
+        return false;
+    }
+    if let Ok(mut slot) = EVENTS.lock() {
+        *slot = Some(events);
+    }
+    std::thread::spawn(|| unsafe { tray_loop() });
+    true
+}
+
+fn send(event: Event) {
+    let sender = EVENTS.lock().ok().and_then(|slot| slot.clone());
+    if let Some(sender) = sender {
+        let _ = sender.try_send(event);
+    }
+}
+
+/// The icon's identity for Shell_NotifyIconW.
+fn icon_data(window: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        ..Default::default()
+    }
+}
+
+/// The tray window's own message loop.
+unsafe fn tray_loop() {
+    unsafe {
+        let class = w!("AIConsoleTray");
+        let wanted = WNDCLASSW {
+            lpfnWndProc: Some(tray_proc),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        if RegisterClassW(&wanted) == 0 {
+            return;
+        }
+        let made = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!("AIConsole tray"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        );
+        let Ok(window) = made else {
+            return;
+        };
+        TRAY.store(window.0 as isize, Ordering::Relaxed);
+
+        let mut icon = icon_data(window);
+        icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        icon.uCallbackMessage = TRAY_MESSAGE;
+        icon.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        let tip = format!("AIConsole ({HIDE_ALL_KEY} hides all)");
+        let tip: Vec<u16> = tip.encode_utf16().collect();
+        icon.szTip[..tip.len()].copy_from_slice(&tip);
+        let _ = Shell_NotifyIconW(NIM_ADD, &icon);
+
+        // Another program may already own the key; then the icon still works.
+        let mods = MOD_WIN | MOD_ALT | MOD_NOREPEAT;
+        let _ = RegisterHotKey(Some(window), HIDE_ALL_ID, mods, u32::from(b'H'));
+
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+unsafe extern "system" fn tray_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_HOTKEY => send(Event::ToggleAll),
+        TRAY_MESSAGE => match lparam.0 as u32 & 0xffff {
+            WM_LBUTTONUP => send(Event::Show),
+            WM_RBUTTONUP | WM_CONTEXTMENU => unsafe { show_menu(window) },
+            _ => {}
+        },
+        _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+    LRESULT(0)
+}
+
+/// The right-click menu, shown where the pointer is.
+unsafe fn show_menu(window: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        for (number, words, _) in MENU {
+            let _ = AppendMenuW(menu, MF_STRING, number, &HSTRING::from(words));
+        }
+
+        let mut at = POINT::default();
+        let _ = GetCursorPos(&mut at);
+        // Without this the menu stays up after a click elsewhere.
+        let _ = SetForegroundWindow(window);
+        let how = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+        let picked = TrackPopupMenu(menu, how, at.x, at.y, None, window, None);
+        let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+
+        if let Some(event) = menu_event(picked.0 as usize) {
+            send(event);
+        }
+    }
+}
+
+/// Take the icon away as the app ends, so no ghost icon waits for the pointer.
+pub fn stop_tray() {
+    let raw = TRAY.swap(0, Ordering::Relaxed);
+    if raw != 0 {
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd(raw))) };
+    }
+}
+
+/// Act on a tray or hide-all event, on the app's own thread.
+pub fn handle(event: Event, cx: &mut App) {
+    match event {
+        Event::ToggleAll => toggle_all(cx),
+        Event::Show => show_all(cx),
+        Event::NewWindow => {
+            show_all(cx);
+            open_window(cx);
+        }
+        Event::NewChat => {
+            show_all(cx);
+            if let Some(first) = consoles(cx).first() {
+                let _ = first.update(cx, |console, _, cx| {
+                    console.pick_folder();
+                    cx.notify();
+                });
+            }
+        }
+        Event::Quit => request_quit(cx),
+    }
+}
+
+// 22.3 The window commands of the command line
+
+/// The words that run on this side, with no single window to ask.
+pub fn is_local(word: &str) -> bool {
+    matches!(word, "list-windows" | "focus-window" | "install" | "uninstall" | "check-update")
+}
+
+pub fn command(args: &[String]) -> i32 {
+    let (mut out, mut err) = cli::outputs();
+    let result = match args[0].as_str() {
+        "list-windows" => list_windows(),
+        "focus-window" => focus_window(args.get(1).map(String::as_str)),
+        "install" => install(on_rig(), &exe_path()).map(|()| {
+            format!("aiconsole:// links now open {}", exe_path())
+        }),
+        "uninstall" => uninstall(on_rig()).map(|()| "aiconsole:// links removed".to_string()),
+        "check-update" => check_update_text(),
+        other => Err(format!("unknown command: {other}")),
+    };
+
+    match result {
+        Ok(text) => {
+            let _ = std::io::Write::write_all(&mut out, format!("{text}\n").as_bytes());
+            0
+        }
+        Err(message) => {
+            let message = format!("aiconsole: {message}\n");
+            let _ = std::io::Write::write_all(&mut err, message.as_bytes());
+            1
+        }
+    }
+}
+
+fn exe_path() -> String {
+    std::env::current_exe().map(|exe| exe.display().to_string()).unwrap_or_default()
+}
+
+/// One line per open window: its number, workspaces and chats. `AICONSOLE_WINDOW=N` makes
+/// any other command act on window N.
+fn list_windows() -> Result<String, String> {
+    let mut windows = cli::live_windows(&settings_folder());
+    windows.sort_by_key(|window| window.number);
+    if windows.is_empty() {
+        return Err("AIConsole is not running".into());
+    }
+
+    let lines: Vec<String> = windows
+        .iter()
+        .map(|window| {
+            let info = cli::ask(window.port, &window.token, "window.info", &json!({}));
+            let info = info.unwrap_or_default();
+            let (spaces, chats) = (&info["workspaces"], &info["chats"]);
+            format!("window {}  {spaces} workspaces  {chats} chats", window.number)
+        })
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+fn focus_window(number: Option<&str>) -> Result<String, String> {
+    let number: u32 = number
+        .and_then(|number| number.parse().ok())
+        .ok_or("which window? give its number (see list-windows)")?;
+    let windows = cli::live_windows(&settings_folder());
+    let window = windows
+        .iter()
+        .find(|window| window.number == number)
+        .ok_or_else(|| format!("window {number} is not open"))?;
+
+    // This program was started by the person, so Windows lets it hand the right to come to
+    // the front to the app.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    cli::ask(window.port, &window.token, "window.show", &json!({}))?;
+    Ok("ok".into())
+}
+
+// 22.4 The aiconsole:// links
+
+/// The model a link without one starts. A link comes from outside, so it gets a middle
+/// model, not the dearest.
+const URL_MODEL: &str = "Sonnet";
+
+/// What a link asks for.
+#[derive(Debug, PartialEq)]
+pub enum UrlAction {
+    /// aiconsole://open or aiconsole://focus: bring the window up.
+    Show,
+    /// aiconsole://new-window
+    NewWindow,
+    /// aiconsole://focus?chat=3
+    Focus(u64),
+    /// aiconsole://new?folder=C%3A%5Cproject[&model=Opus]
+    NewChat { folder: PathBuf, model: Option<String> },
+}
+
+pub fn is_url(word: &str) -> bool {
+    word.get(..12).is_some_and(|start| start.eq_ignore_ascii_case("aiconsole://"))
+}
+
+/// %20 and the like back to letters.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = bytes.get(at + 1..at + 3).and_then(|pair| std::str::from_utf8(pair).ok());
+        match (bytes[at], hex.and_then(|pair| u8::from_str_radix(pair, 16).ok())) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                at += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A link into what it asks for. Nothing here can name a command to run.
+pub fn parse_url(url: &str) -> Result<UrlAction, String> {
+    if !is_url(url) {
+        return Err("not an aiconsole:// link".into());
+    }
+    let rest = &url[12..];
+    let (verb, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let verb = verb.trim_matches('/').to_ascii_lowercase();
+
+    let asked = |name: &str| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then(|| percent_decode(value))
+        })
+    };
+
+    match verb.as_str() {
+        "" | "open" => Ok(UrlAction::Show),
+        "new-window" => Ok(UrlAction::NewWindow),
+        "focus" => match asked("chat") {
+            Some(chat) => chat
+                .trim()
+                .parse()
+                .map(UrlAction::Focus)
+                .map_err(|_| "chat must be a number".to_string()),
+            None => Ok(UrlAction::Show),
+        },
+        "new" => {
+            let folder = asked("folder").ok_or("new needs ?folder=...")?;
+            Ok(UrlAction::NewChat { folder: PathBuf::from(folder), model: asked("model") })
+        }
+        other => Err(format!("unknown link: {other}")),
+    }
+}
+
+/// A link may start a chat only in a folder that exists on this PC: a network path would
+/// let a web page point Claude at a share.
+pub fn check_folder(folder: &Path) -> Result<(), String> {
+    let text = folder.to_string_lossy();
+    if text.starts_with(r"\\") || text.starts_with("//") {
+        return Err("network folders are not opened from links".into());
+    }
+    if !folder.is_absolute() || !folder.is_dir() {
+        return Err(format!("no folder {text}"));
+    }
+    Ok(())
+}
+
+/// A link was opened with no app running: it waits here until the first window is up.
+static START_URL: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn take_start_url() -> Option<String> {
+    START_URL.lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// Hand a link to the app that is running. False means none is: the link is kept and the
+/// caller starts the app, which then follows it.
+pub fn send_url(url: &str) -> bool {
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    match cli::find_port(&settings_folder()) {
+        Ok((port, token)) => {
+            if let Err(message) = cli::ask(port, &token, "window.url", &json!({ "url": url })) {
+                eprintln!("aiconsole: {message}");
+            }
+            true
+        }
+        Err(_) => {
+            if let Ok(mut slot) = START_URL.lock() {
+                *slot = Some(url.to_string());
+            }
+            false
+        }
+    }
+}
+
+// 22.5 The installer's registry entries
+
+/// Where the links live in the user's own registry.
+const LINKS_KEY: &str = r"Software\Classes\aiconsole";
+
+/// The registry values that make aiconsole:// open this exe: key, value name, value.
+pub fn link_entries(root: &str, exe: &str) -> Vec<(String, &'static str, String)> {
+    vec![
+        (root.to_string(), "", "URL:AIConsole".to_string()),
+        (root.to_string(), "URL Protocol", String::new()),
+        (format!(r"{root}\shell\open\command"), "", format!("\"{exe}\" \"%1\"")),
+    ]
+}
+
+/// Register the links for this user (no admin needed). Only an explicit `aiconsole install`
+/// does this: never at start, never on the rig.
+pub fn install(rig: bool, exe: &str) -> Result<(), String> {
+    if rig {
+        return Err("not while AICONSOLE_NO_TOASTS is set".into());
+    }
+    write_links(LINKS_KEY, exe)
+}
+
+fn write_links(root: &str, exe: &str) -> Result<(), String> {
+    for (key, name, value) in link_entries(root, exe) {
+        let made = windows_registry::CURRENT_USER.create(key).map_err(|err| err.to_string())?;
+        made.set_string(name, &value).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn uninstall(rig: bool) -> Result<(), String> {
+    if rig {
+        return Err("not while AICONSOLE_NO_TOASTS is set".into());
+    }
+    windows_registry::CURRENT_USER.remove_tree(LINKS_KEY).map_err(|err| err.to_string())
+}
+
+// 22.6 The update check
+
+/// The newest release of the public repo.
+const LATEST: &str =
+    "https://api.github.com/repos/noahrohlinger40-commits/AIConsole/releases/latest";
+
+/// The setting app.checkForUpdates in aiconsole.json: on unless it says false.
+fn update_check_on() -> bool {
+    let text = std::fs::read_to_string(super::settings_file()).unwrap_or_default();
+    let all = config::read_json(&text).unwrap_or_default();
+    all["app"]["checkForUpdates"].as_bool().unwrap_or(true)
+}
+
+/// "v1.2.3-beta" as (1, 2, 3). A missing part is 0.
+fn version_of(text: &str) -> Option<(u64, u64, u64)> {
+    let core = text.trim().trim_start_matches(['v', 'V']);
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+    let mut next = || parts.next().unwrap_or(Some(0));
+    Some((next()?, next()?, next()?))
+}
+
+/// Whether a release tag is newer than the running version. A tag that isn't a version is
+/// never newer.
+pub fn newer(tag: &str, current: &str) -> bool {
+    match (version_of(tag), version_of(current)) {
+        (Some(tag), Some(current)) => tag > current,
+        _ => false,
+    }
+}
+
+/// The tag and page of a release, from GitHub's JSON.
+pub fn release_of(text: &str) -> Option<(String, String)> {
+    let release: Value = serde_json::from_str(text).ok()?;
+    let tag = release["tag_name"].as_str()?.to_string();
+    let page = release["html_url"].as_str()?.to_string();
+    Some((tag, page))
+}
+
+/// One request to GitHub. A person starts it, or the window does a few seconds after it
+/// opens (see watch_updates).
+pub fn latest_release() -> Result<(String, String), String> {
+    // Windows' own TLS (schannel): it is the one provider this build has.
+    let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(8)))
+        .tls_config(tls)
+        .build()
+        .into();
+    let mut answer = agent
+        .get(LATEST)
+        .header("User-Agent", "AIConsole")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|err| match err {
+            ureq::Error::StatusCode(404) => "no release is published yet".to_string(),
+            other => other.to_string(),
+        })?;
+    let text = answer.body_mut().read_to_string().map_err(|err| err.to_string())?;
+    release_of(&text).ok_or_else(|| "GitHub's answer had no release".to_string())
+}
+
+fn check_update_text() -> Result<String, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let (tag, page) = latest_release()?;
+    match newer(&tag, current) {
+        true => Ok(format!("AIConsole {tag} is out (this is {current}): {page}")),
+        false => Ok(format!("AIConsole {current} is the latest ({tag})")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hide_all_hides_while_any_window_shows() {
+        assert!(should_hide(&[true, false]));
+        assert!(should_hide(&[true]));
+        assert!(!should_hide(&[false, false]));
+        // No window at all: nothing to hide, so the key shows.
+        assert!(!should_hide(&[]));
+    }
+
+    #[test]
+    fn the_tray_and_the_key_stay_off_the_rig() {
+        let (events, _heard) = async_channel::unbounded();
+        assert!(!start_tray_unless(true, events));
+        assert!(EVENTS.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn registry_writes_stay_off_the_rig() {
+        assert!(install(true, r"C:\x\aiconsole.exe").is_err());
+        assert!(uninstall(true).is_err());
+    }
+
+    #[test]
+    fn the_menu_has_the_four_things_cmux_has() {
+        assert_eq!(menu_event(1), Some(Event::Show));
+        assert_eq!(menu_event(2), Some(Event::NewChat));
+        assert_eq!(menu_event(3), Some(Event::NewWindow));
+        assert_eq!(menu_event(4), Some(Event::Quit));
+        // 0 is what the menu answers when nothing was picked.
+        assert_eq!(menu_event(0), None);
+    }
+
+    #[test]
+    fn window_numbers_count_up() {
+        let first = next_window_number();
+        assert_eq!(next_window_number(), first + 1);
+    }
+
+    #[test]
+    fn the_question_names_who_is_working() {
+        assert_eq!(
+            leave_question(Leaving::Window, 1),
+            "1 chat is still working. Close this window anyway?"
+        );
+        assert_eq!(
+            leave_question(Leaving::App, 3),
+            "3 chats are still working. Quit AIConsole anyway?"
+        );
+        assert!(needs_answer(2, true));
+        assert!(!needs_answer(2, false));
+        assert!(!needs_answer(0, true));
+    }
+
+    #[test]
+    fn links_say_open_new_and_focus() {
+        assert_eq!(parse_url("aiconsole://open"), Ok(UrlAction::Show));
+        assert_eq!(parse_url("AIConsole://open/"), Ok(UrlAction::Show));
+        assert_eq!(parse_url("aiconsole://focus"), Ok(UrlAction::Show));
+        assert_eq!(parse_url("aiconsole://focus?chat=7"), Ok(UrlAction::Focus(7)));
+        assert!(parse_url("aiconsole://focus?chat=x").is_err());
+        assert_eq!(parse_url("aiconsole://new-window"), Ok(UrlAction::NewWindow));
+
+        let new = parse_url("aiconsole://new?folder=C%3A%5Cmy%20project&model=Opus");
+        let want = UrlAction::NewChat {
+            folder: PathBuf::from(r"C:\my project"),
+            model: Some("Opus".into()),
+        };
+        assert_eq!(new, Ok(want));
+        assert!(parse_url("aiconsole://new").is_err());
+        assert!(parse_url("aiconsole://run?command=calc").is_err());
+        assert!(parse_url("https://example.com").is_err());
+    }
+
+    #[test]
+    fn a_link_cannot_name_a_command() {
+        // A command param is ignored: the action has no place to hold it.
+        let action = parse_url(r"aiconsole://new?folder=C%3A%5C&command=calc.exe").unwrap();
+        assert_eq!(action, UrlAction::NewChat { folder: PathBuf::from(r"C:\"), model: None });
+    }
+
+    #[test]
+    fn a_link_opens_only_real_local_folders() {
+        let here = std::env::temp_dir();
+        assert!(check_folder(&here).is_ok());
+        assert!(check_folder(&here.join("aic-no-such-folder-xyz")).is_err());
+        assert!(check_folder(Path::new(r"\\server\share")).is_err());
+        assert!(check_folder(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn percent_signs_that_are_not_codes_stay() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+    }
+
+    #[test]
+    fn the_registry_entries_open_the_exe_with_the_link() {
+        let entries = link_entries(LINKS_KEY, r"C:\a b\aiconsole.exe");
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().any(|(_, name, _)| *name == "URL Protocol"));
+        let command = entries.last().unwrap();
+        assert!(command.0.ends_with(r"shell\open\command"));
+        assert_eq!(command.2, r#""C:\a b\aiconsole.exe" "%1""#);
+        // Everything is under the user's own classes.
+        assert!(entries.iter().all(|(key, ..)| key.starts_with(r"Software\Classes\")));
+    }
+
+    #[test]
+    fn the_entries_reach_the_registry_and_go_again() {
+        // A scratch key of its own, so the real aiconsole:// links are never touched.
+        let root = format!(r"Software\AIConsoleTest{}", std::process::id());
+        write_links(&root, r"C:\x\aiconsole.exe").unwrap();
+
+        let open = format!(r"{root}\shell\open\command");
+        let key = windows_registry::CURRENT_USER.open(&open).unwrap();
+        assert_eq!(key.get_string("").unwrap(), r#""C:\x\aiconsole.exe" "%1""#);
+
+        windows_registry::CURRENT_USER.remove_tree(&root).unwrap();
+        assert!(windows_registry::CURRENT_USER.open(&open).is_err());
+    }
+
+    #[test]
+    fn newer_releases_compare_as_versions_not_words() {
+        assert!(newer("v0.2.0", "0.1.0"));
+        assert!(newer("1.0.0", "0.9.9"));
+        assert!(newer("v0.10.0", "0.9.0"));
+        assert!(!newer("v0.1.0", "0.1.0"));
+        assert!(!newer("v0.0.9", "0.1.0"));
+        assert!(newer("v0.2", "0.1.9"));
+        assert!(!newer("nightly", "0.1.0"));
+        assert!(!newer("v0.2.0-beta", "0.2.0"));
+    }
+
+    #[test]
+    fn a_release_answer_gives_its_tag_and_page() {
+        let text = r#"{"tag_name":"v0.2.0","html_url":"https://x.test/v0.2.0","draft":false}"#;
+        let (tag, page) = release_of(text).unwrap();
+        assert_eq!(tag, "v0.2.0");
+        assert_eq!(page, "https://x.test/v0.2.0");
+        assert!(release_of(r#"{"message":"Not Found"}"#).is_none());
+        assert!(release_of("not json").is_none());
+    }
+}
