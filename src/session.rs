@@ -72,6 +72,8 @@ pub struct WorkspaceSave {
     pub focused: Option<usize>,
     /// Its font zoom in points (see 15b); 0 is none.
     pub zoom: f32,
+    /// Its color, pin, description and status lane (see 8e).
+    pub look: crate::RowLook,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -296,6 +298,10 @@ fn workspace_to_json(workspace: &WorkspaceSave) -> Value {
         "focused": workspace.focused,
         "zoom": workspace.zoom,
         "layout": layout,
+        "color": workspace.look.color,
+        "pinned": workspace.look.pinned,
+        "note": workspace.look.note,
+        "lane": workspace.look.lane.map(crate::Lane::label),
     })
 }
 
@@ -327,6 +333,12 @@ fn workspace_from_json(json: &Value) -> Option<WorkspaceSave> {
         zoomed: index("zoomed"),
         focused: index("focused"),
         zoom: json.get("zoom").and_then(Value::as_f64).unwrap_or(0.) as f32,
+        look: crate::RowLook {
+            color: json.get("color").and_then(Value::as_u64).map(|color| color as u32),
+            pinned: json.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+            note: json.get("note").and_then(Value::as_str).unwrap_or_default().to_string(),
+            lane: json.get("lane").and_then(Value::as_str).and_then(crate::Lane::from_label),
+        },
     })
 }
 
@@ -623,14 +635,50 @@ impl AiConsole {
         };
 
         WorkspaceSave {
-            name: workspace.name.as_ref().map(ToString::to_string),
+            name: workspace.saved_name().map(|name| name.to_string()),
             folder: workspace.folder.display().to_string(),
             remote: workspace.remote.as_ref().map(Remote::to_words).unwrap_or_default(),
             layout,
             zoomed: place(kept.zoomed),
             focused: place(focused),
             zoom: self.term.zooms.get(&workspace.id).copied().unwrap_or(0.),
+            look: workspace.look.clone(),
         }
+    }
+
+    /// Keep a workspace that is about to close, with its panes, so Reopen can bring it back.
+    /// An empty one is not worth keeping.
+    pub fn remember_closed(&mut self, index: usize) {
+        let workspace = &self.workspaces[index];
+        if workspace.panes().is_empty() {
+            return;
+        }
+
+        let saved = self.workspace_save(workspace, index == self.active);
+        self.closed.push(saved);
+        if self.closed.len() > 10 {
+            self.closed.remove(0);
+        }
+    }
+
+    /// Open the workspace closed last, at the end of the list, with its panes started again
+    /// (agents resume as at start up). A blank workspace left by closing the last one makes
+    /// way for it.
+    pub fn reopen_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(saved) = self.closed.pop() else {
+            return;
+        };
+        let config = std::fs::read_to_string(settings_folder().join("aiconsole.json"));
+        let resume = auto_resume(&config.unwrap_or_default());
+        let blank = self.workspaces.len() == 1 && self.workspaces[0].panes().is_empty();
+
+        self.restore_workspaces(&[saved], resume, cx);
+        if blank {
+            self.workspaces.remove(0);
+            self.active = 0;
+        }
+        self.focused = self.workspaces[self.active].pane_for_keys();
+        self.workspaces[self.active].focused = None;
     }
 
     /// One pane's save. None for a pane that isn't kept (the setup box).
@@ -764,7 +812,25 @@ impl AiConsole {
         let resume = auto_resume(&config.unwrap_or_default());
 
         self.workspaces.clear();
-        for saved in &session.workspaces {
+        self.restore_workspaces(&session.workspaces, resume, cx);
+
+        if self.workspaces.is_empty() {
+            self.workspaces
+                .push(Workspace::new(self.next_id, home_folder()));
+            self.next_id += 1;
+        }
+
+        self.active = session.active.min(self.workspaces.len() - 1);
+        self.sidebar_open = session.sidebar_open;
+        self.focused = self.workspaces[self.active].pane_for_keys();
+        self.workspaces[self.active].focused = None;
+        self.saved = session.to_json();
+    }
+
+    /// Add each saved workspace at the end of the list, with its panes started, and leave the
+    /// last one on screen.
+    fn restore_workspaces(&mut self, list: &[WorkspaceSave], resume: bool, cx: &mut Context<Self>) {
+        for saved in list {
             let id = self.next_id;
             self.next_id += 1;
 
@@ -777,6 +843,7 @@ impl AiConsole {
             let mut workspace = Workspace::new(id, folder);
             workspace.name = saved.name.clone().map(Into::into);
             workspace.remote = Remote::parse(&saved.remote).ok();
+            workspace.look = saved.look.clone();
             self.workspaces.push(workspace);
             self.active = self.workspaces.len() - 1;
             if saved.zoom != 0. {
@@ -819,18 +886,6 @@ impl AiConsole {
                 }
             }
         }
-
-        if self.workspaces.is_empty() {
-            self.workspaces
-                .push(Workspace::new(self.next_id, home_folder()));
-            self.next_id += 1;
-        }
-
-        self.active = session.active.min(self.workspaces.len() - 1);
-        self.sidebar_open = session.sidebar_open;
-        self.focused = self.workspaces[self.active].pane_for_keys();
-        self.workspaces[self.active].focused = None;
-        self.saved = session.to_json();
     }
 
     /// Write the session if it changed since the last write.
@@ -1034,6 +1089,7 @@ mod tests {
                     zoomed: None,
                     focused: Some(1),
                     zoom: 0.,
+                    look: Default::default(),
                 },
                 WorkspaceSave {
                     name: Some("Docs".into()),
@@ -1043,6 +1099,12 @@ mod tests {
                     zoomed: Some(2),
                     focused: Some(0),
                     zoom: 2.,
+                    look: crate::RowLook {
+                        color: Some(0xf85149),
+                        pinned: true,
+                        note: "Waiting on review".into(),
+                        lane: Some(crate::Lane::Doing),
+                    },
                 },
             ],
         }
@@ -1357,6 +1419,7 @@ mod props {
                     zoomed: (n > 1).then_some(n - 1),
                     focused: Some(0),
                     zoom: (zoom * 4.).round() / 4.,
+                    look: Default::default(),
                 }
             },
         )

@@ -91,7 +91,7 @@ use windows::core::{HSTRING, IInspectable};
 const COLS: u16 = 120;
 const ROWS: u16 = 36;
 
-/// The most panes in one workspace (the grid's 4x2).
+/// The most panes in one workspace.
 const MAX_CHATS: usize = 8;
 
 /// The normal text and background colors (0xRRGGBB). The terminal's own font, size and
@@ -173,9 +173,21 @@ fn row_background(focused: bool) -> u32 {
     if focused { 0x30363d } else { 0x21262d }
 }
 
+/// Room for a chat's name in an open sidebar row: the sidebar less its padding, the row's
+/// indent and padding, and the status dot with its gap. A badge, if any, takes more.
+const ROW_NAME_WIDTH: f32 = SIDEBAR_OPEN - 16. - 12. - 16. - 18.;
+const BADGE_WIDTH: f32 = 34.;
+const PIN_WIDTH: f32 = 20.;
+const SIGN_ROW_WIDTH: f32 = 22.;
+const LANE_WIDTH: f32 = 52.;
+const DETAIL_WIDTH: f32 = SIDEBAR_OPEN - 16. - 12. - 8.;
+const TITLE_WIDTH: f32 = SIDEBAR_OPEN - 16. - 16. - 3. * 22. - 4. * 4. - 4.;
+
 /// The open sidebar shows each chat as a row.
-fn chat_row(chat: &LiveChat, focused: bool) -> Div {
+fn chat_row(chat: &LiveChat, focused: bool, cx: &App) -> Div {
     let badge = (chat.unread > 0).then(|| unread_badge(chat.unread));
+    let room = ROW_NAME_WIDTH - if badge.is_some() { BADGE_WIDTH } else { 0. };
+    let label = ellipsized(&chat.label(), px(room), UI, cx);
     let status = div()
         .text_sm()
         .text_color(rgb(chat.status.color()))
@@ -187,7 +199,7 @@ fn chat_row(chat: &LiveChat, focused: bool) -> Div {
         .items_center()
         .gap_2()
         .child(status_dot(chat.status))
-        .child(div().flex_1().truncate().child(chat.label()))
+        .child(div().flex_1().truncate().child(label))
         .children(badge);
 
     let row = div()
@@ -1139,6 +1151,25 @@ enum Shortcut {
     LastPrompt,
     /// Show the shell prompt above (true) or below the top line (OSC 133 marks).
     Prompt(bool),
+    /// Alt+1 is the first pane (0) and Alt+9 the last (8). Next or previous pane, going round.
+    FocusPane(usize),
+    CyclePane(bool),
+    /// Back and forward through the panes that had the keys (see 8e).
+    FocusBack,
+    FocusForward,
+    /// Split to the left (true) or above (false): the new pane takes that half.
+    SplitBefore(bool),
+    CloseWorkspace,
+    ReopenWorkspace,
+    /// Move the workspace on screen one place up (true) or down in the sidebar.
+    MoveWorkspace(bool),
+    /// Light the focused pane's border for a moment.
+    Flash,
+    /// A workspace's pin, color, description and status lane (see 8e).
+    Pin,
+    Color,
+    Describe,
+    Lane,
 }
 
 /// Every shortcut the palette lists: the action, its name, and its keys as gpui writes them.
@@ -1203,6 +1234,31 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::Browser(PageKey::Forward), "Browser: forward", "ctrl-]"),
     (Shortcut::Browser(PageKey::Reload), "Browser: reload", "ctrl-r"),
     (Shortcut::Browser(PageKey::DevTools), "Browser: developer tools", "f12"),
+    // Panes and workspaces (see 8e).
+    (Shortcut::FocusPane(0), "Focus pane 1", "alt-1"),
+    (Shortcut::FocusPane(1), "Focus pane 2", "alt-2"),
+    (Shortcut::FocusPane(2), "Focus pane 3", "alt-3"),
+    (Shortcut::FocusPane(3), "Focus pane 4", "alt-4"),
+    (Shortcut::FocusPane(4), "Focus pane 5", "alt-5"),
+    (Shortcut::FocusPane(5), "Focus pane 6", "alt-6"),
+    (Shortcut::FocusPane(6), "Focus pane 7", "alt-7"),
+    (Shortcut::FocusPane(7), "Focus pane 8", "alt-8"),
+    (Shortcut::FocusPane(8), "Focus last pane", "alt-9"),
+    (Shortcut::CyclePane(true), "Focus next pane", "alt-pagedown"),
+    (Shortcut::CyclePane(false), "Focus previous pane", "alt-pageup"),
+    (Shortcut::FocusBack, "Focus back", "ctrl-alt-left"),
+    (Shortcut::FocusForward, "Focus forward", "ctrl-alt-right"),
+    (Shortcut::SplitBefore(true), "Split left", "ctrl-alt-shift-d"),
+    (Shortcut::SplitBefore(false), "Split up", "ctrl-alt-shift-e"),
+    (Shortcut::CloseWorkspace, "Close workspace", "ctrl-alt-shift-w"),
+    (Shortcut::ReopenWorkspace, "Reopen closed workspace", "ctrl-alt-shift-t"),
+    (Shortcut::MoveWorkspace(true), "Move workspace up", "ctrl-alt-pageup"),
+    (Shortcut::MoveWorkspace(false), "Move workspace down", "ctrl-alt-pagedown"),
+    (Shortcut::Flash, "Flash the focused pane", "ctrl-shift-h"),
+    (Shortcut::Pin, "Pin or unpin workspace", "ctrl-alt-shift-p"),
+    (Shortcut::Color, "Next workspace color", "ctrl-alt-shift-c"),
+    (Shortcut::Describe, "Edit workspace description", "ctrl-alt-shift-r"),
+    (Shortcut::Lane, "Next workspace status lane", "ctrl-alt-shift-m"),
 ];
 
 /// The app's shortcut for a key, if it is one. These are caught before the program in the
@@ -1222,7 +1278,13 @@ fn shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         return arrow(name).map(Shortcut::Resize);
     }
     if let Some(name) = keys.strip_prefix("alt-") {
-        return arrow(name).map(Shortcut::Focus);
+        let number = name.parse::<usize>().ok().filter(|n| (1..=9).contains(n));
+        return match (arrow(name), name) {
+            (Some(dir), _) => Some(Shortcut::Focus(dir)),
+            (_, "pagedown") => Some(Shortcut::CyclePane(true)),
+            (_, "pageup") => Some(Shortcut::CyclePane(false)),
+            _ => number.map(|n| Shortcut::FocusPane(n - 1)),
+        };
     }
     // Not a return for every Ctrl+Alt+Shift key: Ctrl+Alt+Shift+U toggles unread.
     if let Some(dir) = keys.strip_prefix("ctrl-alt-shift-").and_then(arrow) {
@@ -1274,6 +1336,19 @@ fn shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-shift-j" => Shortcut::LastPrompt,
         "ctrl-shift-up" => Shortcut::Prompt(true),
         "ctrl-shift-down" => Shortcut::Prompt(false),
+        "ctrl-alt-left" => Shortcut::FocusBack,
+        "ctrl-alt-right" => Shortcut::FocusForward,
+        "ctrl-alt-shift-d" => Shortcut::SplitBefore(true),
+        "ctrl-alt-shift-e" => Shortcut::SplitBefore(false),
+        "ctrl-alt-shift-w" => Shortcut::CloseWorkspace,
+        "ctrl-alt-shift-t" => Shortcut::ReopenWorkspace,
+        "ctrl-alt-pageup" => Shortcut::MoveWorkspace(true),
+        "ctrl-alt-pagedown" => Shortcut::MoveWorkspace(false),
+        "ctrl-shift-h" => Shortcut::Flash,
+        "ctrl-alt-shift-p" => Shortcut::Pin,
+        "ctrl-alt-shift-c" => Shortcut::Color,
+        "ctrl-alt-shift-r" => Shortcut::Describe,
+        "ctrl-alt-shift-m" => Shortcut::Lane,
         _ => return None,
     };
     Some(action)
@@ -1933,14 +2008,15 @@ impl Drop for LiveChat {
 // + New chat) then splits the biggest pane along its longer side, so it still tiles itself.
 // Once a workspace is down to one pane, it goes back to the grid.
 
-/// How many boxes across and down: 1, 2 side by side, then 2x2, 3x2 and 4x2.
+/// How many boxes across and down: 1, 2 side by side, then 2x2, 3x2 and 3x3. Never more
+/// than 3 across: with 7 or 8 chats, 4 across left each terminal about 27 columns.
 fn grid_shape(chats: usize) -> (usize, usize) {
     match chats {
         0 | 1 => (1, 1),
         2 => (2, 1),
         3 | 4 => (2, 2),
         5 | 6 => (3, 2),
-        _ => (4, 2),
+        _ => (3, 3),
     }
 }
 
@@ -1949,6 +2025,12 @@ fn grid_shape(chats: usize) -> (usize, usize) {
 const GAP: f32 = 8.;
 const BOX_PAD: f32 = 8.;
 const HEADER: f32 = 28.;
+
+/// The veil over a pane that doesn't have the keys: the background's own color, part clear.
+const DIM: gpui::Rgba = gpui::Rgba { r: 0.05, g: 0.07, b: 0.09, a: 0.4 };
+
+/// What one sign on a box's top line takes, with its padding.
+const SIGN_WIDTH: f32 = 18.;
 
 /// How far one Alt+Shift+arrow moves a divider, and the least share a part keeps.
 const SHARE_STEP: f32 = 0.05;
@@ -2252,8 +2334,11 @@ enum Layout {
 struct Workspace {
     /// Stays the same when other workspaces close. Its programs get it as AICONSOLE_WORKSPACE.
     id: u64,
-    /// The name it was given; until then its row shows its folder's name.
+    /// The name it was given; until then its row shows `auto_name`.
     name: Option<SharedString>,
+    /// Its folder's name, with a number when another workspace has that name already. Fixed
+    /// when its first pane opens, so it never changes when other workspaces close.
+    auto_name: Option<SharedString>,
     /// Where its new terminals start.
     folder: PathBuf,
     layout: Layout,
@@ -2265,6 +2350,8 @@ struct Workspace {
     tabs: Vec<Vec<u64>>,
     /// The host of an SSH workspace: its panes run ssh to it (see ssh.rs).
     remote: Option<ssh::Remote>,
+    /// Its color, pin, description and status lane (see 8e).
+    look: RowLook,
 }
 
 impl Workspace {
@@ -2272,19 +2359,27 @@ impl Workspace {
         Self {
             id,
             name: None,
+            auto_name: None,
             folder,
             layout: Layout::Grid(Vec::new()),
             zoomed: None,
             focused: None,
             tabs: Vec::new(),
             remote: None,
+            look: RowLook::default(),
         }
     }
 
     fn title(&self) -> SharedString {
-        self.name
-            .clone()
-            .unwrap_or_else(|| folder_name(&self.folder).into())
+        let given = self.name.clone().or_else(|| self.auto_name.clone());
+        given.unwrap_or_else(|| folder_name(&self.folder).into())
+    }
+
+    /// The name to save: the one given, or a numbered one (a plain folder name is made again
+    /// from the folder).
+    fn saved_name(&self) -> Option<SharedString> {
+        let numbered = self.auto_name.clone().filter(|auto| auto.as_ref() != folder_name(&self.folder));
+        self.name.clone().or(numbered)
     }
 
     /// Its panes, in order.
@@ -2426,6 +2521,229 @@ fn active_after_close(active: usize, closed: usize, left: usize) -> usize {
     }
 }
 
+// 8e. Workspace looks, order and focus history
+//
+// What a workspace's row carries besides its name: a color, a pin, a line of description and
+// a status lane. Then the order of the rows (pinned ones stay on top), and the trail of panes
+// that had the keys, which Back and Forward walk.
+
+/// The colors a workspace's rail cycles through, then none.
+const RAIL_COLORS: [u32; 6] = [0xf85149, 0xf5c542, 0x7ee787, 0x39c5cf, 0xa371f7, 0xdb61a2];
+
+/// cmux's status lanes: where a workspace's work is at, set by hand.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lane {
+    Todo,
+    Doing,
+    Done,
+}
+
+impl Lane {
+    fn label(self) -> &'static str {
+        match self {
+            Lane::Todo => "To do",
+            Lane::Doing => "Doing",
+            Lane::Done => "Done",
+        }
+    }
+
+    fn color(self) -> u32 {
+        match self {
+            Lane::Todo => 0x8b949e,
+            Lane::Doing => 0x6cb6ff,
+            Lane::Done => 0x7ee787,
+        }
+    }
+
+    fn from_label(label: &str) -> Option<Lane> {
+        [Lane::Todo, Lane::Doing, Lane::Done].into_iter().find(|lane| lane.label() == label)
+    }
+
+    /// The lane after `lane`: To do, Doing, Done, then none, then To do again.
+    fn after(lane: Option<Lane>) -> Option<Lane> {
+        match lane {
+            None => Some(Lane::Todo),
+            Some(Lane::Todo) => Some(Lane::Doing),
+            Some(Lane::Doing) => Some(Lane::Done),
+            Some(Lane::Done) => None,
+        }
+    }
+}
+
+/// The color after `color` in RAIL_COLORS: the first from none, none after the last.
+fn color_after(color: Option<u32>) -> Option<u32> {
+    let at = color.and_then(|color| RAIL_COLORS.iter().position(|&c| c == color));
+    match at {
+        Some(at) => RAIL_COLORS.get(at + 1).copied(),
+        None => Some(RAIL_COLORS[0]),
+    }
+}
+
+/// A workspace's row decorations (saved with the session).
+#[derive(Clone, Default, PartialEq, Debug)]
+struct RowLook {
+    color: Option<u32>,
+    pinned: bool,
+    /// Its description, one line. Empty is none.
+    note: String,
+    lane: Option<Lane>,
+}
+
+/// Where workspace `from` lands when it is moved to place `to`. Pinned workspaces stay above
+/// the others, so a move stops at the edge of its own group.
+fn reorder_target(pinned: &[bool], from: usize, to: usize) -> usize {
+    let first_loose = pinned.iter().filter(|&&pinned| pinned).count();
+    let last = pinned.len().saturating_sub(1);
+
+    if pinned[from] {
+        to.min(first_loose.saturating_sub(1))
+    } else {
+        to.clamp(first_loose, last)
+    }
+}
+
+/// The panes that had the keys, oldest first, and where Back and Forward have gone to.
+#[derive(Default)]
+struct Trail {
+    seen: Vec<u64>,
+    at: usize,
+}
+
+impl Trail {
+    const LONGEST: usize = 50;
+
+    /// `id` has the keys now. A new place ends the part ahead, as in a browser's history.
+    fn note(&mut self, id: u64) {
+        if self.seen.get(self.at) == Some(&id) {
+            return;
+        }
+
+        self.seen.truncate((self.at + 1).min(self.seen.len()));
+        self.seen.push(id);
+        if self.seen.len() > Self::LONGEST {
+            self.seen.remove(0);
+        }
+        self.at = self.seen.len() - 1;
+    }
+
+    /// The nearest earlier pane that still `alive`, which now counts as the current one.
+    fn back(&mut self, alive: impl Fn(u64) -> bool) -> Option<u64> {
+        let found = (0..self.at).rev().find(|&at| alive(self.seen[at]))?;
+        self.at = found;
+        Some(self.seen[found])
+    }
+
+    /// The nearest later pane that still `alive`.
+    fn forward(&mut self, alive: impl Fn(u64) -> bool) -> Option<u64> {
+        let found = (self.at + 1..self.seen.len()).find(|&at| alive(self.seen[at]))?;
+        self.at = found;
+        Some(self.seen[found])
+    }
+}
+
+impl AiConsole {
+    /// Move the workspace at `from` to place `to`; the one on screen stays on screen.
+    fn move_workspace(&mut self, from: usize, to: usize) {
+        let pinned: Vec<bool> = self.workspaces.iter().map(|w| w.look.pinned).collect();
+        let to = reorder_target(&pinned, from, to);
+        if to == from {
+            return;
+        }
+
+        let shown = self.workspaces[self.active].id;
+        let moving = self.workspaces.remove(from);
+        self.workspaces.insert(to, moving);
+        self.active = self.workspace_index(shown).unwrap_or(0);
+    }
+
+    /// The workspace on screen, pinned or not. Pinned rows go first (the sort keeps the order
+    /// among each kind), so a newly pinned one lands under the ones pinned before.
+    fn toggle_pin(&mut self) {
+        let shown = self.workspaces[self.active].id;
+        let look = &mut self.workspaces[self.active].look;
+        look.pinned = !look.pinned;
+
+        self.workspaces.sort_by_key(|workspace| !workspace.look.pinned);
+        self.active = self.workspace_index(shown).unwrap_or(0);
+    }
+
+    /// Alt+1 to Alt+9: the keys go to that pane of the workspace on screen; 9 is the last.
+    fn focus_pane_number(&mut self, number: usize) {
+        let panes = self.workspaces[self.active].panes();
+        let pane = if number == 8 { panes.last() } else { panes.get(number) };
+        if let Some(&pane) = pane {
+            self.focus_chat(pane);
+        }
+    }
+
+    /// The next (true) or previous pane of the workspace on screen, going round.
+    fn cycle_pane(&mut self, next: bool) {
+        let panes = self.workspaces[self.active].panes();
+        if panes.is_empty() {
+            return;
+        }
+        let at = self.focused.and_then(|id| panes.iter().position(|&pane| pane == id));
+        let step = if next { 1 } else { panes.len() - 1 };
+        let to = at.map_or(0, |at| (at + step) % panes.len());
+        if let Some(&pane) = panes.get(to) {
+            self.focus_chat(pane);
+        }
+    }
+
+    /// Back (false) or forward (true) to a pane that still exists.
+    fn walk_trail(&mut self, forward: bool) {
+        let alive = |id: u64| {
+            self.chats.iter().any(|chat| chat.id == id) || self.web.get(id).is_some()
+        };
+        let to = if forward { self.trail.forward(alive) } else { self.trail.back(alive) };
+        if let Some(pane) = to {
+            self.focus_chat(pane);
+        }
+    }
+
+    /// Light the focused pane's border for a moment.
+    fn flash_focused(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.focused else {
+            return;
+        };
+        if let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == id) {
+            chat.flashed = Some(Instant::now());
+        }
+
+        // Draw once more when the flash ends, so the border goes back.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(cli::FLASH).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Typing the workspace on screen's description: Enter keeps it (empty clears it).
+    fn describe_key(&mut self, keystroke: &Keystroke) {
+        let Some((id, typed)) = &mut self.describing else {
+            return;
+        };
+        let plain = !keystroke.modifiers.control && !keystroke.modifiers.alt;
+
+        match keystroke.key.as_str() {
+            "enter" => {
+                let (id, note) = (*id, typed.trim().to_string());
+                if let Some(workspace) = self.workspaces.iter_mut().find(|w| w.id == id) {
+                    workspace.look.note = note;
+                }
+                self.describing = None;
+            }
+            "escape" => self.describing = None,
+            "backspace" => {
+                typed.pop();
+            }
+            "space" if plain => typed.push(' '),
+            _ if plain => typed.push_str(keystroke.key_char.as_deref().unwrap_or_default()),
+            _ => {}
+        }
+    }
+}
+
 // 8d. Tabs (cmux's surfaces)
 //
 // A pane can hold several tabs, each its own chat, and shows one. The layout names a pane by
@@ -2452,10 +2770,22 @@ fn program_path(title: &str) -> bool {
 /// How wide a name can be on a tab before it is cut short.
 const TAB_NAME_WIDTH: Pixels = px(160.);
 
+/// A font and its size, as text is drawn in them: what `ellipsized` measures with.
+type Face = (&'static str, f32);
+
+/// The terminal's font, on tabs and pane top lines.
+const MONO: Face = ("Cascadia Mono", 14.);
+
+/// The font gpui draws with where none is set, as the sidebar's rows are.
+const UI: Face = (".SystemUIFont", 16.);
+
+/// The same font at text_xs, for a row's small lines.
+const SMALL: Face = (".SystemUIFont", 12.);
+
 /// `text` cut to fit `width` with "…" at the end, by gpui's own text cutter. The `truncate`
-/// style only clipped a tab's name (checked on the rig), so the cut is made before drawing.
-fn ellipsized(text: &str, width: Pixels, cx: &App) -> String {
-    let mut wrapper = cx.text_system().line_wrapper(font("Cascadia Mono"), px(14.));
+/// style only clipped a name (checked on the rig), so the cut is made before drawing.
+fn ellipsized(text: &str, width: Pixels, face: Face, cx: &App) -> String {
+    let mut wrapper = cx.text_system().line_wrapper(font(face.0), px(face.1));
     wrapper.truncate_line(text.to_string().into(), width, "…", &mut Vec::new()).to_string()
 }
 
@@ -2708,6 +3038,12 @@ struct AiConsole {
     active: usize,
     /// The workspace being renamed, and the name typed so far.
     renaming: Option<(u64, String)>,
+    /// The workspace whose description is being typed, and the words so far.
+    describing: Option<(u64, String)>,
+    /// The panes that had the keys, for Back and Forward (see 8e).
+    trail: Trail,
+    /// Workspaces closed lately, newest last, for Reopen (see 19).
+    closed: Vec<session::WorkspaceSave>,
     /// The panes area's size at the last draw, for placing a new pane and moving focus.
     area: (f32, f32),
     /// Where the panes area starts in the window, for dragging a divider.
@@ -2763,6 +3099,9 @@ impl AiConsole {
             workspaces: vec![Workspace::new(0, home_folder())],
             active: 0,
             renaming: None,
+            describing: None,
+            trail: Trail::default(),
+            closed: Vec::new(),
             area: (0., 0.),
             panes_at: Rc::default(),
             tab_scrolls: Default::default(),
@@ -2852,6 +3191,7 @@ impl AiConsole {
         .detach();
 
         console.watch_details(cx);
+        console.watch_prs(cx);
         console.watch_config(cx);
         console.watch_session(window, cx);
         console.check_tools(true, cx);
@@ -3132,6 +3472,7 @@ impl AiConsole {
         let (workspaces, active) = (&mut self.workspaces, &mut self.active);
         switch_workspace(workspaces, active, &mut self.focused, index);
         self.renaming = None;
+        self.describing = None;
         self.picking = None;
     }
 
@@ -3154,6 +3495,7 @@ impl AiConsole {
     /// Close a workspace and end every program in it. Closing the last one leaves a new,
     /// empty one in the home folder.
     fn close_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.remember_closed(index);
         for pane in self.workspaces[index].chats() {
             self.close_chat(pane, cx);
         }
@@ -3315,6 +3657,33 @@ impl AiConsole {
             }
             Shortcut::LastPrompt => self.jump_to_last_prompt(),
             Shortcut::Prompt(up) => self.jump_to_prompt(up),
+            Shortcut::FocusPane(number) => self.focus_pane_number(number),
+            Shortcut::CyclePane(next) => self.cycle_pane(next),
+            Shortcut::FocusBack => self.walk_trail(false),
+            Shortcut::FocusForward => self.walk_trail(true),
+            Shortcut::SplitBefore(across) => {
+                self.open_terminal_at(Some((across, true)), cx);
+            }
+            Shortcut::CloseWorkspace => self.close_workspace(self.active, cx),
+            Shortcut::ReopenWorkspace => self.reopen_workspace(cx),
+            Shortcut::MoveWorkspace(up) => {
+                let to = if up { self.active.saturating_sub(1) } else { self.active + 1 };
+                self.move_workspace(self.active, to.min(count - 1));
+            }
+            Shortcut::Flash => self.flash_focused(cx),
+            Shortcut::Pin => self.toggle_pin(),
+            Shortcut::Color => {
+                let look = &mut self.workspaces[self.active].look;
+                look.color = color_after(look.color);
+            }
+            Shortcut::Describe => {
+                let workspace = &self.workspaces[self.active];
+                self.describing = Some((workspace.id, workspace.look.note.clone()));
+            }
+            Shortcut::Lane => {
+                let look = &mut self.workspaces[self.active].look;
+                look.lane = Lane::after(look.lane);
+            }
         }
     }
 
@@ -3352,6 +3721,19 @@ impl AiConsole {
         true
     }
 
+    /// An empty workspace takes the folder of its first pane, and with it a name no other
+    /// workspace has: the folder's name, numbered like panes are ("Atlas 2").
+    fn take_folder(&mut self, folder: &Path) {
+        let others: Vec<SharedString> = (self.workspaces.iter().enumerate())
+            .filter(|(index, _)| *index != self.active)
+            .map(|(_, workspace)| workspace.title())
+            .collect();
+
+        let workspace = &mut self.workspaces[self.active];
+        workspace.folder = folder.to_path_buf();
+        workspace.auto_name = Some(distinct_name(&folder_name(folder), others.iter()));
+    }
+
     /// Start a program in a new box in the workspace on screen and send the keys there.
     /// The new chat comes back so the caller can change how it starts; None when it
     /// couldn't start.
@@ -3386,11 +3768,10 @@ impl AiConsole {
             }
         };
 
-        // An empty workspace takes the folder of its first pane, and with it the name.
-        let workspace = &mut self.workspaces[self.active];
-        if workspace.panes().is_empty() {
-            workspace.folder = folder.to_path_buf();
+        if self.workspaces[self.active].panes().is_empty() {
+            self.take_folder(folder);
         }
+        let workspace = &mut self.workspaces[self.active];
         let (w, h) = self.area;
         match tab_of {
             Some(pane) => workspace.add_tab(pane, id, usize::MAX),
@@ -3509,6 +3890,10 @@ impl AiConsole {
         // While a workspace is renamed, the keys type its name.
         if self.renaming.is_some() {
             self.rename_key(keystroke);
+            return;
+        }
+        if self.describing.is_some() {
+            self.describe_key(keystroke);
             return;
         }
 
@@ -3708,7 +4093,8 @@ impl AiConsole {
         let id = workspace.id as usize;
         let open = self.sidebar_open;
         let active = index == self.active;
-        let rail = if active { 0x388bfd } else { row_background(false) };
+        let own = workspace.look.color;
+        let rail = own.unwrap_or(if active { 0x388bfd } else { row_background(false) });
 
         let head = div()
             .id(("workspace", id))
@@ -3730,6 +4116,21 @@ impl AiConsole {
                 }
                 window.focus(&console.focus);
                 cx.notify();
+            }))
+            // Dragged onto another row, a workspace takes that row's place.
+            .on_drag(
+                DraggedWorkspace { id: workspace_id, label: workspace.title() },
+                |dragged, _, _, cx| cx.new(|_| dragged.clone()),
+            )
+            .drag_over::<DraggedWorkspace>(|style, _, _, _| style.bg(rgb(SELECTED)))
+            .on_drop(cx.listener(move |console, dragged: &DraggedWorkspace, window, cx| {
+                let from = console.workspace_index(dragged.id);
+                let to = console.workspace_index(workspace_id);
+                if let (Some(from), Some(to)) = (from, to) {
+                    console.move_workspace(from, to);
+                }
+                window.focus(&console.focus);
+                cx.notify();
             }));
 
         // Like cmux, the row shows a badge while any of its panes has an unread notice.
@@ -3737,7 +4138,20 @@ impl AiConsole {
         let badge = (unread > 0).then(|| unread_badge(unread));
 
         let head = if open {
-            head.child(self.workspace_title(workspace))
+            // Room for the title: the row less its rail, padding, gaps, signs and badge.
+            let mut room = TITLE_WIDTH - if badge.is_some() { BADGE_WIDTH } else { 0. };
+            if workspace.look.pinned {
+                room -= PIN_WIDTH;
+            }
+            // The ⊞ sign shows only for splits made by hand.
+            if !matches!(workspace.layout, Layout::Splits(_)) {
+                room += SIGN_ROW_WIDTH;
+            }
+            let pin = workspace.look.pinned.then(|| {
+                div().flex_none().text_color(rgb(Status::NeedsYou.color())).child("★")
+            });
+            head.children(pin)
+                .child(self.workspace_title(workspace, room, cx))
                 .children(badge)
                 .children(self.equalize_icon(workspace, cx))
                 .child(icon(("rename", id), "✎", TEXT).on_click(cx.listener(
@@ -3772,7 +4186,7 @@ impl AiConsole {
                 let focused = self.focused == Some(pane);
                 let chat = self.chats.iter().find(|chat| chat.id == pane);
                 let look = match (chat, self.web.get(pane)) {
-                    (Some(chat), _) if open => chat_row(chat, focused).ml_3(),
+                    (Some(chat), _) if open => chat_row(chat, focused, cx).ml_3(),
                     (Some(chat), _) => chat_dot(chat, focused),
                     (None, Some(browser)) if open => self.browser_row(browser, open).ml_3(),
                     (None, Some(browser)) => self.browser_row(browser, open),
@@ -3788,13 +4202,47 @@ impl AiConsole {
             })
             .collect();
 
-        div().flex().flex_col().gap_1().child(head).children(panes)
+        let detail = open.then(|| self.workspace_detail(workspace, cx)).flatten();
+        div().flex().flex_col().gap_1().child(head).children(detail).children(panes)
+    }
+
+    /// The line under a workspace's title: its status lane and its description, or the
+    /// description as it is typed.
+    fn workspace_detail(&self, workspace: &Workspace, cx: &App) -> Option<Div> {
+        let look = &workspace.look;
+        let typing = self.describing.as_ref().filter(|(id, _)| *id == workspace.id);
+        if look.note.is_empty() && look.lane.is_none() && typing.is_none() {
+            return None;
+        }
+
+        let tag = look.lane.map(|lane| {
+            div().flex_none().text_color(rgb(lane.color())).child(lane.label())
+        });
+        let room = DETAIL_WIDTH - if look.lane.is_some() { LANE_WIDTH } else { 0. };
+
+        let words = match typing {
+            Some((_, typed)) => div()
+                .flex_1()
+                .px_1()
+                .border_1()
+                .border_color(rgb(0x388bfd))
+                .text_color(rgb(TEXT))
+                .child(format!("{typed}▏")),
+            None => {
+                let note = ellipsized(&look.note, px(room), SMALL, cx);
+                div().flex_1().text_color(rgb(0x8b949e)).child(note)
+            }
+        };
+
+        let line = div().flex().gap_2().pl_3().text_xs().children(tag);
+        Some(line.child(words))
     }
 
     /// A workspace's title. While it is renamed, the name typed so far in a blue frame,
     /// with the old name faint until typing starts.
-    fn workspace_title(&self, workspace: &Workspace) -> Div {
-        self.name_field(workspace.id, workspace.title().to_string())
+    fn workspace_title(&self, workspace: &Workspace, room: f32, cx: &App) -> Div {
+        let title = ellipsized(&workspace.title(), px(room), UI, cx);
+        self.name_field(workspace.id, title)
     }
 
     /// A workspace's or a tab's name (`now`), or while it is renamed, the new name typed so
@@ -3904,6 +4352,9 @@ impl AiConsole {
         let flashing = chat.flashed.is_some_and(|at| at.elapsed() < cli::FLASH);
         let (border, ring) = if flashing { (0xffd33d, true) } else { (border, ring) };
 
+        // The panes he is not typing in are dimmed, while there is more than one.
+        let dim = self.focused != Some(id) && self.workspaces[self.active].panes().len() > 1;
+
         // Each sign acts on this pane, so the keys go to it first.
         let split = |sign, across| {
             icon((sign, id as usize), sign, TEXT).on_click(cx.listener(
@@ -3939,12 +4390,15 @@ impl AiConsole {
             },
         ));
 
-        // A long name ends in "…" so it never pushes the × out of the box.
+        // A long name ends in "…" so it never pushes the × out of the box. What is left of
+        // the top line after the box's edges and its signs is the name's room.
         let mut words = format!("{} · {}", chat.label(), chat.model);
         if chat.scrolled_up() {
             words.push_str(" · scrolled up");
         }
-        let title = self.pane_title(id, words, cx);
+        let signs = self.alert_signs(chat, cx);
+        let room = place.w - 2. * BOX_PAD - 2. - SIGN_WIDTH * (5 + signs.len()) as f32;
+        let title = self.pane_title(id, ellipsized(&words, px(room.max(0.)), MONO, cx), cx);
 
         let header = div()
             .h(px(HEADER))
@@ -3954,7 +4408,7 @@ impl AiConsole {
             .border_color(rgb(0x30363d))
             .text_color(rgb(0x8b949e))
             .child(title)
-            .children(self.alert_signs(chat, cx))
+            .children(signs)
             .child(self.new_tab_icon(id, cx))
             .child(split_right)
             .child(split_down)
@@ -3978,6 +4432,7 @@ impl AiConsole {
             .overflow_hidden()
             .child(header)
             .child(chat.screen_view(cx))
+            .children(dim.then(|| div().absolute().top_0().left_0().size_full().bg(DIM)))
             .children(self.find_bar(chat, cx))
             .children(termextras::copy_bar(chat))
             .children(self.close_prompt(id, cx))
@@ -4245,6 +4700,9 @@ impl Render for AiConsole {
         // The advance is the space a letter takes; ch_width is only its ink, which is
         // narrower, and made the terminals wider than their boxes.
         self.sync_zoom();
+        if let Some(id) = self.focused {
+            self.trail.note(id);
+        }
         let cell_w = cell_advance(window);
         let cell_px = (cell_w.round() as u32, config::row_height() as u32);
 
@@ -4359,6 +4817,27 @@ impl Render for DraggedTab {
             .text_color(rgb(TEXT))
             .font_family("Cascadia Mono")
             .text_size(px(14.))
+            .child(self.label.clone())
+    }
+}
+
+/// A workspace row being dragged. It is also what follows the mouse: a box with its name.
+#[derive(Clone)]
+struct DraggedWorkspace {
+    id: u64,
+    label: SharedString,
+}
+
+impl Render for DraggedWorkspace {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(RING))
+            .bg(rgb(0x30363d))
+            .text_color(rgb(TEXT))
             .child(self.label.clone())
     }
 }
@@ -4519,7 +4998,7 @@ impl AiConsole {
             .bg(rgb(background))
             .text_color(rgb(color))
             .children(dot)
-            .child(self.name_field(id, ellipsized(&self.tab_label(id), TAB_NAME_WIDTH, cx)))
+            .child(self.name_field(id, ellipsized(&self.tab_label(id), TAB_NAME_WIDTH, MONO, cx)))
             .child(close);
 
         self.tab_handle(id, look, cx).flex_none()
@@ -6317,6 +6796,8 @@ struct RowInfo {
     branch: Option<String>,
     dirty: bool,
     ports: Vec<u16>,
+    /// The pull request of its branch, like "#12 open" (see 12c).
+    pr: Option<String>,
 }
 
 impl RowInfo {
@@ -6331,6 +6812,10 @@ impl RowInfo {
             None => (None, false),
         };
         let same = self.branch == branch && self.dirty == dirty && self.ports == ports;
+        // Another branch has another pull request.
+        if self.branch != branch {
+            self.pr = None;
+        }
         self.branch = branch;
         self.dirty = dirty;
         self.ports = ports;
@@ -6349,6 +6834,9 @@ fn row_details(info: &RowInfo) -> Option<Div> {
     if let Some(branch) = &info.branch {
         parts.push(format!("{branch}{}", if info.dirty { "*" } else { "" }));
     }
+    if let Some(pr) = &info.pr {
+        parts.push(format!("PR {pr}"));
+    }
     if !info.ports.is_empty() {
         let ports: Vec<String> = info.ports.iter().map(|port| format!(":{port}")).collect();
         parts.push(ports.join(" "));
@@ -6365,6 +6853,98 @@ fn row_details(info: &RowInfo) -> Option<Div> {
         .text_ellipsis()
         .child(parts.join("  "));
     Some(line)
+}
+
+// 12c. Pull request status
+//
+// A branch's pull request shows on its chat's row ("PR #12 open"), read with `gh pr view`
+// when the GitHub CLI is installed. The cost is one `gh` run per branch every five minutes,
+// in the background, and nothing at all without gh. The default branch is never asked.
+
+/// How often each branch's pull request is looked up again.
+const PR_EVERY: Duration = Duration::from_secs(300);
+
+/// What `gh pr view --json number,state,isDraft` said, as a short label: "#12 open",
+/// "#12 draft", "#12 merged". None for anything else, such as an error message.
+fn pr_label(json: &str) -> Option<String> {
+    let found: serde_json::Value = serde_json::from_str(json).ok()?;
+    let number = found.get("number")?.as_u64()?;
+    let state = found.get("state")?.as_str()?.to_lowercase();
+    let draft = found.get("isDraft").and_then(serde_json::Value::as_bool).unwrap_or(false);
+
+    Some(format!("#{number} {}", if draft && state == "open" { "draft" } else { &state }))
+}
+
+/// The pull request of the branch checked out in `folder`. None with no pull request, or
+/// when gh could not say. The window must never flash, so gh runs with no console.
+fn pull_request(gh: &Path, folder: &Path) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+
+    let output = std::process::Command::new(gh)
+        .args(["pr", "view", "--json", "number,state,isDraft"])
+        .current_dir(folder)
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+
+    output.status.success().then(|| pr_label(&String::from_utf8_lossy(&output.stdout)))?
+}
+
+impl AiConsole {
+    /// Look up every chat's pull request now and then. Does nothing without gh installed.
+    fn watch_prs(&mut self, cx: &mut Context<Self>) {
+        let Some(gh) = fresh_path().and_then(|path| find_in(&path, "gh")) else {
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            // The first look waits, so start up stays quiet.
+            cx.background_executor().timer(Duration::from_secs(20)).await;
+            loop {
+                let Ok(branches) = this.update(cx, |console, _| {
+                    let live = console.chats.iter().filter(|chat| chat.status != Status::Ended);
+                    let mut found: Vec<(PathBuf, String)> = Vec::new();
+                    for chat in live {
+                        let Some(branch) = chat.info.branch.clone() else {
+                            continue;
+                        };
+                        let pair = (chat.info.folder.clone(), branch);
+                        if !matches!(pair.1.as_str(), "main" | "master") && !found.contains(&pair) {
+                            found.push(pair);
+                        }
+                    }
+                    found
+                }) else {
+                    return;
+                };
+
+                let gh = gh.clone();
+                let labels = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ask = |(folder, _): &(PathBuf, String)| pull_request(&gh, folder);
+                        branches.into_iter().map(|pair| (ask(&pair), pair)).collect::<Vec<_>>()
+                    })
+                    .await;
+
+                let _ = this.update(cx, |console, cx| {
+                    for (label, (folder, branch)) in labels {
+                        for chat in &mut console.chats {
+                            let same = chat.info.folder == folder
+                                && chat.info.branch.as_deref() == Some(&branch);
+                            if same {
+                                chat.info.pr = label.clone();
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+
+                cx.background_executor().timer(PR_EVERY).await;
+            }
+        })
+        .detach();
+    }
 }
 
 /// One chat's look-up: its id, its git state, its ports.
@@ -7255,8 +7835,96 @@ mod tests {
         assert_eq!(grid_shape(4), (2, 2));
         assert_eq!(grid_shape(5), (3, 2));
         assert_eq!(grid_shape(6), (3, 2));
-        assert_eq!(grid_shape(7), (4, 2));
-        assert_eq!(grid_shape(8), (4, 2));
+        assert_eq!(grid_shape(7), (3, 3));
+        assert_eq!(grid_shape(8), (3, 3));
+    }
+
+    #[test]
+    fn back_and_forward_walk_the_panes_that_had_the_keys() {
+        let mut trail = Trail::default();
+        for id in [1, 2, 3, 3, 2] {
+            trail.note(id);
+        }
+        assert_eq!(trail.seen, vec![1, 2, 3, 2]);
+
+        // Pane 3 closed: Back skips it, going from 2 to the 2 before it, then to 1.
+        let alive = |id: u64| id != 3;
+        assert_eq!(trail.back(alive), Some(2));
+        assert_eq!(trail.back(alive), Some(1));
+        assert_eq!(trail.back(alive), None);
+        assert_eq!(trail.forward(alive), Some(2));
+
+        // A new place after going back ends what was ahead.
+        trail.note(9);
+        assert_eq!(trail.seen, vec![1, 2, 9]);
+        assert_eq!(trail.forward(alive), None);
+    }
+
+    #[test]
+    fn a_move_stops_at_the_edge_of_pinned_workspaces() {
+        let pinned = [true, true, false, false, false];
+        assert_eq!(reorder_target(&pinned, 0, 4), 1);
+        assert_eq!(reorder_target(&pinned, 3, 0), 2);
+        assert_eq!(reorder_target(&pinned, 2, 4), 4);
+        assert_eq!(reorder_target(&[false], 0, 3), 0);
+    }
+
+    #[test]
+    fn colors_and_lanes_cycle_back_to_none() {
+        let mut color = None;
+        for _ in 0..RAIL_COLORS.len() {
+            color = color_after(color);
+            assert!(color.is_some());
+        }
+        assert_eq!(color, Some(RAIL_COLORS[RAIL_COLORS.len() - 1]));
+        assert_eq!(color_after(color), None);
+
+        let mut lane = None;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            lane = Lane::after(lane);
+            seen.push(lane);
+        }
+        assert_eq!(seen, [Some(Lane::Todo), Some(Lane::Doing), Some(Lane::Done), None]);
+        assert_eq!(Lane::from_label("Doing"), Some(Lane::Doing));
+    }
+
+    #[test]
+    fn pane_keys_are_caught() {
+        let key = |text: &str| shortcut(&Keystroke::parse(text).unwrap());
+        assert_eq!(key("alt-1"), Some(Shortcut::FocusPane(0)));
+        assert_eq!(key("alt-9"), Some(Shortcut::FocusPane(8)));
+        assert_eq!(key("alt-0"), None);
+        assert_eq!(key("alt-left"), Some(Shortcut::Focus(Dir::Left)));
+        assert_eq!(key("alt-pagedown"), Some(Shortcut::CyclePane(true)));
+        assert_eq!(key("ctrl-alt-left"), Some(Shortcut::FocusBack));
+        assert_eq!(key("ctrl-alt-shift-left"), Some(Shortcut::MoveTab(Dir::Left)));
+        assert_eq!(key("ctrl-alt-3"), Some(Shortcut::Workspace(2)));
+    }
+
+    #[test]
+    fn a_pull_request_becomes_a_short_label() {
+        let open = r#"{"isDraft":false,"number":12,"state":"OPEN"}"#;
+        assert_eq!(pr_label(open).as_deref(), Some("#12 open"));
+        let draft = r#"{"isDraft":true,"number":7,"state":"OPEN"}"#;
+        assert_eq!(pr_label(draft).as_deref(), Some("#7 draft"));
+        let merged = r#"{"isDraft":false,"number":3,"state":"MERGED"}"#;
+        assert_eq!(pr_label(merged).as_deref(), Some("#3 merged"));
+        assert_eq!(pr_label("no pull requests found for branch"), None);
+    }
+
+    #[test]
+    fn a_workspace_shows_its_given_name_then_its_numbered_one() {
+        let mut workspace = Workspace::new(0, PathBuf::from("C:/work/Atlas"));
+        assert_eq!(workspace.title(), "Atlas");
+        assert_eq!(workspace.saved_name(), None);
+
+        workspace.auto_name = Some("Atlas 2".into());
+        assert_eq!(workspace.title(), "Atlas 2");
+        assert_eq!(workspace.saved_name(), Some("Atlas 2".into()));
+
+        workspace.name = Some("Notes".into());
+        assert_eq!(workspace.title(), "Notes");
     }
 
     #[test]
@@ -8289,7 +8957,7 @@ mod props {
         #[test]
         fn grid_shape_fits_every_chat(n in 0usize..100) {
             let (cols, rows) = grid_shape(n);
-            prop_assert!((1..=4).contains(&cols) && (1..=2).contains(&rows));
+            prop_assert!((1..=3).contains(&cols) && (1..=3).contains(&rows));
             prop_assert!(cols * rows >= n.min(8));
             let (c2, r2) = grid_shape(n + 1);
             prop_assert!(c2 * r2 >= cols * rows, "never shrinks as chats are added");
