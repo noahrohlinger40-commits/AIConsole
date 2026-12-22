@@ -20,6 +20,7 @@
 //   5. Ghostty screen
 //   6. Keys
 //   7. One chat
+//   7b. Terminal extras (termextras.rs)
 //   8. Workspaces, grid and splits
 //   9. Window
 //   10. Hooks
@@ -50,6 +51,7 @@ mod find;
 mod links;
 mod palette;
 mod session;
+mod termextras;
 mod termui;
 
 use std::cell::Cell;
@@ -717,6 +719,7 @@ struct Piece {
 }
 
 /// One terminal row: its plain text, and the pieces that color it.
+#[derive(Clone)]
 struct ScreenRow {
     text: SharedString,
     pieces: Vec<Piece>,
@@ -774,7 +777,8 @@ impl ScreenReader {
 
             while let Some(cell) = cell_iter.next() {
                 // A wide letter (emoji, Chinese) takes two cells; the second one is empty.
-                if cell.raw_cell()?.wide()? == CellWide::SpacerTail {
+                let wide = cell.raw_cell()?.wide()?;
+                if wide == CellWide::SpacerTail {
                     starts.push(starts.last().copied().unwrap_or(0));
                     x += 1;
                     continue;
@@ -801,7 +805,9 @@ impl ScreenReader {
                 if style.inverse {
                     look = look.swapped();
                 }
-                if cursor_at == Some((x, y)) {
+                // The cursor on the right half of a wide letter colors the whole letter.
+                let on_right_half = wide == CellWide::Wide && cursor_at == Some((x + 1, y));
+                if cursor_at == Some((x, y)) || on_right_half {
                     look = cursor_look(look);
                 }
 
@@ -1101,6 +1107,8 @@ enum Shortcut {
     Find,
     /// Clear the focused pane's screen and scrollback.
     Clear,
+    /// Copy mode: move a cursor through the screen and scrollback, pick and copy (see 7b).
+    CopyMode,
     /// Bigger, smaller and normal terminal font (see 15).
     ZoomIn,
     ZoomOut,
@@ -1182,6 +1190,7 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::Prompt(false), "Jump to the prompt below", "ctrl-shift-down"),
     (Shortcut::Find, "Find in pane", "ctrl-shift-f"),
     (Shortcut::Clear, "Clear screen and scrollback", "ctrl-shift-k"),
+    (Shortcut::CopyMode, "Copy mode", "ctrl-shift-m"),
     (Shortcut::ZoomIn, "Bigger font", "ctrl-="),
     (Shortcut::ZoomOut, "Smaller font", "ctrl--"),
     (Shortcut::ZoomReset, "Reset font size", "ctrl-0"),
@@ -1252,6 +1261,7 @@ fn shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-shift-i" => Shortcut::Notifications,
         "ctrl-shift-f" => Shortcut::Find,
         "ctrl-shift-k" => Shortcut::Clear,
+        "ctrl-shift-m" => Shortcut::CopyMode,
         // Shift+= is "+" on most keyboards, so Ctrl++ works too.
         "ctrl-=" | "ctrl-shift-=" | "ctrl-+" | "ctrl-shift-+" => Shortcut::ZoomIn,
         "ctrl--" => Shortcut::ZoomOut,
@@ -1303,6 +1313,10 @@ struct LiveChat {
     /// The press went to the program, so the drag and the let-go go there too.
     to_program: bool,
     selection: Option<Selection>,
+    /// Where on the scrollbar's thumb the mouse holds it, while it is dragged (see 7b).
+    bar_grab: Option<f32>,
+    /// Copy mode, while it is on (see 7b).
+    copy: Option<termextras::CopyMode>,
     /// Notices not seen yet (see 11a). The box shows a ring, the sidebar row a badge.
     unread: u32,
     osc: OscScan,
@@ -1371,6 +1385,8 @@ impl LiveChat {
             pressed: None,
             to_program: false,
             selection: None,
+            bar_grab: None,
+            copy: None,
             unread: 0,
             osc: OscScan::new(),
             programs: Vec::new(),
@@ -1559,20 +1575,26 @@ impl LiveChat {
     /// Every line the terminal still holds, oldest first: what scrolled off, then the screen.
     /// Leaves the view at the newest lines.
     fn history_lines(&mut self) -> Vec<String> {
+        let rows = self.all_rows();
+        rows.iter().map(|row| row.text.trim_end().to_string()).collect()
+    }
+
+    /// Every row the terminal still holds, oldest first. Leaves the view at the newest lines.
+    fn all_rows(&mut self) -> Vec<ScreenRow> {
         let page = usize::from(self.terminal.rows().unwrap_or(ROWS)).max(1);
         let old = self.terminal.scrollback_rows().unwrap_or(0);
-        let mut lines = Vec::new();
+        let mut all = Vec::new();
 
         for at in (0..old).step_by(page) {
             self.terminal.scroll_viewport(ScrollViewport::Row(at));
             let rows = self.reader.read(&self.terminal);
-            lines.extend(rows.iter().take(old - at).map(|row| row.text.trim_end().to_string()));
+            all.extend(rows.into_iter().take(old - at));
         }
 
         self.terminal.scroll_viewport(ScrollViewport::Bottom);
         self.refresh_screen();
-        lines.extend(self.screen.iter().map(|row| row.text.trim_end().to_string()));
-        lines
+        all.extend(self.screen.iter().cloned());
+        all
     }
 
     /// Read the screen again, and the matches the find bar shows on it.
@@ -1628,6 +1650,7 @@ impl LiveChat {
 
     /// The mouse button came up. The program hears it when it heard the press.
     fn release_at(&mut self, spot: Point<Pixels>, cell_w: f32) -> Vec<u8> {
+        self.bar_grab = None;
         if !std::mem::take(&mut self.to_program) {
             return Vec::new();
         }
@@ -1718,6 +1741,10 @@ impl LiveChat {
                         // that redraws. Every box hears every move in the window.
                         if !held {
                             chat.pressed = None;
+                            chat.bar_grab = None;
+                        } else if chat.bar_grab.is_some() {
+                            chat.bar_drag(event.position.y);
+                            cx.notify();
                         } else if chat.pressed.is_some() {
                             chat.drag_to(event.position, cell_w);
                             cx.notify();
@@ -1755,8 +1782,14 @@ impl LiveChat {
                             cx.notify();
                             return;
                         }
+                        // Ctrl+click on a file path shows it in Explorer.
+                        if ctrl && chat.open_path_at(event.position, cell_w) {
+                            cx.notify();
+                            return;
+                        }
                         let bytes = chat.press_at(event.position, cell_w, event.modifiers.shift);
                         let _ = chat.hidden.writer.write_all(&bytes);
+                        chat.pick_run(event.position, cell_w, event.click_count);
                     }
                     cx.notify();
                 }),
@@ -1794,18 +1827,20 @@ impl LiveChat {
 
         // Each row is one line of text drawn in pieces, each with its own colors.
         let picked = self.picked();
+        let top = self.terminal.scrollbar().map_or(0, |bar| bar.offset as usize);
         let rows = self.screen.iter().enumerate().map(|(y, row)| {
             let mut pieces = self.marked(y, row);
             let range = picked.and_then(|pick| selected_bytes(row, y, pick.from, pick.to));
             if let Some(range) = range {
                 pieces = highlight(&pieces, range);
             }
+            let pieces = self.copy_marks(y, top, row, pieces);
             let runs = pieces.iter().map(text_run).collect();
             let text = StyledText::new(row.text.clone()).with_runs(runs);
             div().whitespace_nowrap().child(text)
         });
 
-        screen.children(rows)
+        screen.children(rows).children(self.scroll_bar(cx))
     }
 }
 
@@ -3181,6 +3216,7 @@ impl AiConsole {
                 | Shortcut::JumpToUnread
                 | Shortcut::Notifications
                 | Shortcut::Find
+                | Shortcut::CopyMode
                 | Shortcut::ZoomIn
                 | Shortcut::ZoomOut
                 | Shortcut::ZoomReset
@@ -3222,6 +3258,7 @@ impl AiConsole {
             Shortcut::Notifications => self.notes_open = !self.notes_open,
             Shortcut::Find => self.toggle_find(),
             Shortcut::Clear => self.clear_focused(),
+            Shortcut::CopyMode => self.toggle_copy_mode(),
             Shortcut::ZoomIn => self.zoom(Some(1.)),
             Shortcut::ZoomOut => self.zoom(Some(-1.)),
             Shortcut::ZoomReset => self.zoom(None),
@@ -3478,6 +3515,14 @@ impl AiConsole {
         let Some(chat) = self.chats.iter_mut().find(|chat| Some(chat.id) == focused) else {
             return;
         };
+
+        // Copy mode takes every key while it is on.
+        if let Some(copied) = chat.copy_key(keystroke) {
+            if let Some(text) = copied {
+                termextras::put_on_clipboard(cx, text);
+            }
+            return;
+        }
 
         // The find bar takes the typing while it is open.
         if chat.find_key(keystroke) {
@@ -3892,6 +3937,7 @@ impl AiConsole {
             .child(header)
             .child(chat.screen_view(cx))
             .children(self.find_bar(chat, cx))
+            .children(termextras::copy_bar(chat))
             .children(self.close_prompt(id, cx))
             .children(cx.has_active_drag().then(|| self.drop_zones(id, cx)))
             .on_click(cx.listener(move |console, _, window, cx| {
@@ -6984,6 +7030,65 @@ mod tests {
         assert!(chat.press_at(spot_in(4, 2), 10., true).is_empty());
         assert_eq!(chat.pressed, Some((4, 2)));
         assert!(chat.release_at(spot_in(4, 2), 10.).is_empty());
+    }
+
+    #[test]
+    fn double_click_picks_a_word_and_triple_click_a_line() {
+        let mut chat = chat_with_mouse(b"");
+        chat.screen = small_screen(b"hello big world");
+
+        // Column 7 is inside "big".
+        chat.press_at(spot_in(7, 0), 10., false);
+        chat.pick_run(spot_in(7, 0), 10., 2);
+        assert_eq!(chat.picked().map(|pick| pick.text.as_str()), Some("big"));
+        assert!(chat.pressed.is_none(), "a drag after the pick must not replace it");
+
+        chat.pick_run(spot_in(7, 0), 10., 3);
+        assert_eq!(chat.picked().map(|pick| pick.text.as_str()), Some("hello big world"));
+
+        // A program that has the mouse hears the clicks; only Shift picks.
+        let mut chat = chat_with_mouse(b"\x1b[?1000h\x1b[?1006h");
+        chat.screen = small_screen(b"hello big world");
+        chat.press_at(spot_in(7, 0), 10., false);
+        chat.pick_run(spot_in(7, 0), 10., 2);
+        assert!(chat.picked().is_none());
+
+        chat.release_at(spot_in(7, 0), 10.);
+        chat.press_at(spot_in(7, 0), 10., true);
+        chat.pick_run(spot_in(7, 0), 10., 2);
+        assert_eq!(chat.picked().map(|pick| pick.text.as_str()), Some("big"));
+    }
+
+    #[test]
+    fn copy_mode_picks_across_the_scrollback_and_copies() {
+        let mut chat = chat_with_mouse(b"");
+        for line in 0..100 {
+            chat.terminal.vt_write(format!("line {line}\r\n").as_bytes());
+        }
+        chat.refresh_screen();
+        assert!(chat.terminal.scrollbar().unwrap().total > chat.terminal.scrollbar().unwrap().len);
+
+        let typed = |key: &str, text: &str| Keystroke {
+            modifiers: gpui::Modifiers::default(),
+            key: key.into(),
+            key_char: Some(text.into()),
+        };
+
+        chat.toggle_copy();
+        assert!(chat.copy_key(&typed("g", "g")).is_some());
+        assert_eq!(chat.terminal.scrollbar().unwrap().offset, 0, "g shows the oldest lines");
+
+        // Pick from the start of "line 0" to the end of "line 2".
+        chat.copy_key(&typed("v", "v"));
+        chat.copy_key(&typed("$", "$"));
+        chat.copy_key(&typed("j", "j"));
+        chat.copy_key(&typed("j", "j"));
+        let copied = chat.copy_key(&typed("y", "y"));
+        assert_eq!(copied, Some(Some("line 0\r\nline 1\r\nline 2".to_string())));
+
+        // Copying leaves copy mode, and the keys go back to the program.
+        assert!(chat.copy.is_none());
+        assert!(chat.copy_key(&typed("j", "j")).is_none());
     }
 
     #[test]
