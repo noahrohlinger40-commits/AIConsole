@@ -175,6 +175,7 @@ fn row_background(focused: bool) -> u32 {
 const ROW_NAME_WIDTH: f32 = SIDEBAR_OPEN - 16. - 12. - 16. - 18.;
 const BADGE_WIDTH: f32 = 34.;
 const PIN_WIDTH: f32 = 20.;
+const SIGN_ROW_WIDTH: f32 = 22.;
 const LANE_WIDTH: f32 = 52.;
 const DETAIL_WIDTH: f32 = SIDEBAR_OPEN - 16. - 12. - 8.;
 const TITLE_WIDTH: f32 = SIDEBAR_OPEN - 16. - 16. - 3. * 22. - 4. * 4. - 4.;
@@ -3136,6 +3137,7 @@ impl AiConsole {
         .detach();
 
         console.watch_details(cx);
+        console.watch_prs(cx);
         console.watch_config(cx);
         console.watch_session(window, cx);
         console.check_tools(true, cx);
@@ -4053,6 +4055,10 @@ impl AiConsole {
             let mut room = TITLE_WIDTH - if badge.is_some() { BADGE_WIDTH } else { 0. };
             if workspace.look.pinned {
                 room -= PIN_WIDTH;
+            }
+            // The ⊞ sign shows only for splits made by hand.
+            if !matches!(workspace.layout, Layout::Splits(_)) {
+                room += SIGN_ROW_WIDTH;
             }
             let pin = workspace.look.pinned.then(|| {
                 div().flex_none().text_color(rgb(Status::NeedsYou.color())).child("★")
@@ -6689,6 +6695,8 @@ struct RowInfo {
     branch: Option<String>,
     dirty: bool,
     ports: Vec<u16>,
+    /// The pull request of its branch, like "#12 open" (see 12c).
+    pr: Option<String>,
 }
 
 impl RowInfo {
@@ -6703,6 +6711,10 @@ impl RowInfo {
             None => (None, false),
         };
         let same = self.branch == branch && self.dirty == dirty && self.ports == ports;
+        // Another branch has another pull request.
+        if self.branch != branch {
+            self.pr = None;
+        }
         self.branch = branch;
         self.dirty = dirty;
         self.ports = ports;
@@ -6721,6 +6733,9 @@ fn row_details(info: &RowInfo) -> Option<Div> {
     if let Some(branch) = &info.branch {
         parts.push(format!("{branch}{}", if info.dirty { "*" } else { "" }));
     }
+    if let Some(pr) = &info.pr {
+        parts.push(format!("PR {pr}"));
+    }
     if !info.ports.is_empty() {
         let ports: Vec<String> = info.ports.iter().map(|port| format!(":{port}")).collect();
         parts.push(ports.join(" "));
@@ -6737,6 +6752,98 @@ fn row_details(info: &RowInfo) -> Option<Div> {
         .text_ellipsis()
         .child(parts.join("  "));
     Some(line)
+}
+
+// 12c. Pull request status
+//
+// A branch's pull request shows on its chat's row ("PR #12 open"), read with `gh pr view`
+// when the GitHub CLI is installed. The cost is one `gh` run per branch every five minutes,
+// in the background, and nothing at all without gh. The default branch is never asked.
+
+/// How often each branch's pull request is looked up again.
+const PR_EVERY: Duration = Duration::from_secs(300);
+
+/// What `gh pr view --json number,state,isDraft` said, as a short label: "#12 open",
+/// "#12 draft", "#12 merged". None for anything else, such as an error message.
+fn pr_label(json: &str) -> Option<String> {
+    let found: serde_json::Value = serde_json::from_str(json).ok()?;
+    let number = found.get("number")?.as_u64()?;
+    let state = found.get("state")?.as_str()?.to_lowercase();
+    let draft = found.get("isDraft").and_then(serde_json::Value::as_bool).unwrap_or(false);
+
+    Some(format!("#{number} {}", if draft && state == "open" { "draft" } else { &state }))
+}
+
+/// The pull request of the branch checked out in `folder`. None with no pull request, or
+/// when gh could not say. The window must never flash, so gh runs with no console.
+fn pull_request(gh: &Path, folder: &Path) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+
+    let output = std::process::Command::new(gh)
+        .args(["pr", "view", "--json", "number,state,isDraft"])
+        .current_dir(folder)
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+
+    output.status.success().then(|| pr_label(&String::from_utf8_lossy(&output.stdout)))?
+}
+
+impl AiConsole {
+    /// Look up every chat's pull request now and then. Does nothing without gh installed.
+    fn watch_prs(&mut self, cx: &mut Context<Self>) {
+        let Some(gh) = fresh_path().and_then(|path| find_in(&path, "gh")) else {
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            // The first look waits, so start up stays quiet.
+            cx.background_executor().timer(Duration::from_secs(20)).await;
+            loop {
+                let Ok(branches) = this.update(cx, |console, _| {
+                    let live = console.chats.iter().filter(|chat| chat.status != Status::Ended);
+                    let mut found: Vec<(PathBuf, String)> = Vec::new();
+                    for chat in live {
+                        let Some(branch) = chat.info.branch.clone() else {
+                            continue;
+                        };
+                        let pair = (chat.info.folder.clone(), branch);
+                        if !matches!(pair.1.as_str(), "main" | "master") && !found.contains(&pair) {
+                            found.push(pair);
+                        }
+                    }
+                    found
+                }) else {
+                    return;
+                };
+
+                let gh = gh.clone();
+                let labels = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ask = |(folder, _): &(PathBuf, String)| pull_request(&gh, folder);
+                        branches.into_iter().map(|pair| (ask(&pair), pair)).collect::<Vec<_>>()
+                    })
+                    .await;
+
+                let _ = this.update(cx, |console, cx| {
+                    for (label, (folder, branch)) in labels {
+                        for chat in &mut console.chats {
+                            let same = chat.info.folder == folder
+                                && chat.info.branch.as_deref() == Some(&branch);
+                            if same {
+                                chat.info.pr = label.clone();
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+
+                cx.background_executor().timer(PR_EVERY).await;
+            }
+        })
+        .detach();
+    }
 }
 
 /// One chat's look-up: its id, its git state, its ports.
@@ -7626,6 +7733,17 @@ mod tests {
         assert_eq!(key("ctrl-alt-left"), Some(Shortcut::FocusBack));
         assert_eq!(key("ctrl-alt-shift-left"), Some(Shortcut::MoveTab(Dir::Left)));
         assert_eq!(key("ctrl-alt-3"), Some(Shortcut::Workspace(2)));
+    }
+
+    #[test]
+    fn a_pull_request_becomes_a_short_label() {
+        let open = r#"{"isDraft":false,"number":12,"state":"OPEN"}"#;
+        assert_eq!(pr_label(open).as_deref(), Some("#12 open"));
+        let draft = r#"{"isDraft":true,"number":7,"state":"OPEN"}"#;
+        assert_eq!(pr_label(draft).as_deref(), Some("#7 draft"));
+        let merged = r#"{"isDraft":false,"number":3,"state":"MERGED"}"#;
+        assert_eq!(pr_label(merged).as_deref(), Some("#3 merged"));
+        assert_eq!(pr_label("no pull requests found for branch"), None);
     }
 
     #[test]
