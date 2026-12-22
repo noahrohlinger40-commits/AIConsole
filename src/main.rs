@@ -2395,12 +2395,47 @@ fn program_path(title: &str) -> bool {
     title.contains('\\') && title.to_lowercase().ends_with(".exe")
 }
 
+/// How wide a name can be on a tab before it is cut short.
+const TAB_NAME_WIDTH: Pixels = px(160.);
+
+/// `text` cut to fit `width` with "…" at the end, by gpui's own text cutter. The `truncate`
+/// style only clipped a tab's name (checked on the rig), so the cut is made before drawing.
+fn ellipsized(text: &str, width: Pixels, cx: &App) -> String {
+    let mut wrapper = cx.text_system().line_wrapper(font("Cascadia Mono"), px(14.));
+    wrapper.truncate_line(text.to_string().into(), width, "…", &mut Vec::new()).to_string()
+}
+
+/// `base`, or "base 2", "base 3" and so on: the first one no chat in `taken` has. Panes in
+/// one folder share its name, so each gets its number when it opens. The number stays, so a
+/// name never changes under the person when another pane closes.
+fn distinct_name<'a>(
+    base: &str,
+    taken: impl Iterator<Item = &'a SharedString> + Clone,
+) -> SharedString {
+    let free = |name: &str| !taken.clone().any(|other| other.as_ref() == name);
+    if free(base) {
+        return base.to_string().into();
+    }
+
+    (2..)
+        .map(|number| format!("{base} {number}"))
+        .find(|name| free(name))
+        .unwrap_or_default()
+        .into()
+}
+
 impl LiveChat {
-    /// Its name on its tab, its pane's top line and its sidebar row: the name given by hand,
-    /// else its terminal's title, else its folder's name.
+    /// Its name on its tab, its pane's top line, its sidebar row and every alert: the name
+    /// given by hand, else its folder's distinct name with its terminal's title after it.
     fn label(&self) -> SharedString {
-        let named = self.renamed.clone().or_else(|| self.title.clone());
-        named.unwrap_or_else(|| self.name.clone())
+        if let Some(renamed) = &self.renamed {
+            return renamed.clone();
+        }
+
+        match &self.title {
+            Some(title) => format!("{} · {title}", self.name).into(),
+            None => self.name.clone(),
+        }
     }
 }
 
@@ -3311,6 +3346,7 @@ impl AiConsole {
             None => workspace.tile(id, w, h),
         }
 
+        let name = distinct_name(&name, self.chats.iter().map(|chat| &chat.name));
         let mut chat = LiveChat::new(id, name, model, tool, hidden);
         chat.info.folder = folder.to_path_buf();
         self.chats.push(chat);
@@ -4382,11 +4418,10 @@ impl AiConsole {
             .bg(rgb(background))
             .text_color(rgb(color))
             .children(dot)
-            .child(self.name_field(id, self.tab_label(id).to_string()))
+            .child(self.name_field(id, ellipsized(&self.tab_label(id), TAB_NAME_WIDTH, cx)))
             .child(close);
 
-        // Tabs keep their size (up to 140) and the strip scrolls, so the shown one is whole.
-        self.tab_handle(id, look, cx).flex_none().min_w(px(48.)).max_w(px(140.))
+        self.tab_handle(id, look, cx).flex_none()
     }
 
     /// What makes a tab act like one: a click shows it, a double click renames it, and it
@@ -7572,17 +7607,36 @@ mod tests {
         let mut chat = LiveChat::new(0, "NoahR".into(), "pwsh", None, hidden);
         assert_eq!(chat.label(), "NoahR");
         chat.feed(b"\x1b]2;build\x07");
-        assert_eq!(chat.label(), "build");
+        assert_eq!(chat.label(), "NoahR · build");
 
         // Windows' own title, the program's path, changes nothing, so a title restored
         // from the session stays (see 19); an empty one clears it.
         chat.feed(b"\x1b]0;C:\\Program Files\\PowerShell\\7\\pwsh.exe\x1b\\");
-        assert_eq!(chat.label(), "build");
+        assert_eq!(chat.label(), "NoahR · build");
         chat.feed(b"\x1b]2;\x07");
         assert_eq!(chat.label(), "NoahR");
         chat.feed(b"\x1b]0;tests\x07");
         chat.renamed = Some("mine".into());
         assert_eq!(chat.label(), "mine");
+    }
+
+    #[test]
+    fn panes_in_one_folder_get_different_names() {
+        let mut open: Vec<SharedString> = Vec::new();
+
+        for _ in 0..3 {
+            let name = distinct_name("Atlas", open.clone().iter());
+            open.push(name);
+        }
+        assert_eq!(open, ["Atlas", "Atlas 2", "Atlas 3"]);
+
+        // Closing the first pane renames nobody; the next new pane takes the free name.
+        open.remove(0);
+        assert_eq!(open, ["Atlas 2", "Atlas 3"]);
+        assert_eq!(distinct_name("Atlas", open.iter()), "Atlas");
+
+        // Another folder is not touched.
+        assert_eq!(distinct_name("Notes", open.iter()), "Notes");
     }
 
     // 13b. Agent hooks, notification extras and program status
