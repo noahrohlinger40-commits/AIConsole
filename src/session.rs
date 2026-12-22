@@ -614,7 +614,7 @@ impl AiConsole {
         };
 
         WorkspaceSave {
-            name: workspace.name.as_ref().map(ToString::to_string),
+            name: workspace.saved_name().map(|name| name.to_string()),
             folder: workspace.folder.display().to_string(),
             layout,
             zoomed: place(kept.zoomed),

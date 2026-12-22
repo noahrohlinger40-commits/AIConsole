@@ -88,7 +88,7 @@ use windows::core::{HSTRING, IInspectable};
 const COLS: u16 = 120;
 const ROWS: u16 = 36;
 
-/// The most panes in one workspace (the grid's 4x2).
+/// The most panes in one workspace.
 const MAX_CHATS: usize = 8;
 
 /// The normal text and background colors (0xRRGGBB). The terminal's own font, size and
@@ -170,9 +170,17 @@ fn row_background(focused: bool) -> u32 {
     if focused { 0x30363d } else { 0x21262d }
 }
 
+/// Room for a chat's name in an open sidebar row: the sidebar less its padding, the row's
+/// indent and padding, and the status dot with its gap. A badge, if any, takes more.
+const ROW_NAME_WIDTH: f32 = SIDEBAR_OPEN - 16. - 12. - 16. - 18.;
+const BADGE_WIDTH: f32 = 34.;
+const TITLE_WIDTH: f32 = SIDEBAR_OPEN - 16. - 16. - 3. * 22. - 4. * 4. - 4.;
+
 /// The open sidebar shows each chat as a row.
-fn chat_row(chat: &LiveChat, focused: bool) -> Div {
+fn chat_row(chat: &LiveChat, focused: bool, cx: &App) -> Div {
     let badge = (chat.unread > 0).then(|| unread_badge(chat.unread));
+    let room = ROW_NAME_WIDTH - if badge.is_some() { BADGE_WIDTH } else { 0. };
+    let label = ellipsized(&chat.label(), px(room), UI, cx);
     let status = div()
         .text_sm()
         .text_color(rgb(chat.status.color()))
@@ -184,7 +192,7 @@ fn chat_row(chat: &LiveChat, focused: bool) -> Div {
         .items_center()
         .gap_2()
         .child(status_dot(chat.status))
-        .child(div().flex_1().truncate().child(chat.label()))
+        .child(div().flex_1().truncate().child(label))
         .children(badge);
 
     let row = div()
@@ -1882,14 +1890,15 @@ impl Drop for LiveChat {
 // + New chat) then splits the biggest pane along its longer side, so it still tiles itself.
 // Once a workspace is down to one pane, it goes back to the grid.
 
-/// How many boxes across and down: 1, 2 side by side, then 2x2, 3x2 and 4x2.
+/// How many boxes across and down: 1, 2 side by side, then 2x2, 3x2 and 3x3. Never more
+/// than 3 across: with 7 or 8 chats, 4 across left each terminal about 27 columns.
 fn grid_shape(chats: usize) -> (usize, usize) {
     match chats {
         0 | 1 => (1, 1),
         2 => (2, 1),
         3 | 4 => (2, 2),
         5 | 6 => (3, 2),
-        _ => (4, 2),
+        _ => (3, 3),
     }
 }
 
@@ -1898,6 +1907,9 @@ fn grid_shape(chats: usize) -> (usize, usize) {
 const GAP: f32 = 8.;
 const BOX_PAD: f32 = 8.;
 const HEADER: f32 = 28.;
+
+/// What one sign on a box's top line takes, with its padding.
+const SIGN_WIDTH: f32 = 18.;
 
 /// How far one Alt+Shift+arrow moves a divider, and the least share a part keeps.
 const SHARE_STEP: f32 = 0.05;
@@ -2201,8 +2213,11 @@ enum Layout {
 struct Workspace {
     /// Stays the same when other workspaces close. Its programs get it as AICONSOLE_WORKSPACE.
     id: u64,
-    /// The name it was given; until then its row shows its folder's name.
+    /// The name it was given; until then its row shows `auto_name`.
     name: Option<SharedString>,
+    /// Its folder's name, with a number when another workspace has that name already. Fixed
+    /// when its first pane opens, so it never changes when other workspaces close.
+    auto_name: Option<SharedString>,
     /// Where its new terminals start.
     folder: PathBuf,
     layout: Layout,
@@ -2219,6 +2234,7 @@ impl Workspace {
         Self {
             id,
             name: None,
+            auto_name: None,
             folder,
             layout: Layout::Grid(Vec::new()),
             zoomed: None,
@@ -2228,9 +2244,15 @@ impl Workspace {
     }
 
     fn title(&self) -> SharedString {
-        self.name
-            .clone()
-            .unwrap_or_else(|| folder_name(&self.folder).into())
+        let given = self.name.clone().or_else(|| self.auto_name.clone());
+        given.unwrap_or_else(|| folder_name(&self.folder).into())
+    }
+
+    /// The name to save: the one given, or a numbered one (a plain folder name is made again
+    /// from the folder).
+    fn saved_name(&self) -> Option<SharedString> {
+        let numbered = self.auto_name.clone().filter(|auto| auto.as_ref() != folder_name(&self.folder));
+        self.name.clone().or(numbered)
     }
 
     /// Its panes, in order.
@@ -2398,10 +2420,19 @@ fn program_path(title: &str) -> bool {
 /// How wide a name can be on a tab before it is cut short.
 const TAB_NAME_WIDTH: Pixels = px(160.);
 
+/// A font and its size, as text is drawn in them: what `ellipsized` measures with.
+type Face = (&'static str, f32);
+
+/// The terminal's font, on tabs and pane top lines.
+const MONO: Face = ("Cascadia Mono", 14.);
+
+/// The font gpui draws with where none is set, as the sidebar's rows are.
+const UI: Face = (".SystemUIFont", 16.);
+
 /// `text` cut to fit `width` with "…" at the end, by gpui's own text cutter. The `truncate`
-/// style only clipped a tab's name (checked on the rig), so the cut is made before drawing.
-fn ellipsized(text: &str, width: Pixels, cx: &App) -> String {
-    let mut wrapper = cx.text_system().line_wrapper(font("Cascadia Mono"), px(14.));
+/// style only clipped a name (checked on the rig), so the cut is made before drawing.
+fn ellipsized(text: &str, width: Pixels, face: Face, cx: &App) -> String {
+    let mut wrapper = cx.text_system().line_wrapper(font(face.0), px(face.1));
     wrapper.truncate_line(text.to_string().into(), width, "…", &mut Vec::new()).to_string()
 }
 
@@ -3291,6 +3322,19 @@ impl AiConsole {
         true
     }
 
+    /// An empty workspace takes the folder of its first pane, and with it a name no other
+    /// workspace has: the folder's name, numbered like panes are ("Atlas 2").
+    fn take_folder(&mut self, folder: &Path) {
+        let others: Vec<SharedString> = (self.workspaces.iter().enumerate())
+            .filter(|(index, _)| *index != self.active)
+            .map(|(_, workspace)| workspace.title())
+            .collect();
+
+        let workspace = &mut self.workspaces[self.active];
+        workspace.folder = folder.to_path_buf();
+        workspace.auto_name = Some(distinct_name(&folder_name(folder), others.iter()));
+    }
+
     /// Start a program in a new box in the workspace on screen and send the keys there.
     /// The new chat comes back so the caller can change how it starts; None when it
     /// couldn't start.
@@ -3335,11 +3379,10 @@ impl AiConsole {
             }
         };
 
-        // An empty workspace takes the folder of its first pane, and with it the name.
-        let workspace = &mut self.workspaces[self.active];
-        if workspace.panes().is_empty() {
-            workspace.folder = folder.to_path_buf();
+        if self.workspaces[self.active].panes().is_empty() {
+            self.take_folder(folder);
         }
+        let workspace = &mut self.workspaces[self.active];
         let (w, h) = self.area;
         match tab_of {
             Some(pane) => workspace.add_tab(pane, id, usize::MAX),
@@ -3650,7 +3693,9 @@ impl AiConsole {
         let badge = (unread > 0).then(|| unread_badge(unread));
 
         let head = if open {
-            head.child(self.workspace_title(workspace))
+            // Room for the title: the row less its rail, padding, gaps, signs and badge.
+            let room = TITLE_WIDTH - if badge.is_some() { BADGE_WIDTH } else { 0. };
+            head.child(self.workspace_title(workspace, room, cx))
                 .children(badge)
                 .children(self.equalize_icon(workspace, cx))
                 .child(icon(("rename", id), "✎", TEXT).on_click(cx.listener(
@@ -3685,7 +3730,7 @@ impl AiConsole {
                 let focused = self.focused == Some(pane);
                 let chat = self.chats.iter().find(|chat| chat.id == pane);
                 let look = match (chat, self.web.get(pane)) {
-                    (Some(chat), _) if open => chat_row(chat, focused).ml_3(),
+                    (Some(chat), _) if open => chat_row(chat, focused, cx).ml_3(),
                     (Some(chat), _) => chat_dot(chat, focused),
                     (None, Some(browser)) if open => self.browser_row(browser, open).ml_3(),
                     (None, Some(browser)) => self.browser_row(browser, open),
@@ -3706,8 +3751,9 @@ impl AiConsole {
 
     /// A workspace's title. While it is renamed, the name typed so far in a blue frame,
     /// with the old name faint until typing starts.
-    fn workspace_title(&self, workspace: &Workspace) -> Div {
-        self.name_field(workspace.id, workspace.title().to_string())
+    fn workspace_title(&self, workspace: &Workspace, room: f32, cx: &App) -> Div {
+        let title = ellipsized(&workspace.title(), px(room), UI, cx);
+        self.name_field(workspace.id, title)
     }
 
     /// A workspace's or a tab's name (`now`), or while it is renamed, the new name typed so
@@ -3852,12 +3898,15 @@ impl AiConsole {
             },
         ));
 
-        // A long name ends in "…" so it never pushes the × out of the box.
+        // A long name ends in "…" so it never pushes the × out of the box. What is left of
+        // the top line after the box's edges and its signs is the name's room.
         let mut words = format!("{} · {}", chat.label(), chat.model);
         if chat.scrolled_up() {
             words.push_str(" · scrolled up");
         }
-        let title = self.pane_title(id, words, cx);
+        let signs = self.alert_signs(chat, cx);
+        let room = place.w - 2. * BOX_PAD - 2. - SIGN_WIDTH * (5 + signs.len()) as f32;
+        let title = self.pane_title(id, ellipsized(&words, px(room.max(0.)), MONO, cx), cx);
 
         let header = div()
             .h(px(HEADER))
@@ -3867,7 +3916,7 @@ impl AiConsole {
             .border_color(rgb(0x30363d))
             .text_color(rgb(0x8b949e))
             .child(title)
-            .children(self.alert_signs(chat, cx))
+            .children(signs)
             .child(self.new_tab_icon(id, cx))
             .child(split_right)
             .child(split_down)
@@ -4418,7 +4467,7 @@ impl AiConsole {
             .bg(rgb(background))
             .text_color(rgb(color))
             .children(dot)
-            .child(self.name_field(id, ellipsized(&self.tab_label(id), TAB_NAME_WIDTH, cx)))
+            .child(self.name_field(id, ellipsized(&self.tab_label(id), TAB_NAME_WIDTH, MONO, cx)))
             .child(close);
 
         self.tab_handle(id, look, cx).flex_none()
@@ -7088,8 +7137,22 @@ mod tests {
         assert_eq!(grid_shape(4), (2, 2));
         assert_eq!(grid_shape(5), (3, 2));
         assert_eq!(grid_shape(6), (3, 2));
-        assert_eq!(grid_shape(7), (4, 2));
-        assert_eq!(grid_shape(8), (4, 2));
+        assert_eq!(grid_shape(7), (3, 3));
+        assert_eq!(grid_shape(8), (3, 3));
+    }
+
+    #[test]
+    fn a_workspace_shows_its_given_name_then_its_numbered_one() {
+        let mut workspace = Workspace::new(0, PathBuf::from("C:/work/Atlas"));
+        assert_eq!(workspace.title(), "Atlas");
+        assert_eq!(workspace.saved_name(), None);
+
+        workspace.auto_name = Some("Atlas 2".into());
+        assert_eq!(workspace.title(), "Atlas 2");
+        assert_eq!(workspace.saved_name(), Some("Atlas 2".into()));
+
+        workspace.name = Some("Notes".into());
+        assert_eq!(workspace.title(), "Notes");
     }
 
     #[test]
@@ -8122,7 +8185,7 @@ mod props {
         #[test]
         fn grid_shape_fits_every_chat(n in 0usize..100) {
             let (cols, rows) = grid_shape(n);
-            prop_assert!((1..=4).contains(&cols) && (1..=2).contains(&rows));
+            prop_assert!((1..=3).contains(&cols) && (1..=3).contains(&rows));
             prop_assert!(cols * rows >= n.min(8));
             let (c2, r2) = grid_shape(n + 1);
             prop_assert!(c2 * r2 >= cols * rows, "never shrinks as chats are added");
