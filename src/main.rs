@@ -141,6 +141,9 @@ use windows::core::{HSTRING, IInspectable};
 const COLS: u16 = 120;
 const ROWS: u16 = 36;
 
+/// The shortest wait between two feeds of one chat's output (see watch_chat).
+const FEED_GAP: Duration = Duration::from_millis(8);
+
 /// The most panes in one workspace.
 const MAX_CHATS: usize = 8;
 
@@ -4394,7 +4397,17 @@ impl AiConsole {
     fn watch_chat(&mut self, id: u64, output: Receiver<Ring>, cx: &mut Context<Self>) {
         let generation = self.chats.iter().find(|chat| chat.id == id).map_or(0, |chat| chat.generation);
         cx.spawn(async move |this, cx| {
+            let mut last_feed: Option<Instant> = None;
             while let Ok(first) = output.recv().await {
+                // A program printing fast sends many small pieces, and reading the screen
+                // after each costs more than Ghostty's parse. Feeding at most every
+                // FEED_GAP lets them pile up into one feed; the first piece after a quiet
+                // moment goes straight through, so typing shows at once.
+                if let Some(wait) = last_feed.and_then(|at| FEED_GAP.checked_sub(at.elapsed())) {
+                    cx.background_executor().timer(wait).await;
+                }
+                last_feed = Some(Instant::now());
+
                 // Take everything else that piled up, then draw once.
                 let mut bytes = Vec::new();
                 let mut ended = None;
