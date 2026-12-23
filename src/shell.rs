@@ -412,9 +412,7 @@ impl AiConsole {
                 self.new_workspace_at(folder, cx);
             }
             UrlAction::Preview(file) => {
-                if !file.is_file() || file.to_string_lossy().starts_with(r"\\") {
-                    return Err(format!("no local file {}", file.display()));
-                }
+                check_file(&file)?;
                 self.open_preview(&file, None)?;
             }
         }
@@ -868,6 +866,18 @@ fn percent_encode(text: &str) -> String {
 /// there, a file opens its preview. Explorer's menu entries start the app this way. Only a
 /// full path counts (it has a drive or a slash), so a mistyped command is still an error.
 pub fn path_url(word: &str) -> Option<String> {
+    // Explorer's "%V" on a drive root reads `C:"`: the backslash quoted the closing quote.
+    let root;
+    let word = match word.strip_suffix('"') {
+        Some(drive) => {
+            root = format!("{drive}\\");
+            &root
+        }
+        None => word,
+    };
+    if is_network_path(word) {
+        return None;
+    }
     let path = Path::new(word);
     if !word.contains(['\\', '/', ':']) || !path.exists() {
         return None;
@@ -881,11 +891,26 @@ pub fn path_url(word: &str) -> Option<String> {
     })
 }
 
+/// Whether a path names another computer (\\server\share, or the same with forward slashes,
+/// which Windows reads alike). Asking whether such a path exists makes Windows contact that
+/// computer and send it the user's credentials, so nothing may look one up.
+pub fn is_network_path(text: &str) -> bool {
+    text.starts_with(r"\\") || text.starts_with("//")
+}
+
+/// A link may preview only a file that exists on this PC.
+pub fn check_file(file: &Path) -> Result<(), String> {
+    if is_network_path(&file.to_string_lossy()) || !file.is_file() {
+        return Err(format!("no local file {}", file.display()));
+    }
+    Ok(())
+}
+
 /// A link may start a chat only in a folder that exists on this PC: a network path would
 /// let a web page point Claude at a share.
 pub fn check_folder(folder: &Path) -> Result<(), String> {
     let text = folder.to_string_lossy();
-    if text.starts_with(r"\\") || text.starts_with("//") {
+    if is_network_path(&text) {
         return Err("network folders are not opened from links".into());
     }
     if !folder.is_absolute() || !folder.is_dir() {
@@ -1383,6 +1408,25 @@ mod tests {
         assert!(path_url("frobnicate").is_none());
         assert!(path_url("Cargo.toml").is_none());
         assert!(path_url(r"C:\no\such\folder\xyz").is_none());
+    }
+
+    #[test]
+    fn a_network_path_is_not_looked_up_by_a_link() {
+        // This PC's admin share exists, so a lookup would say yes.
+        for path in [r"\\localhost\C$\Windows\win.ini", "//localhost/C$/Windows/win.ini"] {
+            assert!(is_network_path(path));
+            assert!(check_file(Path::new(path)).is_err(), "{path}");
+            assert_eq!(path_url(path), None, "{path}");
+        }
+        assert!(!is_network_path(r"C:\Windows"));
+        assert!(check_file(Path::new(r"C:\Windows\win.ini")).is_ok());
+    }
+
+    #[test]
+    fn a_drive_root_from_explorers_menu_becomes_a_link() {
+        // `"%V"` on C:\ reaches the program as C:" (the backslash quotes the quote).
+        let link = path_url(r#"C:""#).unwrap();
+        assert_eq!(parse_url(&link), Ok(UrlAction::Terminal(PathBuf::from(r"C:\"))));
     }
 
     #[test]

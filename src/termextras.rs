@@ -770,7 +770,7 @@ fn ends_path(c: char) -> bool {
 /// in the chat's folder. A network path (\\host\share) is left alone: asking whether it
 /// exists would contact that host.
 fn existing_path(folder: &std::path::Path, text: &str) -> Option<std::path::PathBuf> {
-    if text.starts_with(r"\\") || text.starts_with("//") {
+    if crate::shell::is_network_path(text) {
         return None;
     }
     let found = folder.join(text);
