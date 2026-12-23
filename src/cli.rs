@@ -1684,7 +1684,7 @@ pub fn write_shims(folder: &Path, app: &str) -> std::io::Result<()> {
     std::fs::write(folder.join("cmux.cmd"), cli_shim_text(app))?;
     std::fs::write(folder.join("aiconsole.cmd"), cli_shim_text(app))?;
 
-    // The copy `aiconsole install` put on PATH (see 27.7) keeps pointing at this app.
+    // The copy `aiconsole install` put on PATH (see 33.7) keeps pointing at this app.
     let on_path = folder.with_file_name(cmds::CLI_FOLDER);
     if on_path.is_dir() {
         cmds::write_cli_shims(&on_path, app)?;

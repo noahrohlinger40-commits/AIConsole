@@ -149,6 +149,15 @@ impl AiConsole {
             });
         }
 
+        // The commands of the project the workspace is in (see 31.8).
+        for (index, command) in self.project_commands().into_iter().enumerate() {
+            entries.push(Entry {
+                title: format!("Project: {}", command.name),
+                hint: String::new(),
+                pick: Pick::Act(Act::Project(index)),
+            });
+        }
+
         // Workspace groups, the SSH box and the theme (see groups.rs and menu.rs).
         let mut acts = vec![("New SSH workspace".to_string(), Act::AskSsh)];
         acts.push(("Switch light and dark theme".to_string(), Act::SwitchTheme));
@@ -198,6 +207,11 @@ impl AiConsole {
             "enter" => self.run_palette_row(None, cx),
             "up" => state.selected = state.selected.saturating_sub(1),
             "down" => state.selected += 1,
+            // Ctrl+P and Ctrl+N go up and down, as in cmux's palette.
+            "p" if keystroke.modifiers.control && !keystroke.modifiers.alt => {
+                state.selected = state.selected.saturating_sub(1);
+            }
+            "n" if keystroke.modifiers.control && !keystroke.modifiers.alt => state.selected += 1,
             "backspace" => {
                 state.query.pop();
                 state.selected = 0;

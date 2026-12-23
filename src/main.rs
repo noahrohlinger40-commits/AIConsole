@@ -46,6 +46,10 @@
 //   27. Pictures in the terminal (media.rs)
 //   28. Preview and diff panes (panel.rs)
 //   29. Workspace and sidebar features (sidebar.rs)
+//   30. Comforts: shell, paste, copy, ports, appearance (comforts.rs)
+//   31. The settings window and its questions (settings_ui.rs)
+//   32. TextBox (textbox.rs)
+//   33. More commands for the command line and the socket (cmds.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -55,6 +59,7 @@ mod agents;
 mod browser;
 mod cli;
 mod cmds;
+mod comforts;
 mod config;
 mod defterm;
 mod find;
@@ -67,12 +72,14 @@ mod panel;
 mod panes;
 mod session;
 mod settings;
+mod settings_ui;
 mod shell;
 mod sidebar;
 mod sleep;
 mod ssh;
 mod termextras;
 mod termui;
+mod textbox;
 
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
@@ -590,11 +597,9 @@ fn setup_command() -> Vec<String> {
 /// installed, else cmd.
 fn shell_command() -> (Vec<String>, &'static str) {
     let path = fresh_path().unwrap_or_default();
-    if find_in(&path, "pwsh").is_some() {
-        (vec!["pwsh".into(), "-NoLogo".into()], "pwsh")
-    } else {
-        (vec!["cmd".into()], "cmd")
-    }
+    let have = |name: &str| find_in(&path, name).is_some();
+    let script = comforts::write_integration();
+    comforts::shell_words(&comforts::current().shell, &have, script.as_deref())
 }
 
 // 4. Hidden terminal and reader thread
@@ -796,6 +801,8 @@ struct ScreenReader {
     /// The row the cursor was drawn on at the last read: the cursor is painted into its row,
     /// so that row changes when the cursor leaves it, even if Ghostty did not mark it.
     cursor_row: Option<u16>,
+    /// The column it was drawn in, for text typed ahead of the program (see 30.7).
+    cursor_col: Option<u16>,
     /// Ghostty's dirty flags say what changed since the last read, and only the last
     /// `read_changes` result matches them. Any other read clears the flags without a
     /// screen to keep, so after one the next `read_changes` reads every row.
@@ -811,6 +818,7 @@ impl ScreenReader {
             rows: RowIterator::new().expect("could not start Ghostty's row reader"),
             cells: CellIterator::new().expect("could not start Ghostty's cell reader"),
             cursor_row: None,
+            cursor_col: None,
             synced: false,
             pics: media::Pictures::new(),
         }
@@ -864,6 +872,7 @@ impl ScreenReader {
         };
         let cursor_rows = [self.cursor_row, cursor_at.map(|(_, y)| y)];
         self.cursor_row = cursor_at.map(|(_, y)| y);
+        self.cursor_col = cursor_at.map(|(x, _)| x);
 
         let mut screen = Vec::new();
         let mut row_iter = self.rows.update(&snapshot)?;
@@ -1301,8 +1310,19 @@ enum Shortcut {
     SwapPane,
     /// Custom command number n from the settings file (see 21).
     Custom(usize),
-    /// Open aiconsole.json in an editor.
+    /// The settings window, and aiconsole.json in an editor (see 31).
+    SettingsWindow,
     OpenSettings,
+    /// A pane's TextBox and the keys between it and the program (see 32).
+    TextBox,
+    TextBoxFocus,
+    /// Paste the clipboard on one line, and the last screenshot's path (see 31).
+    PasteOneLine,
+    PasteScreenshot,
+    /// Find text in the files of the pane's folder.
+    FindInFolder,
+    UndoSetting,
+    ConfigDoctor,
     /// Another window, full screen, and quit the whole app (see 22).
     NewWindow,
     FullScreen,
@@ -1369,7 +1389,8 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::ZoomOut, "Smaller font", "ctrl--"),
     (Shortcut::ZoomReset, "Reset font size", "ctrl-0"),
     (Shortcut::ReloadConfig, "Reload config", "ctrl-<"),
-    (Shortcut::OpenSettings, "Open settings file", "ctrl-,"),
+    (Shortcut::SettingsWindow, "Settings", "ctrl-,"),
+    (Shortcut::OpenSettings, "Open settings file", "ctrl-alt-,"),
     (Shortcut::OpenBrowser, "Open browser (new tab)", "ctrl-shift-l"),
     (Shortcut::PreviewFile, "Preview a file (new tab)", "ctrl-alt-o"),
     (Shortcut::OpenDiff, "Show the git diff (new tab)", "ctrl-shift-g"),
@@ -1411,6 +1432,14 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::MinimalMode, "Minimal mode", "ctrl-alt-m"),
     (Shortcut::BreakPane, "Break pane out to its own workspace", "ctrl-alt-shift-b"),
     (Shortcut::SwapPane, "Swap pane with the next one", "ctrl-alt-shift-s"),
+    // The TextBox, pasting, finding and the settings (see 30 to 32).
+    (Shortcut::TextBox, "Show or hide the TextBox", "ctrl-alt-b"),
+    (Shortcut::TextBoxFocus, "Move the keys between the TextBox and the program", "ctrl-alt-j"),
+    (Shortcut::PasteOneLine, "Paste as one line", "ctrl-alt-shift-v"),
+    (Shortcut::PasteScreenshot, "Paste the last screenshot", "ctrl-alt-v"),
+    (Shortcut::FindInFolder, "Find text in this folder", "ctrl-alt-f"),
+    (Shortcut::UndoSetting, "Undo the last setting change", ""),
+    (Shortcut::ConfigDoctor, "Check the settings file", ""),
 ];
 
 /// The app's shortcut for a key, if it is one: the settings file's keys first (see 21), then
@@ -1491,7 +1520,13 @@ fn default_shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl--" => Shortcut::ZoomOut,
         "ctrl-0" => Shortcut::ZoomReset,
         "ctrl-<" | "ctrl-shift-," => Shortcut::ReloadConfig,
-        "ctrl-," => Shortcut::OpenSettings,
+        "ctrl-," => Shortcut::SettingsWindow,
+        "ctrl-alt-," => Shortcut::OpenSettings,
+        "ctrl-alt-b" => Shortcut::TextBox,
+        "ctrl-alt-j" => Shortcut::TextBoxFocus,
+        "ctrl-alt-shift-v" => Shortcut::PasteOneLine,
+        "ctrl-alt-v" => Shortcut::PasteScreenshot,
+        "ctrl-alt-f" => Shortcut::FindInFolder,
         "ctrl-shift-p" => Shortcut::Palette,
         "ctrl-shift-l" => Shortcut::OpenBrowser,
         "ctrl-alt-o" => Shortcut::PreviewFile,
@@ -2053,6 +2088,7 @@ impl LiveChat {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |console, event: &MouseDownEvent, window, cx| {
+                    console.set.blur_box(id);
                     // With focusOnFirstClick off, the click that gives a pane the keys goes
                     // no further: no pick starts and the program hears nothing.
                     if console.focused != Some(id) && !settings::panes().focus_on_first_click {
@@ -2102,7 +2138,7 @@ impl LiveChat {
                         // copy-on-select: letting go of a pick copies it.
                         let picked = chat.picked().map(|pick| pick.text.clone());
                         if let (true, Some(text)) = (config::now().copy_on_select, picked) {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            cx.write_to_clipboard(ClipboardItem::new_string(comforts::copy_text(text)));
                         }
                     }
                 }),
@@ -3402,6 +3438,8 @@ struct AiConsole {
     prompt: Option<menu::Prompt>,
     /// The sidebar's key mode and the close that waits for an answer (see sidebar.rs).
     side: sidebar::State,
+    /// The settings window, the TextBoxes and the questions that go with them (see 31).
+    set: settings_ui::State,
 }
 
 impl AiConsole {
@@ -3457,6 +3495,7 @@ impl AiConsole {
             menu: None,
             prompt: None,
             side: sidebar::State::default(),
+            set: settings_ui::State::default(),
         };
         console.hear_deliveries(deliveries, window, cx);
 
@@ -4071,7 +4110,15 @@ impl AiConsole {
             }
             Shortcut::SwapPane => self.swap_with_next(),
             Shortcut::Custom(index) => self.run_custom(index, cx),
+            Shortcut::SettingsWindow => self.open_settings_window(),
             Shortcut::OpenSettings => self.open_settings_file(),
+            Shortcut::TextBox => self.toggle_textbox(),
+            Shortcut::TextBoxFocus => self.focus_textbox(),
+            Shortcut::PasteOneLine => self.paste_clipboard(true, cx),
+            Shortcut::PasteScreenshot => self.paste_screenshot(cx),
+            Shortcut::FindInFolder => self.open_find_folder(),
+            Shortcut::UndoSetting => self.undo_setting(),
+            Shortcut::ConfigDoctor => self.open_doctor(),
             Shortcut::NewWindow => self.new_window(cx),
             Shortcut::FullScreen => self.toggle_fullscreen(cx),
             Shortcut::Quit => self.quit(cx),
@@ -4147,9 +4194,17 @@ impl AiConsole {
 
         // The chat's hooks tell the app which chat and workspace they are about, and
         // where the app is.
+        let name = distinct_name(&name, self.chats.iter().map(|chat| &chat.name));
         let id = self.next_id;
         self.next_id += 1;
-        let env = self.pane_env(id, workspace.id);
+        let mut env = self.pane_env(id, workspace.id);
+        // A shell keeps its own command history in a file named for its pane (see 30.2).
+        let look = comforts::current();
+        if tool.is_none() && look.history && look.integration {
+            let file = comforts::history_file(&settings_folder(), &name);
+            let _ = file.parent().map(std::fs::create_dir_all);
+            env.push(("AICONSOLE_HISTORY", file.display().to_string()));
+        }
 
         let (hidden, output) = match start_hidden_terminal(words, folder, &env) {
             Ok(started) => started,
@@ -4169,7 +4224,6 @@ impl AiConsole {
             None => workspace.tile(id, w, h),
         }
 
-        let name = distinct_name(&name, self.chats.iter().map(|chat| &chat.name));
         let mut chat = LiveChat::new(id, name, model, tool, hidden);
         chat.info.folder = folder.to_path_buf();
         self.chats.push(chat);
@@ -4190,6 +4244,15 @@ impl AiConsole {
             ("CMUX_WORKSPACE_ID", workspace.to_string()),
             ("TERM_PROGRAM", "aiconsole".to_string()),
         ];
+        // The ports this workspace may use, as cmux hands them out (see 30.4).
+        let look = comforts::current();
+        let slot = self.workspaces.iter().position(|w| w.id == workspace).unwrap_or(0);
+        if let Some((first, last)) = comforts::port_slice(look.port_base, look.port_range, slot) {
+            env.push(("CMUX_PORT", first.to_string()));
+            env.push(("CMUX_PORT_END", last.to_string()));
+            env.push(("CMUX_PORT_RANGE", look.port_range.to_string()));
+            env.push(("AICONSOLE_WORKSPACE_PORT", first.to_string()));
+        }
         if let Some(port) = self.port {
             env.push(("AICONSOLE_PORT", port.to_string()));
             env.push(("AICONSOLE_TOKEN", self.token.clone()));
@@ -4229,6 +4292,7 @@ impl AiConsole {
                     }
                     let ended = ended.filter(|_| !chat.asleep);
                     let notices = chat.feed(&bytes);
+                    console.set.ahead.clear(id);
                     // A program that ended leaves only its finished reports (see 11c).
                     if ended.is_some() {
                         chat.status = Status::Ended;
@@ -4302,6 +4366,11 @@ impl AiConsole {
             self.prompt_key(keystroke, cx);
             return;
         }
+        // The settings window, the find box and the questions of the comforts (see 31).
+        if self.set.modal() {
+            self.set_key(keystroke, cx);
+            return;
+        }
         // A close that waits for his answer, and the sidebar's own keys (see 29).
         if self.side.ask.is_some() {
             self.ask_key(keystroke, cx);
@@ -4359,6 +4428,11 @@ impl AiConsole {
             return;
         }
 
+        // A pane's TextBox that has the keys takes them (see 32).
+        if self.textbox_key(keystroke, cx) {
+            return;
+        }
+
         // A key for a sleeping agent wakes it (see 24).
         if self.wake_on_key(cx) {
             return;
@@ -4396,15 +4470,16 @@ impl AiConsole {
         // Ctrl+C with letters picked copies them. With none, it goes to the program as usual.
         let picked = chat.picked().map(|pick| pick.text.clone());
         if keystroke.modifiers.control && keystroke.key == "c" && let Some(text) = picked {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.write_to_clipboard(ClipboardItem::new_string(comforts::copy_text(text)));
             chat.selection = None;
             return;
         }
 
         // Ctrl+V pastes text, like in Windows Terminal. (Claude pastes pictures with Alt+V.)
         if keystroke.modifiers.control && keystroke.key == "v" {
+            let id = chat.id;
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                chat.paste(&text);
+                self.paste_into(id, text, false);
             }
             return;
         }
@@ -4416,6 +4491,11 @@ impl AiConsole {
         // Codex has no hook for a sent message, so Enter in it counts as one.
         if chat.tool == Some(CODEX) && keystroke.key == "enter" {
             self.alerts.last_prompt = Some(chat.id);
+        }
+
+        // Letters typed ahead of the program's answer (see 30.7).
+        if comforts::current().echo != comforts::Echo::Off {
+            self.set.ahead.typed(chat.id, keystroke);
         }
     }
 
@@ -4889,6 +4969,18 @@ impl AiConsole {
             .child(zoom)
             .child(close);
 
+        // A picture behind the pane, when the settings name one (see 30).
+        let look_now = comforts::current();
+        let wall = look_now.image.clone().filter(|path| path.is_file()).map(|path| {
+            gpui::img(path)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .object_fit(gpui::ObjectFit::Cover)
+                .opacity(look_now.image_opacity)
+        });
+
         div()
             .id(("box", id as usize))
             .absolute()
@@ -4904,8 +4996,11 @@ impl AiConsole {
             .border_color(rgb(border))
             .rounded_md()
             .overflow_hidden()
+            .children(wall)
             .child(header)
             .child(chat.screen_view(cx))
+            .children(self.textbox_view(id, place.w, cx))
+            .children(self.echo_overlay(chat))
             .children(dim.then(|| {
                 // The background's own color, part clear, so a light theme fades to white.
                 let veil = gpui::Hsla::from(rgb(BACKGROUND)).opacity(1. - look.unfocused_opacity);
@@ -5182,6 +5277,13 @@ impl Render for AiConsole {
         if let Some(id) = self.focused {
             self.trail.note(id);
         }
+
+        // The window's title comes from its template; set it only when it changes (see 30.4).
+        let title = self.window_title();
+        if title != self.set.title {
+            window.set_window_title(&title);
+            self.set.title = title;
+        }
         let cell_w = cell_advance(window);
         media::set_cell_width(cell_w);
         let cell_px = (cell_w.round() as u32, config::row_height() as u32);
@@ -5203,7 +5305,7 @@ impl Render for AiConsole {
         // workspaces keep their size until they are shown.
         let drawn = self.workspaces[self.active].drawn(w, h);
         for &(id, place) in &drawn {
-            let (cols, rows) = cells_in(place.w, place.h, cell_w);
+            let (cols, rows) = cells_in(place.w, place.h - self.textbox_extra(id), cell_w);
             if let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == id) {
                 chat.fit(cols, rows, cell_px);
             }
@@ -5216,6 +5318,7 @@ impl Render for AiConsole {
             || self.menu.is_some()
             || self.prompt.is_some()
             || self.side.ask.is_some()
+            || self.set.modal()
             || self.leaving.is_some();
         let covered = overlays || cx.has_active_drag();
         let shown: Vec<u64> = drawn.iter().map(|&(id, _)| id).filter(|_| !covered).collect();
@@ -5274,6 +5377,7 @@ impl Render for AiConsole {
             .children(self.leaving_prompt(cx))
             .children(self.ask_view(cx))
             .children(self.menu_view(cx))
+            .children(self.set_views(cx))
     }
 }
 
@@ -7060,6 +7164,10 @@ impl AiConsole {
             }),
         );
         let mut signs = vec![toggle];
+        // Where a password is asked, a lock says what is typed there stays hidden (see 30.3).
+        if comforts::current().password_sign && chat.asks_secret() {
+            signs.push(icon(("secret", id as usize), "🔒", RING));
+        }
         if !chat.marks_prompts {
             return signs;
         }

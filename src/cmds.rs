@@ -1,4 +1,4 @@
-// 27. More commands for the command line and the socket
+// 33. More commands for the command line and the socket
 //
 // What cmux's CLI has that cli.rs did not: moving between panes by direction, resizing,
 // respawning, reading the selection, tab and workspace actions, reordering, closing windows,
@@ -198,7 +198,7 @@ pub fn is_cli_side(name: &str) -> bool {
     )
 }
 
-// 27.1 Command line to request
+// 33.1 Command line to request
 
 /// A short word for a side: left, right, up or down, also tmux's -L -R -U -D.
 fn side(word: &str) -> Option<&'static str> {
@@ -363,7 +363,7 @@ pub fn build(
     Some(call)
 }
 
-// 27.2 Results as text
+// 33.2 Results as text
 
 /// A result of this file's methods as plain text. None for any other method.
 pub fn render(method: &str, result: &Value) -> Option<String> {
@@ -552,7 +552,7 @@ pub fn render(method: &str, result: &Value) -> Option<String> {
     Some(shown)
 }
 
-// 27.3 The app side
+// 33.3 The app side
 
 impl AiConsole {
     /// The methods of this file, on the window thread.
@@ -1092,7 +1092,7 @@ fn landing(from: usize, at: usize, after: bool) -> usize {
     }
 }
 
-// 27.4 Processes
+// 33.4 Processes
 
 /// One running program, from a snapshot.
 pub struct Proc {
@@ -1211,7 +1211,7 @@ pub fn usage_of(pid: u32) -> (u64, u64) {
     (cpu, memory)
 }
 
-// 27.5 Settings: themes, config and import
+// 33.5 Settings: themes, config and import
 
 /// The theme files: the Ghostty config's own themes folder when it has one, else ours.
 pub fn themes_folder() -> PathBuf {
@@ -1607,7 +1607,7 @@ fn settings_command(
     }
 }
 
-// 27.6 Commands that reach windows
+// 33.6 Commands that reach windows
 
 /// The commands that run on this side: a pseudo-method name for `render` and the result.
 /// None for every other command.
@@ -1801,7 +1801,7 @@ pub fn move_flow(
     Ok(started["workspace"].clone())
 }
 
-// 27.7 The aiconsole command on PATH
+// 33.7 The aiconsole command on PATH
 //
 // Inside a pane the shims folder is already first on PATH. `aiconsole install` also puts a
 // folder of its own (only aiconsole.cmd and cmux.cmd, never the claude and codex shims, which

@@ -347,7 +347,12 @@ pub fn set_zoom(points: f32) {
 /// The font size on screen: the config's size plus the workspace's zoom.
 pub fn font_size() -> f32 {
     let zoom = f32::from_bits(ZOOM.load(Ordering::Relaxed));
-    (now().font_size + zoom).clamp(LEAST_FONT, MOST_FONT)
+    (base_size() + zoom).clamp(LEAST_FONT, MOST_FONT)
+}
+
+/// The config's size with the global magnification of the appearance section (see 30).
+pub fn base_size() -> f32 {
+    now().font_size * crate::comforts::current().font_scale
 }
 
 pub fn row_height() -> f32 {

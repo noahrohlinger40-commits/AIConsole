@@ -45,7 +45,7 @@ impl AiConsole {
     pub fn zoom(&mut self, step: Option<f32>) {
         let id = self.workspaces[self.active].id;
         let zoom = self.term.zooms.get(&id).copied().unwrap_or(0.);
-        let base = config::now().font_size;
+        let base = config::base_size();
         self.term.zooms.insert(id, config::zoom_step(base, zoom, step));
     }
 
@@ -113,6 +113,7 @@ impl AiConsole {
     pub fn reload_config(&mut self) {
         let problems = settings::reload();
         crate::sidebar::reload();
+        crate::comforts::reload();
         if let Some(first) = problems.first() {
             self.problem = Some(first.clone().into());
         }
@@ -135,8 +136,14 @@ impl AiConsole {
                 cx.background_executor().timer(CONFIG_EVERY).await;
 
                 let stamp = config::stamp();
+                // With the color mode on system, Windows changing its theme is a change too.
+                let system = (crate::comforts::current().mode == "system")
+                    .then(crate::comforts::system_is_light)
+                    .flatten();
                 let alive = this.update(cx, |console, cx| {
-                    if stamp != console.term.stamp {
+                    let flipped = system.is_some() && system != console.set.system_light;
+                    console.set.system_light = system;
+                    if flipped || stamp != console.term.stamp {
                         console.reload_config();
                         cx.notify();
                     }

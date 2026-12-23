@@ -402,6 +402,22 @@ fn parse_keys(all: &Value, commands: &[(usize, String)], problems: &mut Vec<Stri
             }
         }
     }
+
+    // A base keymap (app.baseKeymap) gives keys to the actions the file's own "keys" left
+    // alone; the file's keys win.
+    let preset = all["app"]["baseKeymap"].as_str().unwrap_or("default");
+    for (name, keys) in crate::comforts::keymap_preset(preset) {
+        let found = crate::ACTIONS.iter().find(|(_, title, _)| action_id(title) == *name);
+        let Some(&(action, _, _)) = found else {
+            continue;
+        };
+        if map.freed.contains(&action) {
+            continue;
+        }
+        map.freed.push(action);
+        bind(&Value::String((*keys).to_string()), action, &mut map, name, problems);
+    }
+
     for (index, key) in commands {
         bind(&Value::String(key.clone()), crate::Shortcut::Custom(*index), &mut map, key, problems);
     }
@@ -430,21 +446,38 @@ const ROLES: &[(&str, u32, u32)] = &[
     ("selected", 0x264f78, 0xb6e3ff),
 ];
 
-fn parse_theme(all: &Value, problems: &mut Vec<String>) -> Theme {
-    let value = &all["theme"];
-    let (base, custom) = match value {
-        Value::String(base) => (base.as_str(), None),
-        Value::Object(map) => {
-            (map.get("base").and_then(Value::as_str).unwrap_or("dark"), map.get("colors"))
-        }
-        _ => ("dark", None),
+/// The theme the file asks for: the appearance section's mode when it has one (system asks
+/// Windows), else the theme section's own base.
+fn base_of(all: &Value) -> String {
+    let base = match &all["theme"] {
+        Value::String(base) => base.as_str(),
+        Value::Object(map) => map.get("base").and_then(Value::as_str).unwrap_or("dark"),
+        _ => "dark",
     };
+    let mode = all["appearance"]["mode"].as_str().unwrap_or_default();
+    let system = (mode == "system").then(crate::comforts::system_is_light).flatten();
+    crate::comforts::theme_base(mode, system, base).to_string()
+}
+
+fn parse_theme(all: &Value, problems: &mut Vec<String>) -> Theme {
+    let custom = all["theme"].get("colors");
+    let base = base_of(all);
+    let base = base.as_str();
 
     let mut theme = Theme::default();
     match base {
         "dark" => {}
         "light" => theme.colors = ROLES.iter().map(|&(_, dark, light)| (dark, light)).collect(),
         other => problems.push(format!("theme: {other} is not a theme (use dark or light)")),
+    }
+
+    // The accent color of the appearance section recolors the accent role.
+    let accent = all["appearance"]["accent"].as_str();
+    let accent = accent.and_then(|text| u32::from_str_radix(text.trim_start_matches('#'), 16).ok());
+    if let Some(accent) = accent {
+        let dark = ROLES.iter().find(|row| row.0 == "accent").map_or(0x388bfd, |row| row.1);
+        theme.colors.retain(|row| row.0 != dark);
+        theme.colors.push((dark, accent));
     }
 
     for (role, color) in custom.and_then(Value::as_object).into_iter().flatten() {
@@ -538,8 +571,7 @@ pub fn panes() -> crate::panes::PaneSettings {
 pub fn theme_is_light() -> bool {
     let text = std::fs::read_to_string(crate::settings_file()).unwrap_or_default();
     let all = config::read_json(&text).unwrap_or_default();
-    let base = all["theme"].as_str().or_else(|| all["theme"]["base"].as_str());
-    base == Some("light")
+    base_of(&all) == "light"
 }
 
 /// A color as the theme draws it: the dark color the window is written in, or its themed twin.
@@ -668,10 +700,13 @@ fn tool_and_model(kind: Kind, name: Option<&str>) -> Option<(Tool, &'static str)
 impl AiConsole {
     /// Run custom command number `index` (a palette row or its key).
     pub fn run_custom(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(command) = command(index) else {
-            return;
-        };
+        if let Some(command) = command(index) {
+            self.run_command(command, cx);
+        }
+    }
 
+    /// Run a command: from the settings file, or from a project's file once it is trusted.
+    pub fn run_command(&mut self, command: Command, cx: &mut Context<Self>) {
         match command.task {
             Task::Workspace(preset) => {
                 if let Err(problem) = self.open_preset(&preset, cx) {

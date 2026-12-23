@@ -99,6 +99,12 @@ pub enum Leaving {
 
 /// The question over the window while agents are mid-turn.
 pub fn leave_question(leaving: Leaving, busy: usize) -> String {
+    if busy == 0 {
+        return match leaving {
+            Leaving::Window => "Close this window?".to_string(),
+            Leaving::App => "Quit AIConsole?".to_string(),
+        };
+    }
     let who = match busy {
         1 => "1 chat is still working".to_string(),
         n => format!("{n} chats are still working"),
@@ -216,7 +222,9 @@ impl AiConsole {
 
     /// The window's close button: true to close now. With agents mid-turn it asks first.
     pub fn may_close(&mut self) -> bool {
-        if self.leave_ok || !needs_answer(self.busy_chats(), note_settings().warn_close) {
+        let asks = needs_answer(self.busy_chats(), note_settings().warn_close)
+            || crate::comforts::current().warn_window;
+        if self.leave_ok || !asks {
             return true;
         }
         self.leaving = Some(Leaving::Window);

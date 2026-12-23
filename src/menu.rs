@@ -59,6 +59,8 @@ pub enum Act {
     ColorGroup(u64),
     /// A pane (by id) moves into another workspace (by id), as a new pane (see sidebar.rs).
     JoinPane(u64, u64),
+    /// A command of the project's own settings file, by its place in it (see 31.8).
+    Project(usize),
 }
 
 /// What a menu is about. Its id is a workspace's, a group's or a pane's (by its shown tab).
@@ -175,7 +177,7 @@ impl AiConsole {
             Item::keyed("New workspace", Shortcut::NewWorkspace),
             Item::new("New SSH workspace…", Act::AskSsh),
             Item::sep(),
-            Item::keyed("Settings", Shortcut::OpenSettings),
+            Item::keyed("Settings", Shortcut::SettingsWindow),
             Item::new(theme, Act::SwitchTheme),
             Item::keyed("Full screen", Shortcut::FullScreen),
             Item::sep(),
@@ -215,6 +217,7 @@ impl AiConsole {
             Item::keyed("Rename tab", Shortcut::RenameTab),
             Item::keyed(zoom, Shortcut::Zoom),
             Item::keyed("Swap with the next pane", Shortcut::SwapPane),
+            Item::keyed("TextBox", Shortcut::TextBox),
             Item::keyed("Break pane out to a workspace", Shortcut::BreakPane),
         ];
         // One line for each workspace the pane can move to.
@@ -233,9 +236,12 @@ impl AiConsole {
         vec![
             if picked { copy } else { copy.off() },
             Item::new("Paste", Act::Paste).hint("Ctrl+V"),
+            Item::keyed("Paste as one line", Shortcut::PasteOneLine),
+            Item::keyed("Paste the last screenshot", Shortcut::PasteScreenshot),
             Item::new("Select all", Act::SelectAll),
             Item::sep(),
             Item::keyed("Find", Shortcut::Find),
+            Item::keyed("Find text in this folder", Shortcut::FindInFolder),
             Item::keyed("Clear screen", Shortcut::Clear),
         ]
     }
@@ -300,17 +306,13 @@ impl AiConsole {
                 if let Some(chat) = self.focused_chat() {
                     let text = chat.picked().map(|pick| pick.text.clone());
                     if let Some(text) = text {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.write_to_clipboard(ClipboardItem::new_string(crate::comforts::copy_text(text)));
                     }
                     chat.selection = None;
                 }
             }
-            Act::Paste => {
-                let text = cx.read_from_clipboard().and_then(|item| item.text());
-                if let (Some(text), Some(chat)) = (text, self.focused_chat()) {
-                    chat.paste(&text);
-                }
-            }
+            Act::Paste => self.paste_clipboard(false, cx),
+            Act::Project(index) => self.run_project(index, cx),
             Act::SelectAll => {
                 if let Some(chat) = self.focused_chat() {
                     chat.select_all();
@@ -336,7 +338,15 @@ impl AiConsole {
     /// The other theme, written to the settings file where its comments stay, then read.
     fn switch_theme(&mut self) {
         let to = if settings::theme_is_light() { "dark" } else { "light" };
-        if let Err(err) = settings::save(&crate::settings_file(), "theme", "base", json!(to)) {
+        let file = crate::settings_file();
+        if let Err(err) = settings::save(&file, "theme", "base", json!(to)) {
+            self.problem = Some(format!("Could not save the theme: {err}").into());
+            return;
+        }
+        // A color mode in the appearance section decides the theme, so it follows too.
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let has_mode = crate::config::read_json(&text).is_ok_and(|all| all["appearance"]["mode"].is_string());
+        if has_mode && let Err(err) = settings::save(&file, "appearance", "mode", json!(to)) {
             self.problem = Some(format!("Could not save the theme: {err}").into());
             return;
         }

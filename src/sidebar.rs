@@ -461,7 +461,8 @@ impl AiConsole {
 
     /// Close a workspace; with an agent mid-turn in it, ask first (see 11b).
     pub fn ask_close_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.busy_panes(&[id]) > 0 && note_settings().warn_close {
+        let asks = self.busy_panes(&[id]) > 0 && note_settings().warn_close;
+        if asks || crate::comforts::current().warn_workspace {
             self.side.ask = Some(Ask::CloseWorkspace(id));
             return;
         }
@@ -513,10 +514,11 @@ impl AiConsole {
         match ask {
             Ask::CloseWorkspace(id) => {
                 let name = self.workspaces.iter().find(|w| w.id == id).map(Workspace::title);
-                format!(
-                    "{} has an agent in the middle of a turn. Close it anyway?",
-                    name.unwrap_or_default()
-                )
+                let name = name.unwrap_or_default();
+                if self.busy_panes(&[id]) == 0 {
+                    return format!("Close {name}?");
+                }
+                format!("{name} has an agent in the middle of a turn. Close it anyway?")
             }
             Ask::DeleteGroup(id) => {
                 let members: Vec<u64> =
