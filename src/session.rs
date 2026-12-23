@@ -294,7 +294,7 @@ fn node_from_json(json: &Value) -> Option<NodeSave> {
     }
 }
 
-fn workspace_to_json(workspace: &WorkspaceSave) -> Value {
+pub(crate) fn workspace_to_json(workspace: &WorkspaceSave) -> Value {
     let layout = match &workspace.layout {
         LayoutSave::Grid(panes) => {
             json!({ "grid": panes.iter().map(tabs_to_json).collect::<Vec<_>>() })
@@ -317,7 +317,7 @@ fn workspace_to_json(workspace: &WorkspaceSave) -> Value {
     })
 }
 
-fn workspace_from_json(json: &Value) -> Option<WorkspaceSave> {
+pub(crate) fn workspace_from_json(json: &Value) -> Option<WorkspaceSave> {
     let layout = json.get("layout")?;
     let layout = match (layout.get("grid"), layout.get("splits")) {
         (Some(panes), _) => {
@@ -696,7 +696,7 @@ impl AiConsole {
         }
     }
 
-    fn workspace_save(&self, workspace: &Workspace, on_screen: bool) -> WorkspaceSave {
+    pub(crate) fn workspace_save(&self, workspace: &Workspace, on_screen: bool) -> WorkspaceSave {
         // The setup box and any tab that can't be saved are left out of the layout.
         let mut kept = workspace.clone();
         let mut saves = std::collections::HashMap::new();
@@ -936,7 +936,12 @@ impl AiConsole {
 
     /// Add each saved workspace at the end of the list, with its panes started, and leave the
     /// last one on screen.
-    fn restore_workspaces(&mut self, list: &[WorkspaceSave], resume: bool, cx: &mut Context<Self>) {
+    pub(crate) fn restore_workspaces(
+        &mut self,
+        list: &[WorkspaceSave],
+        resume: bool,
+        cx: &mut Context<Self>,
+    ) {
         for saved in list {
             let id = self.next_id;
             self.next_id += 1;

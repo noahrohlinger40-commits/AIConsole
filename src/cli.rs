@@ -20,6 +20,7 @@ use gpui::{Context, Div, Keystroke, div, prelude::*, px, relative, rgb};
 use serde_json::{Value, json};
 
 use super::browser::{self, Later};
+use super::cmds;
 use super::{
     AiConsole, CLAUDE, CODEX, Dir, MAX_CHATS, Node, Status, TOOLS, Tool, chat_command,
     settings_folder, shell_command, short,
@@ -133,9 +134,11 @@ pub(crate) fn text_param<'a>(params: &'a Value, name: &str) -> Result<&'a str, S
 pub(crate) fn number_param(params: &Value, name: &str) -> Result<u64, String> {
     let value = params.get(name).ok_or_else(|| format!("missing param: {name}"))?;
 
+    // cmux names things like "surface:3"; the number after the colon is the id here.
+    let plain = |text: &str| text.rsplit(':').next().unwrap_or(text).trim().parse().ok();
     value
         .as_u64()
-        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        .or_else(|| value.as_str().and_then(plain))
         .ok_or_else(|| format!("param {name} must be a number"))
 }
 
@@ -301,7 +304,7 @@ impl AiConsole {
         }
     }
 
-    fn known_chat(&self, params: &Value) -> Result<u64, String> {
+    pub(crate) fn known_chat(&self, params: &Value) -> Result<u64, String> {
         let id = number_param(params, "chat")?;
         if self.chats.iter().any(|chat| chat.id == id) || self.web.get(id).is_some() {
             return Ok(id);
@@ -309,7 +312,7 @@ impl AiConsole {
         Err(format!("no chat {id}"))
     }
 
-    fn chat_mut(&mut self, params: &Value) -> Result<&mut super::LiveChat, String> {
+    pub(crate) fn chat_mut(&mut self, params: &Value) -> Result<&mut super::LiveChat, String> {
         let id = self.known_chat(params)?;
         self.chats
             .iter_mut()
@@ -389,7 +392,7 @@ impl AiConsole {
 // listed by the tab it shows. Left off, the surface is the tab that has the keys.
 
 /// A parameter that was given and isn't null.
-fn given<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
+pub(crate) fn given<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
     params.get(name).filter(|value| !value.is_null())
 }
 
@@ -485,7 +488,7 @@ impl AiConsole {
     }
 
     /// The surface a parameter names, or the one that has the keys when it is left off.
-    fn surface_param(&self, params: &Value, name: &str) -> Result<u64, String> {
+    pub(crate) fn surface_param(&self, params: &Value, name: &str) -> Result<u64, String> {
         let id = match given(params, name) {
             Some(_) => number_param(params, name)?,
             None => self.focused.ok_or("no surface has the keys")?,
@@ -495,13 +498,13 @@ impl AiConsole {
 
     /// The pane a request names by any of its tabs: `pane`, else `chat`, else the one that
     /// has the keys.
-    fn pane_param(&self, params: &Value) -> Result<u64, String> {
+    pub(crate) fn pane_param(&self, params: &Value) -> Result<u64, String> {
         let name = if given(params, "pane").is_some() { "pane" } else { "chat" };
         self.surface_param(params, name)
     }
 
     /// The workspace (by its place in the list) and the pane (by its shown tab) of a surface.
-    fn place_of(&self, id: u64) -> Result<(usize, u64), String> {
+    pub(crate) fn place_of(&self, id: u64) -> Result<(usize, u64), String> {
         self.workspaces
             .iter()
             .enumerate()
@@ -510,7 +513,7 @@ impl AiConsole {
     }
 
     /// The id of a terminal a request opened, or why it didn't open.
-    fn started(&self, made: Option<u64>) -> Result<u64, String> {
+    pub(crate) fn started(&self, made: Option<u64>) -> Result<u64, String> {
         let why = self.problem.as_ref().map(ToString::to_string);
         made.ok_or_else(|| why.unwrap_or_else(|| "could not start the terminal".into()))
     }
@@ -626,12 +629,37 @@ pub(crate) fn live_windows(settings: &Path) -> Vec<Window> {
 /// The port and token to use: the pane's own AICONSOLE_PORT and AICONSOLE_TOKEN, else the
 /// newest window that still answers, or window AICONSOLE_WINDOW when that is set.
 pub(crate) fn find_port(settings: &Path) -> Result<(u16, String), String> {
-    let port = std::env::var("AICONSOLE_PORT").ok().and_then(|port| port.parse().ok());
-    if let (Some(port), Ok(token)) = (port, std::env::var("AICONSOLE_TOKEN")) {
-        return Ok((port, token));
+    find_port_for(settings, &Target::default())
+}
+
+/// Which window or port the options before the command name (see `take_globals`).
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct Target {
+    pub window: Option<u32>,
+    pub socket: Option<u16>,
+}
+
+/// `find_port`, when `--window N` or `--socket PORT` was given. A window asked for by number
+/// is looked up whatever pane the command is typed in.
+pub(crate) fn find_port_for(settings: &Path, target: &Target) -> Result<(u16, String), String> {
+    if let Some(port) = target.socket {
+        let from_env = std::env::var("AICONSOLE_TOKEN").ok();
+        let known = || live_windows(settings).into_iter().find(|window| window.port == port);
+        let token = from_env.or_else(|| known().map(|window| window.token));
+        return token.map(|token| (port, token)).ok_or_else(|| {
+            format!("no token is known for port {port} (set AICONSOLE_TOKEN)")
+        });
     }
 
-    let wanted = std::env::var("AICONSOLE_WINDOW").ok().and_then(|number| number.parse().ok());
+    if target.window.is_none() {
+        let port = std::env::var("AICONSOLE_PORT").ok().and_then(|port| port.parse().ok());
+        if let (Some(port), Ok(token)) = (port, std::env::var("AICONSOLE_TOKEN")) {
+            return Ok((port, token));
+        }
+    }
+
+    let from_env = std::env::var("AICONSOLE_WINDOW").ok().and_then(|number| number.parse().ok());
+    let wanted = target.window.or(from_env);
     let windows = live_windows(settings);
     let pick = windows.into_iter().find(|window| wanted.is_none_or(|n: u32| n == window.number));
     match (pick, wanted) {
@@ -641,16 +669,19 @@ pub(crate) fn find_port(settings: &Path) -> Result<(u16, String), String> {
     }
 }
 
-fn connect(port: u16) -> std::io::Result<TcpStream> {
+pub(crate) fn connect(port: u16) -> std::io::Result<TcpStream> {
     let address = ([127, 0, 0, 1], port).into();
     TcpStream::connect_timeout(&address, Duration::from_secs(2))
 }
 
 // 14.3 The command line
 
+/// A command's name, its arguments and what it does.
+pub(crate) type Entry = (&'static str, &'static str, &'static str);
+
 /// Every command: its name, its arguments, and what it does. `--help` prints this, the
 /// completion script lists it, and `is_command` reads it, so a command is added in one place.
-const HELP: &[(&str, &str, &str)] = &[
+pub(crate) const HELP: &[Entry] = &[
     ("ping", "", "check that the app answers"),
     ("capabilities", "", "list the methods the app understands"),
     ("identify", "", "say which workspace, pane and tab this is, and which has the keys"),
@@ -663,7 +694,7 @@ const HELP: &[(&str, &str, &str)] = &[
     ("new-split", "left|right|up|down [--command C]", "split this pane and start a terminal"),
     ("new-surface", "[--pane N] [--type browser --url U]", "open a new tab in a pane"),
     ("focus", "[N]", "show a tab and give it the keys"),
-    ("focus-pane", "[N]", "same as focus"),
+    ("focus-pane", "[N | left|right|up|down]", "same as focus, or go to the pane that way"),
     ("focus-panel", "[N]", "same as focus"),
     ("close", "[--chat N]", "close a tab; its pane's last tab closes the pane"),
     ("close-surface", "[--chat N]", "same as close"),
@@ -708,25 +739,55 @@ const HELP: &[(&str, &str, &str)] = &[
     ),
     ("list-windows", "", "list the open windows"),
     ("new-window", "", "open another window"),
-    ("focus-window", "N", "bring a window to the front"),
+    ("focus-window", "[--window] N", "bring a window to the front"),
     ("toggle-fullscreen", "", "put the window in or out of full screen"),
-    ("install", "", "register the aiconsole:// links for this user"),
-    ("uninstall", "", "take the aiconsole:// links away"),
+    ("install", "", "register the aiconsole:// links and put the aiconsole command on PATH"),
+    ("uninstall", "", "take the links and the PATH entry away"),
     ("check-update", "", "ask GitHub whether a newer release is out"),
     ("default-terminal", "on|off|status", "make AIConsole the default terminal, or put it back"),
     ("rename-workspace", "NAME [--workspace N]", "rename a workspace"),
     ("browser", "[surface:N] COMMAND [ARGS]", "drive a browser: open, navigate, click, ..."),
     ("completion", "powershell", "print the PowerShell tab-completion script"),
-    ("help", "", "print this list"),
+    ("help", "[COMMAND]", "print this list, or one command's usage"),
 ];
 
 /// The words that mean "run a command", not "open the window".
 pub fn is_command(word: &str) -> bool {
-    matches!(word, "--help" | "-h") || HELP.iter().any(|(name, ..)| *name == word)
+    matches!(word, "--help" | "-h") || every_command().any(|(name, ..)| *name == word)
+}
+
+/// Every command, the older table first, then the ones in cmds.rs.
+pub(crate) fn every_command() -> impl Iterator<Item = &'static Entry> {
+    HELP.iter().chain(cmds::HELP.iter())
+}
+
+/// What `aiconsole help COMMAND` and `aiconsole COMMAND --help` print.
+pub fn command_help(name: &str) -> Option<String> {
+    let (name, usage, what) = every_command().find(|(known, ..)| *known == name)?;
+    let line = if usage.is_empty() { name.to_string() } else { format!("{name} {usage}") };
+    Some(format!("aiconsole {line}\n  {what}\n\n{}", options_text()))
+}
+
+/// The options every command takes.
+fn options_text() -> String {
+    [
+        "Options for any command:",
+        "  --json               print the raw JSON result",
+        "  --chat N             the pane to act on (also --surface, --panel; N may be surface:N)",
+        "  --workspace N        the workspace to act on",
+        "  --window N           the window to ask (see list-windows)",
+        "  --socket PORT        talk to this port directly (the token comes from AICONSOLE_TOKEN",
+        "                       or the window's port file)",
+        "  --id-format F        accepted for cmux scripts; ids are always plain numbers",
+        "A pane's own number and workspace are the default inside a pane.",
+    ]
+    .join("\n")
 }
 
 /// Flags that stand alone; every other `--name` takes the next word as its value.
-const SWITCHES: [&str; 5] = ["json", "scrollback", "paste", "all", "close-workspaces"];
+const SWITCHES: [&str; 8] = [
+    "json", "scrollback", "paste", "all", "close-workspaces", "force", "content", "dry-run",
+];
 
 /// The text `aiconsole --help` prints.
 pub fn help_text() -> String {
@@ -734,26 +795,22 @@ pub fn help_text() -> String {
         "aiconsole COMMAND [options]   (also runs as cmux)".to_string(),
         String::new(),
     ];
-    for (name, usage, what) in HELP {
+    for (name, usage, what) in every_command() {
         lines.push(format!("  {:<24} {what}", name));
         if !usage.is_empty() {
             lines.push(format!("      {name} {usage}"));
         }
     }
     lines.push(String::new());
-    lines.push("Options for any command:".into());
-    lines.push("  --json               print the raw JSON result".into());
-    lines.push("  --chat N             the pane to act on (also --surface, --panel)".into());
-    lines.push("  --workspace N        the workspace to act on".into());
-    lines.push("  --id-format F        accepted for cmux scripts, ignored".into());
-    lines.push("A pane's own number and workspace are the default inside a pane.".into());
+    lines.push(options_text());
+    lines.push("`aiconsole help COMMAND` prints one command's usage.".into());
     lines.join("\n")
 }
 
 /// A PowerShell script that completes command names and the global options.
 pub fn completion_script() -> String {
-    let names: Vec<String> = HELP.iter().map(|(name, ..)| format!("'{name}'")).collect();
-    let flags = ["--json", "--chat", "--surface", "--workspace", "--help"];
+    let names: Vec<String> = every_command().map(|(name, ..)| format!("'{name}'")).collect();
+    let flags = ["--json", "--chat", "--surface", "--workspace", "--window", "--help"];
     let flags: Vec<String> = flags.iter().map(|flag| format!("'{flag}'")).collect();
 
     format!(
@@ -782,22 +839,13 @@ fn compact(params: Value) -> Value {
     }
 }
 
-/// Turn a command line into a method and its params. `chat` is the pane's own chat,
-/// used when --chat is left off.
-pub fn build_call(
-    args: &[String],
-    chat: Option<&str>,
-    folder: &str,
-) -> Result<(&'static str, Value, bool), String> {
-    let Some((command, rest)) = args.split_first() else {
-        return Err("no command".into());
-    };
-    if command == "browser" {
-        return browser::build_call(rest, chat, folder);
-    }
+/// What `split_args` finds: the words, the flags and whether `--json` was there.
+pub(crate) type Split<'a> = (Vec<&'a str>, serde_json::Map<String, Value>, bool);
 
-    // `--name value` pairs (or `--name=value`), `--json` and the other switches alone, and
-    // everything else is a plain word.
+/// The words of a command line, its `--name value` pairs (or `--name=value`) and whether
+/// `--json` was there. `--json` and the other switches stand alone; every other `--name`
+/// takes the next word.
+pub(crate) fn split_args(rest: &[String]) -> Result<Split<'_>, String> {
     let mut flags = serde_json::Map::new();
     let mut words: Vec<&str> = Vec::new();
     let mut want_json = false;
@@ -819,6 +867,24 @@ pub fn build_call(
             flags.insert(name.to_string(), json!(value));
         }
     }
+    Ok((words, flags, want_json))
+}
+
+/// Turn a command line into a method and its params. `chat` is the pane's own chat,
+/// used when --chat is left off.
+pub fn build_call(
+    args: &[String],
+    chat: Option<&str>,
+    folder: &str,
+) -> Result<(&'static str, Value, bool), String> {
+    let Some((command, rest)) = args.split_first() else {
+        return Err("no command".into());
+    };
+    if command == "browser" {
+        return browser::build_call(rest, chat, folder);
+    }
+
+    let (words, flags, want_json) = split_args(rest)?;
     let flag = |name: &str| flags.get(name).cloned();
 
     // cmux calls a pane a surface or a panel; any of them names the chat.
@@ -851,6 +917,12 @@ pub fn build_call(
             .find_map(|name| flag(name))
             .or_else(|| chat.map(|chat| json!(chat)))
     };
+
+    // The commands of cmds.rs (it reads the same words and flags).
+    if let Some(call) = cmds::build(command, &words, &flags, chat) {
+        let (method, params) = call?;
+        return Ok((method, compact(params), want_json));
+    }
 
     let (method, params) = match command.as_str() {
         "ping" => ("system.ping", json!({})),
@@ -1073,7 +1145,7 @@ pub fn render(method: &str, result: &Value) -> String {
         "sidebar.list_status" => status_lines(result),
         "sidebar.list_log" => log_lines(result),
         "sidebar.state" => state_text(result),
-        _ => "ok".into(),
+        _ => cmds::render(method, result).unwrap_or_else(|| "ok".into()),
     }
 }
 
@@ -1310,22 +1382,93 @@ pub(crate) fn ask(port: u16, token: &str, method: &str, params: &Value) -> Resul
     Err(answer["error"].as_str().unwrap_or("the app refused").to_string())
 }
 
+/// The options that say where a command goes, which may stand before the command or after.
+const GLOBALS: [&str; 3] = ["--window", "--socket", "--id-format"];
+
+/// Put the leading global options after the command, so `--window 2 list` reads as
+/// `list --window 2` and the command word comes first.
+pub fn lift_globals(args: Vec<String>) -> Vec<String> {
+    let mut at = 0;
+    while at < args.len() && GLOBALS.contains(&args[at].as_str()) && at + 1 < args.len() {
+        at += 2;
+    }
+    if at == 0 || at >= args.len() {
+        return args;
+    }
+    let mut lifted = args[at..].to_vec();
+    lifted.extend_from_slice(&args[..at]);
+    lifted
+}
+
+/// Take --window, --socket and --id-format out of a command line. `--id-format` only has to
+/// be accepted: ids here are always plain numbers. move-workspace-to-window keeps its
+/// --window, since there it names the window the workspace goes to.
+pub(crate) fn take_globals(args: &[String]) -> Result<(Vec<String>, Target), String> {
+    let keep_window = args.iter().any(|arg| arg == "move-workspace-to-window");
+    let (mut rest, mut target) = (Vec::new(), Target::default());
+    let mut args = args.iter();
+
+    while let Some(arg) = args.next() {
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        if !GLOBALS.contains(&name) || (name == "--window" && keep_window) {
+            rest.push(arg.clone());
+            continue;
+        }
+
+        let value = inline.or_else(|| args.next().cloned());
+        let value = value.ok_or_else(|| format!("{name} needs a value"))?;
+        match name {
+            "--window" => {
+                let number = value.trim().rsplit(':').next().and_then(|n| n.parse().ok());
+                target.window = Some(number.ok_or("--window takes a window number")?);
+            }
+            "--socket" => {
+                target.socket = Some(value.trim().parse().map_err(|_| "--socket takes a port")?);
+            }
+            _ => {}
+        }
+    }
+    Ok((rest, target))
+}
+
 /// Run a command line. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let (mut out, mut err) = outputs();
+    let (args, target) = match take_globals(args) {
+        Ok(taken) => taken,
+        Err(message) => {
+            let _ = writeln!(err, "aiconsole: {message}");
+            return 1;
+        }
+    };
+    let args = &args[..];
 
     // Help and completion need no app.
     let first = args.first().map(String::as_str).unwrap_or_default();
+    let named = args.get(1).map(String::as_str);
+    let wants_help = args.iter().skip(1).any(|arg| arg == "--help") || named == Some("-h");
     let local = match first {
-        "help" | "--help" | "-h" => Some(help_text()),
-        "completion" if args.get(1).map(String::as_str) == Some("powershell") => {
-            Some(completion_script())
-        }
-        _ => None,
+        "help" | "--help" | "-h" => match named.filter(|_| first == "help") {
+            Some(name) => command_help(name).ok_or(format!("no command called {name}")),
+            None => Ok(help_text()),
+        },
+        _ if wants_help && is_command(first) => command_help(first).ok_or("no such command".into()),
+        "completion" if named == Some("powershell") => Ok(completion_script()),
+        _ => Err(String::new()),
     };
-    if let Some(text) = local {
-        let _ = writeln!(out, "{text}");
-        return 0;
+    match local {
+        Ok(text) => {
+            let _ = writeln!(out, "{text}");
+            return 0;
+        }
+        Err(message) if !message.is_empty() => {
+            let _ = writeln!(err, "aiconsole: {message}");
+            return 1;
+        }
+        Err(_) => {}
     }
 
     let chat = std::env::var("AICONSOLE_CHAT")
@@ -1333,12 +1476,21 @@ pub fn run(args: &[String]) -> i32 {
         .ok();
     let folder = std::env::current_dir().unwrap_or_default().display().to_string();
 
-    let outcome = build_call(args, chat.as_deref(), &folder).and_then(|(method, params, json)| {
-        let (port, token) = find_port(&settings_folder())?;
-        let result = ask(port, &token, method, &params)?;
+    // Commands that read files or reach more than one window run on this side (see cmds.rs).
+    let json = args.iter().any(|arg| arg == "--json");
+    let shown = |method: &str, result: Value| match json {
+        true => result.to_string(),
+        false => render(method, &result),
+    };
+    let outcome = match cmds::cli_side(args, &target, &settings_folder()) {
+        Some(done) => done.map(|(method, result)| shown(method, result)),
+        None => build_call(args, chat.as_deref(), &folder).and_then(|(method, params, json)| {
+            let (port, token) = find_port_for(&settings_folder(), &target)?;
+            let result = ask(port, &token, method, &params)?;
 
-        Ok(if json { result.to_string() } else { render(method, &result) })
-    });
+            Ok(if json { result.to_string() } else { render(method, &result) })
+        }),
+    };
 
     match outcome {
         Ok(text) => {
@@ -1418,7 +1570,7 @@ pub fn shim_text(tool: Tool, app: &str) -> String {
 
 /// `aiconsole` typed in a pane waits for the app's answer, which a console shell won't do
 /// for a program without a console.
-fn cli_shim_text(app: &str) -> String {
+pub(crate) fn cli_shim_text(app: &str) -> String {
     let app = app.replace('/', "\\");
     format!("@echo off\r\nstart \"\" /wait /b \"{app}\" %*\r\nexit /b %ERRORLEVEL%\r\n")
 }
@@ -1434,7 +1586,14 @@ pub fn write_shims(folder: &Path, app: &str) -> std::io::Result<()> {
     }
     // `cmux` runs the same CLI, so scripts and habits from cmux work.
     std::fs::write(folder.join("cmux.cmd"), cli_shim_text(app))?;
-    std::fs::write(folder.join("aiconsole.cmd"), cli_shim_text(app))
+    std::fs::write(folder.join("aiconsole.cmd"), cli_shim_text(app))?;
+
+    // The copy `aiconsole install` put on PATH (see 27.7) keeps pointing at this app.
+    let on_path = folder.with_file_name(cmds::CLI_FOLDER);
+    if on_path.is_dir() {
+        cmds::write_cli_shims(&on_path, app)?;
+    }
+    Ok(())
 }
 
 // 14.5 cmux's methods: sidebar state, notifications, tree and panes
@@ -1504,7 +1663,7 @@ fn normalize(method: &str, params: &Value) -> (String, Value) {
 }
 
 /// The side a split goes.
-fn direction_named(name: &str) -> Result<Dir, String> {
+pub(crate) fn direction_named(name: &str) -> Result<Dir, String> {
     match name {
         "right" => Ok(Dir::Right),
         "left" => Ok(Dir::Left),
@@ -1529,13 +1688,13 @@ fn last_lines(rows: &mut Vec<String>, lines: Option<&Value>) -> String {
 }
 
 /// A number given as a number or as text.
-fn float_param(params: &Value, name: &str) -> Option<f64> {
+pub(crate) fn float_param(params: &Value, name: &str) -> Option<f64> {
     let value = params.get(name)?;
     value.as_f64().or_else(|| value.as_str()?.trim().parse().ok())
 }
 
 /// A color word or #rrggbb, as the number gpui paints with.
-fn parse_color(name: &str) -> Option<u32> {
+pub(crate) fn parse_color(name: &str) -> Option<u32> {
     if let Some(hex) = name.strip_prefix('#') {
         return (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten();
     }
@@ -1740,7 +1899,7 @@ impl AiConsole {
     ) -> Result<Value, String> {
         match method {
             "system.capabilities" => {
-                let methods = [METHODS, &browser::METHODS].concat();
+                let methods = [METHODS, &browser::METHODS, cmds::METHODS].concat();
                 Ok(json!({
                     "name": "aiconsole", "protocol": 1, "transport": "tcp+token",
                     "methods": methods,
@@ -1859,12 +2018,13 @@ impl AiConsole {
             }
             "sidebar.state" => self.sidebar_state(params),
 
-            _ => Err(format!("unknown method: {method}")),
+            // Everything else cmux has that is in cmds.rs.
+            _ => self.more_method(method, params, cx),
         }
     }
 
     /// The pane named by `chat`, if the request names one.
-    fn opt_chat(&self, params: &Value) -> Result<Option<u64>, String> {
+    pub(crate) fn opt_chat(&self, params: &Value) -> Result<Option<u64>, String> {
         match params.get("chat") {
             None | Some(Value::Null) => Ok(None),
             Some(_) => self.known_chat(params).map(Some),
@@ -1873,7 +2033,7 @@ impl AiConsole {
 
     /// The workspace a request is about, by place in the list: the one named by
     /// `workspace`, else the one holding the pane `chat`, else the one on screen.
-    fn workspace_at(&self, params: &Value) -> Result<usize, String> {
+    pub(crate) fn workspace_at(&self, params: &Value) -> Result<usize, String> {
         if params.get("workspace").is_some_and(|value| !value.is_null()) {
             let id = number_param(params, "workspace")?;
             return self.workspace_index(id).ok_or_else(|| format!("no workspace {id}"));
@@ -1884,12 +2044,12 @@ impl AiConsole {
         }
     }
 
-    fn workspace_of(&self, chat: u64) -> Option<usize> {
+    pub(crate) fn workspace_of(&self, chat: u64) -> Option<usize> {
         self.workspaces.iter().position(|workspace| workspace.chats().contains(&chat))
     }
 
     /// Which workspace, pane and tab have the keys, and which tab asked.
-    fn identify(&self, params: &Value) -> Result<Value, String> {
+    pub(crate) fn identify(&self, params: &Value) -> Result<Value, String> {
         let caller = self.opt_chat(params)?;
         let place = |chat: u64| {
             let (workspace, pane) = match self.place_of(chat) {
@@ -1960,7 +2120,7 @@ impl AiConsole {
         Ok(json!({ "caller": identity["caller"], "workspaces": workspaces.collect::<Vec<_>>() }))
     }
 
-    fn workspace_json(&self, index: usize) -> Value {
+    pub(crate) fn workspace_json(&self, index: usize) -> Value {
         let workspace = &self.workspaces[index];
         json!({
             "id": workspace.id,
@@ -2011,7 +2171,11 @@ impl AiConsole {
 
     /// Split a pane toward `direction` and start a terminal in the new half, in whichever
     /// workspace holds the pane, without bringing that workspace on screen.
-    fn pane_split(&mut self, params: &Value, cx: &mut Context<Self>) -> Result<Value, String> {
+    pub(crate) fn pane_split(
+        &mut self,
+        params: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
         let dir = direction_named(text_param(params, "direction")?)?;
         let target = match self.opt_chat(params)? {
             Some(chat) => chat,
@@ -2648,11 +2812,13 @@ mod tests {
     fn every_command_is_listed_and_every_method_is_advertised() {
         // Each help entry builds a request (given the words it needs), and the method it
         // names is one capabilities reports.
-        for (name, ..) in HELP {
+        for (name, ..) in every_command() {
             // `browser` takes a browser command first (see 20.8).
             let words = match *name {
                 "browser" => "url",
                 "workspace-group" => "list",
+                "agent" => "sleep 1",
+                "jump-to-prompt" => "up",
                 _ => "left 1",
             };
             let text = format!("{name} {words}");
@@ -2669,16 +2835,22 @@ mod tests {
             if matches!(*name, "help" | "completion") || local.contains(name) {
                 continue;
             }
+            // These run on the command line's side too (see cmds.rs).
+            if cmds::is_cli_side(name) {
+                continue;
+            }
             let built = build_call(&args, Some("1"), "");
             let (method, ..) = built.unwrap_or_else(|e| panic!("{name}: {e}"));
-            let known = METHODS.contains(&method) || browser::METHODS.contains(&method);
+            let known = METHODS.contains(&method)
+                || browser::METHODS.contains(&method)
+                || cmds::METHODS.contains(&method);
             assert!(known, "{name} -> {method} is not in METHODS");
             assert!(is_command(name));
         }
         assert!(is_command("--help") && is_command("completion") && !is_command("nope"));
 
         let help = help_text();
-        for (name, ..) in HELP {
+        for (name, ..) in every_command() {
             assert!(help.contains(name), "--help lacks {name}");
         }
 
@@ -2694,7 +2866,7 @@ mod tests {
         let script = completion_script();
         assert!(script.contains("Register-ArgumentCompleter"));
         assert!(script.contains("'aiconsole', cmux") || script.contains("aiconsole, cmux"));
-        for (name, ..) in HELP {
+        for (name, ..) in every_command() {
             assert!(script.contains(&format!("'{name}'")), "{name}");
         }
     }

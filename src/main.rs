@@ -51,6 +51,7 @@
 mod agents;
 mod browser;
 mod cli;
+mod cmds;
 mod config;
 mod defterm;
 mod find;
@@ -7023,7 +7024,7 @@ impl LiveChat {
 fn main() {
     // A hook running this app to pass on Claude's news, not a person opening it.
     // `notify` with flags is the command line's own (see 14); without, it is a hook.
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = cli::lift_globals(std::env::args().skip(1).collect());
     let flags = args.iter().any(|arg| arg.starts_with("--"));
 
     // The app linked in as tmux.exe, for Claude's agent teams (see 21).
