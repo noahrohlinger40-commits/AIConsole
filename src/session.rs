@@ -771,6 +771,66 @@ impl AiConsole {
         }
     }
 
+    /// Keep a tab that is about to close, so Reopen can bring it back: its folder, name, page
+    /// or agent (see 8f). A tab that can't be saved, like the setup box, is not kept.
+    pub fn remember_tab(&mut self, id: u64) {
+        let workspace = self.workspaces.iter().find(|w| w.chats().contains(&id));
+        let (Some(workspace), Some(saved)) = (workspace, self.pane_save(id)) else {
+            return;
+        };
+
+        self.closed_tabs.push((workspace.id, saved));
+        if self.closed_tabs.len() > crate::panes::CLOSED_TABS {
+            self.closed_tabs.remove(0);
+        }
+    }
+
+    /// Bring the tab closed last back as a new tab of the pane that has the keys, in the
+    /// workspace it was closed in when that is still there. An agent resumes as at start up.
+    pub fn reopen_tab(&mut self, cx: &mut Context<Self>) {
+        let Some((workspace, saved)) = self.closed_tabs.pop() else {
+            return;
+        };
+        if let Some(index) = self.workspace_index(workspace) {
+            self.switch_to(index);
+        }
+        let config = std::fs::read_to_string(settings_folder().join("aiconsole.json"));
+        let resume = auto_resume(&config.unwrap_or_default());
+
+        self.opening_tab = self.focused_pane();
+        let started = self.restore_pane(&saved, resume, cx);
+        self.opening_tab = None;
+        if let Some(id) = started {
+            self.focus_chat(id);
+        }
+    }
+
+    /// Close every tab of the focused pane but the shown one. Tabs whose agent is working
+    /// stay when the app warns before closing such a pane, and a line says so.
+    pub fn close_other_tabs(&mut self, cx: &mut Context<Self>) {
+        let Some(pane) = self.focused_pane() else {
+            return;
+        };
+        let warns = crate::note_settings().warn_close;
+        let busy = |chat: &crate::LiveChat| warns && crate::mid_turn(chat.status);
+
+        let mut kept = 0;
+        for tab in self.workspaces[self.active].tabs_of(pane) {
+            let working = self.chats.iter().any(|chat| chat.id == tab && busy(chat));
+            if tab == pane {
+                continue;
+            }
+            if working {
+                kept += 1;
+            } else {
+                self.close_chat(tab, cx);
+            }
+        }
+        if kept > 0 {
+            self.problem = Some(format!("Kept {kept} tab(s) whose agent is still working").into());
+        }
+    }
+
     /// Open the workspace closed last, at the end of the list, with its panes started again
     /// (agents resume as at start up). A blank workspace left by closing the last one makes
     /// way for it.
