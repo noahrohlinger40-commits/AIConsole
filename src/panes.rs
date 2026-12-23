@@ -57,13 +57,6 @@ impl Default for PaneSettings {
     }
 }
 
-fn color(value: &Value) -> Option<u32> {
-    let text = value.as_str()?.trim().trim_start_matches('#');
-    (text.len() == 6)
-        .then(|| u32::from_str_radix(text, 16).ok())
-        .flatten()
-}
-
 /// Read the section from the whole file. A value that is not right is reported and the
 /// default stays.
 pub fn parse(all: &Value, problems: &mut Vec<String>) -> PaneSettings {
@@ -78,8 +71,10 @@ pub fn parse(all: &Value, problems: &mut Vec<String>) -> PaneSettings {
                 // Under 0.1 a pane would be unreadable.
                 settings.unfocused_opacity = (n as f32).max(0.1);
             }),
-            "borderColor" => color(value).map(|c| settings.border = Some(c)),
-            "activeBorderColor" => color(value).map(|c| settings.active_border = Some(c)),
+            "borderColor" => crate::config::json_color(value).map(|c| settings.border = Some(c)),
+            "activeBorderColor" => {
+                crate::config::json_color(value).map(|c| settings.active_border = Some(c))
+            }
             "resizeStepPixels" => {
                 let pixels = value.as_f64().filter(|n| (1.0..=2000.0).contains(n));
                 pixels.map(|n| settings.resize_step_px = Some(n as f32))

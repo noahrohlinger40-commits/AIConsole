@@ -79,7 +79,7 @@ impl Default for Config {
 }
 
 /// A color as Ghostty writes it: #rrggbb, rrggbb, #rgb or rgb.
-fn parse_color(text: &str) -> Option<u32> {
+pub(crate) fn parse_color(text: &str) -> Option<u32> {
     let digits = text.trim().trim_start_matches('#');
     if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -93,6 +93,11 @@ fn parse_color(text: &str) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+/// A JSON string holding a color, read the same way as `parse_color`.
+pub(crate) fn json_color(value: &serde_json::Value) -> Option<u32> {
+    parse_color(value.as_str()?)
 }
 
 /// Read the lines of a Ghostty config into `cfg`. Returns what was wrong, one line each.
@@ -417,6 +422,16 @@ pub fn apply(terminal: &mut Terminal, cfg: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_color_reads_long_and_short_hex() {
+        use serde_json::json;
+        assert_eq!(json_color(&json!("#1a2b3c")), Some(0x1a2b3c));
+        assert_eq!(json_color(&json!(" 1a2b3c ")), Some(0x1a2b3c));
+        assert_eq!(json_color(&json!("#fa0")), Some(0xffaa00));
+        assert_eq!(json_color(&json!("#12345")), None);
+        assert_eq!(json_color(&json!(5)), None);
+    }
 
     #[test]
     fn reads_the_supported_keys() {

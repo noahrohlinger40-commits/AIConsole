@@ -103,13 +103,6 @@ impl Default for Comforts {
     }
 }
 
-fn hex(value: &Value) -> Option<u32> {
-    let text = value.as_str()?.trim().trim_start_matches('#');
-    (text.len() == 6)
-        .then(|| u32::from_str_radix(text, 16).ok())
-        .flatten()
-}
-
 /// Read one section: each key goes to `set`, which says None for a key it does not know and
 /// Some(false) for a value that is wrong. Both are reported, and the default stays.
 fn read_section(
@@ -217,7 +210,11 @@ impl Comforts {
                     })
                     .is_some(),
             ),
-            "accent" => Some(hex(value).map(|c| now.accent = Some(c)).is_some()),
+            "accent" => Some(
+                config::json_color(value)
+                    .map(|c| now.accent = Some(c))
+                    .is_some(),
+            ),
             "language" => Some(
                 choice(value, &["en", "es"])
                     .map(|at| now.language = [Lang::En, Lang::Es][at])

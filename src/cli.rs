@@ -2518,9 +2518,7 @@ pub(crate) fn float_param(params: &Value, name: &str) -> Option<f64> {
 /// A color word or #rrggbb, as the number gpui paints with.
 pub(crate) fn parse_color(name: &str) -> Option<u32> {
     if let Some(hex) = name.strip_prefix('#') {
-        return (hex.len() == 6)
-            .then(|| u32::from_str_radix(hex, 16).ok())
-            .flatten();
+        return crate::config::parse_color(hex);
     }
 
     let color = match name.to_lowercase().as_str() {

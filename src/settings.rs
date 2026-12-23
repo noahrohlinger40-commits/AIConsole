@@ -530,7 +530,7 @@ fn parse_theme(all: &Value, problems: &mut Vec<String>) -> Theme {
 
     // The accent color of the appearance section recolors the accent role.
     let accent = all["appearance"]["accent"].as_str();
-    let accent = accent.and_then(|text| u32::from_str_radix(text.trim_start_matches('#'), 16).ok());
+    let accent = accent.and_then(config::parse_color);
     if let Some(accent) = accent {
         let dark = ROLES
             .iter()
@@ -541,9 +541,7 @@ fn parse_theme(all: &Value, problems: &mut Vec<String>) -> Theme {
     }
 
     for (role, color) in custom.and_then(Value::as_object).into_iter().flatten() {
-        let hex = color
-            .as_str()
-            .and_then(|text| u32::from_str_radix(text.trim_start_matches('#'), 16).ok());
+        let hex = color.as_str().and_then(config::parse_color);
         let dark = ROLES.iter().find(|row| row.0 == role).map(|row| row.1);
         match (dark, hex) {
             (Some(dark), Some(hex)) => {

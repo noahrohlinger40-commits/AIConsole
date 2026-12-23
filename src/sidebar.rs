@@ -77,14 +77,6 @@ impl Default for Settings {
     }
 }
 
-/// A color written as #rrggbb or rrggbb.
-fn hex_color(value: &Value) -> Option<u32> {
-    let digits = value.as_str()?.trim().trim_start_matches('#');
-    (digits.len() == 6)
-        .then(|| u32::from_str_radix(digits, 16).ok())
-        .flatten()
-}
-
 impl Settings {
     /// What the file says; anything missing or wrong keeps its default.
     pub fn from_text(text: &str) -> Self {
@@ -108,8 +100,8 @@ impl Settings {
             _ => now.reorder_on,
         };
 
-        now.tint = hex_color(&side["tint"]);
-        now.selection = hex_color(&side["selectionColor"]);
+        now.tint = config::json_color(&side["tint"]);
+        now.selection = config::json_color(&side["selectionColor"]);
         if let Some(size) = side["fontSize"].as_f64() {
             now.font_size = (size as f32).clamp(10., 24.);
         }
