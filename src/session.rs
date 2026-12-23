@@ -31,6 +31,7 @@ use super::{
     AiConsole, CLAUDE, CODEX, Layout, Node, Tool, Workspace, chat_command, folder_name,
     home_folder, settings_folder, shell_command,
 };
+use crate::shell;
 use crate::ssh::Remote;
 
 /// How often a change is looked for. A change is on disk within this long.
@@ -401,8 +402,36 @@ impl Session {
     }
 }
 
-pub fn session_file() -> PathBuf {
-    settings_folder().join("session.json")
+/// Window 1 keeps session.json, as it always did; window N keeps session-N.json.
+pub fn session_file_for(number: u32) -> PathBuf {
+    file_in(&settings_folder(), number)
+}
+
+fn file_in(folder: &Path, number: u32) -> PathBuf {
+    match number {
+        1 => folder.join("session.json"),
+        n => folder.join(format!("session-{n}.json")),
+    }
+}
+
+/// The window numbers that have a saved session in `folder`, lowest first.
+pub fn saved_numbers(folder: &Path) -> Vec<u32> {
+    let mut numbers = Vec::new();
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    for file in files {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let number = match name.as_str() {
+            "session.json" => Some(1),
+            other => other
+                .strip_prefix("session-")
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|&n| n > 1),
+        };
+        numbers.extend(number);
+    }
+    numbers.sort_unstable();
+    numbers
 }
 
 /// Write to a temp file, then rename it over the real one, so a crash never leaves half a
@@ -533,6 +562,27 @@ pub fn scrollback_of(terminal: &Terminal) -> Option<String> {
         .format_alloc()
         .ok()?;
     cap_scrollback(&String::from_utf8_lossy(&bytes))
+}
+
+/// The last scrollback read of one shell, and how much output the shell had printed then. A
+/// shell that printed nothing since is not read again: reading the whole terminal (up to
+/// about 10 MB for a long one) every few seconds cost more than any save.
+#[derive(Default)]
+pub struct ScrollbackCache {
+    seen: Option<u64>,
+    text: Option<String>,
+}
+
+impl ScrollbackCache {
+    /// The text for `count` pieces of output: the last one read if `count` is the same,
+    /// else a fresh read.
+    pub fn get(&mut self, count: u64, read: impl FnOnce() -> Option<String>) -> Option<String> {
+        if self.seen != Some(count) {
+            self.text = read();
+            self.seen = Some(count);
+        }
+        self.text.clone()
+    }
 }
 
 fn cap_scrollback(text: &str) -> Option<String> {
@@ -706,7 +756,10 @@ impl AiConsole {
 
         // Agents redraw their own screen and are continued by id; only a shell keeps text.
         let scrollback = (kind == Kind::Shell)
-            .then(|| scrollback_of(&chat.terminal))
+            .then(|| {
+                let mut cache = chat.scrollback.borrow_mut();
+                cache.get(chat.output_count, || scrollback_of(&chat.terminal))
+            })
             .flatten();
         let agent = chat
             .agent
@@ -888,10 +941,10 @@ impl AiConsole {
         }
     }
 
-    /// Write the session if it changed since the last write.
+    /// Write the session if it changed since the last write. Each window has its own file.
     pub fn save_session(&mut self, window: &Window) {
-        // Only the first window keeps the session (see 22).
-        if self.number != 1 {
+        // A copy started on its own (see 22.3b) leaves the saved session alone.
+        if shell::separate() {
             return;
         }
         let text = self.snapshot(window).to_json();
@@ -899,7 +952,7 @@ impl AiConsole {
             return;
         }
 
-        match save_to(&session_file(), &text) {
+        match save_to(&session_file_for(self.number), &text) {
             Ok(()) => self.saved = text,
             Err(err) => log(
                 &settings_folder(),
@@ -1333,6 +1386,58 @@ mod tests {
         let wide = "é".repeat(SCROLLBACK_BYTES);
         assert!(cap_scrollback(&wide).unwrap().len() <= SCROLLBACK_BYTES);
         assert_eq!(cap_scrollback("  \n \n"), None);
+    }
+
+    #[test]
+    fn an_idle_shell_is_not_read_again() {
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(format!("read {}", reads.get()))
+        };
+        let mut cache = ScrollbackCache::default();
+
+        assert_eq!(cache.get(5, read).as_deref(), Some("read 1"));
+        // Nothing printed since: the same text, and no second read.
+        assert_eq!(cache.get(5, read).as_deref(), Some("read 1"));
+        assert_eq!(reads.get(), 1);
+        // New output: read again.
+        assert_eq!(cache.get(6, read).as_deref(), Some("read 2"));
+        assert_eq!(reads.get(), 2);
+    }
+
+    /// Run on its own: `cargo test scrollback_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn scrollback_cost() {
+        let size = TerminalOptions { cols: 120, rows: 40, ..Default::default() };
+        let mut terminal = Terminal::new(size).unwrap();
+        for n in 0..200_000 {
+            let line = format!("line {n} of a long scrollback with some text\r\n");
+            terminal.vt_write(line.as_bytes());
+        }
+        let start = std::time::Instant::now();
+        let text = scrollback_of(&terminal);
+        let kept = text.map_or(0, |text| text.len());
+        eprintln!("scrollback_of took {:?} ({kept} bytes kept)", start.elapsed());
+    }
+
+    #[test]
+    fn every_window_has_its_own_session_file() {
+        let folder = scratch("windows");
+        assert_eq!(file_in(&folder, 1), folder.join("session.json"));
+        assert_eq!(file_in(&folder, 3), folder.join("session-3.json"));
+
+        assert!(saved_numbers(&folder).is_empty());
+        for number in [3, 1, 2] {
+            std::fs::write(file_in(&folder, number), "{}").unwrap();
+        }
+        // Other files in the folder are not sessions.
+        for other in ["session.bad.json", "session-x.json", "session-1.json", "session.log"] {
+            std::fs::write(folder.join(other), "").unwrap();
+        }
+        assert_eq!(saved_numbers(&folder), vec![1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

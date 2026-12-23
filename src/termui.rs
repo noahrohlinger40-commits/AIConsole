@@ -135,6 +135,7 @@ impl crate::LiveChat {
     /// (Ctrl+L), so a shell's prompt comes back at the top.
     pub fn clear(&mut self) {
         self.terminal.vt_write(b"\x1b[H\x1b[2J\x1b[3J");
+        self.output_count += 1;
         let _ = std::io::Write::write_all(&mut self.hidden.writer, b"\x0c");
         self.refresh_screen();
     }

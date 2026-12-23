@@ -39,6 +39,7 @@
 //   20. Browser panes (browser.rs)
 //   21. Other agents and the tmux shim (agents.rs)
 //   22. The window shell: tray, windows, links, updates (shell.rs)
+//   23. Default terminal: consoles handed over by Windows (defterm.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -48,6 +49,7 @@ mod agents;
 mod browser;
 mod cli;
 mod config;
+mod defterm;
 mod find;
 mod links;
 mod palette;
@@ -1462,6 +1464,10 @@ struct LiveChat {
     renamed: Option<SharedString>,
     /// What an SSH pane remembers between connections (see ssh.rs).
     ssh: ssh::Link,
+    /// How often its text changed (output, a clear or a resize), and the scrollback last
+    /// read for the saved session at that count (see 19.4).
+    output_count: u64,
+    scrollback: std::cell::RefCell<session::ScrollbackCache>,
 }
 
 impl LiveChat {
@@ -1522,12 +1528,15 @@ impl LiveChat {
             title: None,
             renamed: None,
             ssh: ssh::Link::default(),
+            output_count: 0,
+            scrollback: Default::default(),
         }
     }
 
     /// Feed what the program printed into Ghostty, answer its questions, refresh the screen.
     /// Returns the notices the program printed (see 11a).
     fn feed(&mut self, bytes: &[u8]) -> Vec<Notice> {
+        self.output_count += 1;
         let notices = self.osc.scan(bytes);
         self.terminal.vt_write(bytes);
         self.take_marks();
@@ -1574,6 +1583,7 @@ impl LiveChat {
         self.cell_px = cell_px;
 
         let _ = self.terminal.resize(cols, rows, cell_px.0, cell_px.1);
+        self.output_count += 1;
         let pty_size = PtySize {
             rows,
             cols,
@@ -3254,7 +3264,7 @@ impl AiConsole {
         console.watch_config(cx);
         console.watch_session(window, cx);
         console.check_tools(true, cx);
-        if number == 1 {
+        if shell::note_opened(number) {
             console.watch_updates(cx);
         }
         console
@@ -6783,6 +6793,9 @@ fn main() {
             }
         }
         Some(word) if shell::is_local(word) => std::process::exit(shell::command(&args)),
+
+        // COM starts the app this way to hand it a console (see 23); it starts as usual.
+        Some(word) if defterm::is_embedding(word) => {}
         Some(word) if cli::is_command(word) => std::process::exit(cli::run(&args)),
 
         // The app takes no arguments, so a word it doesn't know is a typo, not a request
@@ -6792,6 +6805,7 @@ fn main() {
             let _ = writeln!(err, "aiconsole: unknown command: {word} (try `aiconsole help`)");
             std::process::exit(2);
         }
+        None if shell::hand_over_start() => return,
         None => {}
     }
 
@@ -6809,6 +6823,18 @@ fn main() {
         })
         .detach();
 
+        // Consoles that Windows hands over as the default terminal (see 23), never on the
+        // test rig and never in a copy of its own.
+        let (arrivals, handed) = async_channel::unbounded();
+        if defterm::listen(shell::on_rig(), shell::separate(), arrivals) {
+            cx.spawn(async move |cx| {
+                while let Ok(console) = handed.recv().await {
+                    let _ = cx.update(|cx| defterm::receive(console, cx));
+                }
+            })
+            .detach();
+        }
+
         // The tray icon and the hide-all key (see 22.2), never on the test rig.
         let (tray, news) = async_channel::unbounded();
         if shell::start_tray(tray) {
@@ -6820,7 +6846,15 @@ fn main() {
             .detach();
         }
 
-        open_console_window(cx);
+        // The app is going away, not just a window: windows closed after this keep their
+        // saved sessions (see 22.1).
+        cx.on_app_quit(|_| {
+            shell::note_quitting();
+            async {}
+        })
+        .detach();
+
+        open_first_windows(cx);
         cx.activate(true);
     });
 
@@ -6828,14 +6862,36 @@ fn main() {
     cli::remove_port_file(&settings_folder());
 }
 
-/// Open a window of the app. The first one restores the last session and follows a link that
-/// started the app; the others start empty, a little down and to the right of the one before.
-fn open_console_window(cx: &mut App) {
-    let number = shell::next_window_number();
-    let first = number == 1;
+/// The windows the last run left open, each with its own session (see 19), or one empty
+/// window when it left none.
+fn open_first_windows(cx: &mut App) {
+    let saved = if shell::separate() {
+        Vec::new()
+    } else {
+        session::saved_numbers(&settings_folder())
+    };
+    if saved.is_empty() {
+        open_console_window(cx);
+    }
+    for number in saved {
+        shell::claim_window_number(number);
+        open_numbered_window(cx, number, true);
+    }
+}
 
-    // The last session (see 19), read before the window opens so it opens in its place.
-    let saved = session::load_from(&session::session_file()).filter(|_| first);
+/// Open a new window of the app, a little down and to the right of the one before.
+fn open_console_window(cx: &mut App) {
+    open_numbered_window(cx, shell::next_window_number(), false);
+}
+
+/// Open window `number`. With `restore` it comes back as its saved session left it. The
+/// first window of the run follows a link that started the app.
+fn open_numbered_window(cx: &mut App, number: u32, restore: bool) {
+    let first = shell::is_first_window(number);
+
+    // The saved session, read before the window opens so it opens in its place.
+    let saved = restore.then(|| session::load_from(&session::session_file_for(number)));
+    let saved = saved.flatten();
     let screens: Vec<_> = cx.displays().iter().map(|screen| screen.bounds()).collect();
     let placed = saved.as_ref().and_then(|saved| session::saved_window(saved, &screens));
 

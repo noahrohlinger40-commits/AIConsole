@@ -48,6 +48,7 @@ dependencies = [
 name = "aiconsole"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-channel 2.5.0",
  "ghostty-vt",
  "gpui",
@@ -58,6 +59,7 @@ dependencies = [
  "ureq",
  "webview2-com",
  "windows 0.61.3",
+ "windows-core 0.61.2",
  "windows-registry 0.5.3",
 ]
 
