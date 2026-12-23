@@ -377,6 +377,16 @@ impl AiConsole {
                 self.on_window(cx, bring_front_window);
                 Ok(json!({}))
             }
+            // Closing the only window ends the app, so a script has to say it means that.
+            "window.close" => {
+                if LIVE.load(Ordering::Relaxed) <= 1 && params["force"] != true {
+                    let why = "this is the only window; closing it ends the app (use --force)";
+                    return Err(why.into());
+                }
+                self.leave_ok = true;
+                self.on_window(cx, |window| window.remove_window());
+                Ok(json!({}))
+            }
             "window.fullscreen" => {
                 self.toggle_fullscreen(cx);
                 Ok(json!({}))
@@ -667,11 +677,15 @@ pub fn command(args: &[String]) -> i32 {
     let (mut out, mut err) = cli::outputs();
     let result = match args[0].as_str() {
         "list-windows" => list_windows(),
-        "focus-window" => focus_window(args.get(1).map(String::as_str)),
-        "install" => install(on_rig(), &exe_path()).map(|()| {
-            format!("aiconsole:// links now open {}", exe_path())
+        "focus-window" => focus_window(window_word(&args[1..])),
+        "install" => install(on_rig(), &exe_path()).and_then(|()| {
+            let on_path = super::cmds::put_on_path(on_rig(), &settings_folder(), &exe_path())?;
+            Ok(format!("aiconsole:// links now open {}\n{on_path}", exe_path()))
         }),
-        "uninstall" => uninstall(on_rig()).map(|()| "aiconsole:// links removed".to_string()),
+        "uninstall" => uninstall(on_rig()).and_then(|()| {
+            super::cmds::take_off_path(on_rig(), &settings_folder())?;
+            Ok("aiconsole:// links and the PATH entry removed".to_string())
+        }),
         "check-update" => check_update_text(),
         "default-terminal" => {
             defterm::command(on_rig(), &exe_path(), args.get(1).map(String::as_str))
@@ -690,6 +704,11 @@ pub fn command(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// The window number in `focus-window 2` or `focus-window --window 2`.
+fn window_word(words: &[String]) -> Option<&str> {
+    words.iter().map(String::as_str).find(|word| !word.starts_with("--"))
 }
 
 fn exe_path() -> String {

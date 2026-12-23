@@ -316,8 +316,7 @@ pub fn load() -> Config {
         }
     }
 
-    let themes = path.as_ref().and_then(|path| path.parent()).map(|dir| dir.join("themes"));
-    let (cfg, problems) = from_text(&text, themes.as_deref());
+    let (cfg, problems) = from_text(&text, Some(&crate::cmds::themes_folder()));
     for problem in problems {
         eprintln!("config: {problem}");
     }
