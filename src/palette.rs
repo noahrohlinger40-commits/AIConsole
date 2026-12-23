@@ -379,6 +379,10 @@ mod tests {
     #[test]
     fn every_listed_key_runs_its_action() {
         for &(action, title, keys) in ACTIONS {
+            // An action with no key is run from the palette or a key the settings give it.
+            if keys.is_empty() {
+                continue;
+            }
             let keystroke = Keystroke::parse(keys).unwrap();
 
             // A browser pane's own keys stay a terminal's everywhere else.

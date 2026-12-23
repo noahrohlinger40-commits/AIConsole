@@ -761,7 +761,7 @@ impl AiConsole {
 
         let (chat, agent) = if pane.kind == Kind::Shell {
             let (words, shell) = match &self.workspaces[self.active].remote {
-                Some(remote) => (remote.ssh_words(), "ssh"),
+                Some(remote) => (self.ssh_command(remote, self.next_id), "ssh"),
                 None => shell_command(),
             };
             let chat = self.open_box(&words, &folder, name.into(), shell, None, cx)?;

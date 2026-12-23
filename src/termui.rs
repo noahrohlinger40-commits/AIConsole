@@ -1,6 +1,7 @@
 // 15b. What the terminal keys do: font zoom, clear and reloading the config.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use gpui::{Context, Keystroke};
@@ -10,6 +11,22 @@ use crate::{AiConsole, config};
 
 /// How often the config files are checked for a change.
 const CONFIG_EVERY: Duration = Duration::from_secs(2);
+
+/// Whether the first keys of a chord are waiting for the rest. A browser page reads keys on
+/// its own thread, so it looks here to know the next key is the chord's, not the page's.
+static CHORD_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the app wants a key that a browser page has the keys for: the first key of a chord
+/// (`found` is what the settings say the key is), or any key while a chord waits for its rest.
+pub fn wants_page_key(chord_waiting: bool, found: &Found) -> bool {
+    chord_waiting || *found == Found::Chord
+}
+
+/// `wants_page_key` for a key just pressed, with the live settings and chord.
+pub fn page_key_is_the_apps(keystroke: &Keystroke) -> bool {
+    let found = settings::lookup(&[keystroke.unparse()]);
+    wants_page_key(CHORD_WAITING.load(Ordering::Relaxed), &found)
+}
 
 #[derive(Default)]
 pub struct TermUi {
@@ -60,6 +77,7 @@ impl AiConsole {
     /// again as a new first key, and Escape just ends the chord.
     pub fn app_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
         let mut keys = std::mem::take(&mut self.term.chord);
+        CHORD_WAITING.store(false, Ordering::Relaxed);
         keys.push(keystroke.unparse());
 
         match settings::lookup(&keys) {
@@ -69,6 +87,7 @@ impl AiConsole {
             }
             Found::Chord => {
                 self.term.chord = keys;
+                CHORD_WAITING.store(true, Ordering::Relaxed);
                 return true;
             }
             Found::Nothing if keys.len() == 1 => {}
@@ -143,6 +162,17 @@ impl crate::LiveChat {
 #[cfg(test)]
 mod tests {
     use ghostty_vt::{Terminal, TerminalOptions};
+
+    use super::*;
+
+    #[test]
+    fn a_browser_page_hands_over_the_keys_of_a_chord() {
+        // The first key of a chord, and every key while the chord waits for its rest.
+        assert!(wants_page_key(false, &Found::Chord));
+        assert!(wants_page_key(true, &Found::Nothing));
+        // Any other key stays the page's.
+        assert!(!wants_page_key(false, &Found::Nothing));
+    }
 
     #[test]
     fn clearing_removes_the_scrollback() {

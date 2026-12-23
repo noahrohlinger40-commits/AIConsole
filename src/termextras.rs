@@ -200,12 +200,26 @@ impl LiveChat {
 
 // 3. Copy mode
 
+/// How a pick covers the rows between its two ends: letter by letter like reading (v),
+/// whole lines (V), or a block of columns (Ctrl+V).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Shape {
+    Letters,
+    Lines,
+    Block,
+}
+
 /// The cursor of copy mode, and where a pick began. Rows count from the top of the
 /// scrollback, so they stay put while the screen scrolls.
 pub struct CopyMode {
     col: usize,
     row: usize,
     anchor: Option<(usize, usize)>,
+    shape: Shape,
+    /// The search being typed (after / or ?): its text, and whether it looks forward.
+    prompt: Option<(String, bool)>,
+    /// The last search, for n and N: its text, and whether it looked forward.
+    search: Option<(String, bool)>,
 }
 
 /// The top row that keeps `row` on a screen of `rows` rows that now starts at `top`.
@@ -219,39 +233,184 @@ pub fn follow(top: usize, rows: usize, row: usize) -> usize {
     }
 }
 
-/// The start of the next word after `col` in this row, or None when the row has no more.
-pub fn word_forward(row: &ScreenRow, col: usize) -> Option<usize> {
+/// What each column of a row holds: 0 for a blank, else the kind of its letter. With `big`
+/// every letter that is no blank is alike, so a word is anything between spaces (W, B, E).
+pub fn classes(row: &ScreenRow, big: bool) -> Vec<u8> {
     let cols = row.starts.len().saturating_sub(1);
-    let here = kind(row, col);
-    let mut at = col;
-
-    // Past the rest of this word, then past the blanks after it.
-    while at < cols && here != 0 && kind(row, at) == here {
-        at += 1;
-    }
-    while at < cols && kind(row, at) == 0 {
-        at += 1;
-    }
-    (at < cols).then_some(at)
+    (0..cols)
+        .map(|col| match kind(row, col) {
+            0 => 0,
+            _ if big => 1,
+            other => other,
+        })
+        .collect()
 }
 
-/// The start of the word before `col` in this row, or None when the row has none.
-pub fn word_back(row: &ScreenRow, col: usize) -> Option<usize> {
-    let mut at = col;
-    while at > 0 && kind(row, at - 1) == 0 {
-        at -= 1;
+/// Where the next word starts after `at` (column, row), looking on later rows when this one
+/// has no more, the way vim's w does. A row with nothing in it counts as a word. `get` gives
+/// a row's classes. At the end of the scrollback it stays where it is.
+pub fn next_start(
+    at: (usize, usize),
+    total: usize,
+    get: &mut dyn FnMut(usize) -> Vec<u8>,
+) -> (usize, usize) {
+    let (mut col, mut row) = at;
+    let mut cls = get(row);
+    let here = cls.get(col).copied().unwrap_or(0);
+
+    // Past the rest of this word, then past the blanks after it.
+    while here != 0 && cls.get(col) == Some(&here) {
+        col += 1;
     }
-    if at == 0 {
-        return None;
+    loop {
+        while cls.get(col) == Some(&0) {
+            col += 1;
+        }
+        if col < cls.len() {
+            return (col, row);
+        }
+        if row + 1 >= total {
+            return at;
+        }
+        row += 1;
+        cls = get(row);
+        col = 0;
+        if cls.iter().all(|&kind| kind == 0) {
+            return (0, row);
+        }
     }
-    let (first, _) = word_span(row, at - 1);
-    Some(first)
+}
+
+/// Where the word before `at` starts (vim's b), looking on earlier rows when this one has
+/// no more. A row with nothing in it counts as a word. At the top it stays where it is.
+pub fn prev_start(
+    at: (usize, usize),
+    get: &mut dyn FnMut(usize) -> Vec<u8>,
+) -> (usize, usize) {
+    let (mut col, mut row) = at;
+    let mut cls = get(row);
+    col = col.min(cls.len());
+
+    // Back over blanks, and over the starts of rows.
+    loop {
+        while col > 0 && cls[col - 1] == 0 {
+            col -= 1;
+        }
+        if col > 0 {
+            break;
+        }
+        if row == 0 {
+            return at;
+        }
+        row -= 1;
+        cls = get(row);
+        col = cls.len();
+        if cls.iter().all(|&kind| kind == 0) {
+            return (0, row);
+        }
+    }
+
+    let word = cls[col - 1];
+    while col > 0 && cls[col - 1] == word {
+        col -= 1;
+    }
+    (col, row)
+}
+
+/// Where the next word ends (vim's e): the end of this word if it is not on it yet, else of
+/// the one after, on this row or a later one. At the end of the scrollback it stays.
+pub fn word_end(
+    at: (usize, usize),
+    total: usize,
+    get: &mut dyn FnMut(usize) -> Vec<u8>,
+) -> (usize, usize) {
+    let (mut col, mut row) = at;
+    let mut cls = get(row);
+    col += 1;
+
+    loop {
+        while cls.get(col) == Some(&0) {
+            col += 1;
+        }
+        if col < cls.len() {
+            break;
+        }
+        if row + 1 >= total {
+            return at;
+        }
+        row += 1;
+        cls = get(row);
+        col = 0;
+    }
+
+    let word = cls[col];
+    while cls.get(col + 1) == Some(&word) {
+        col += 1;
+    }
+    (col, row)
+}
+
+/// The first column of a row with a letter in it (0 for a blank row).
+fn first_letter(row: &ScreenRow) -> usize {
+    let cols = row.starts.len().saturating_sub(1);
+    (0..cols).find(|&col| kind(row, col) != 0).unwrap_or(0)
 }
 
 /// The last column with a letter in it (0 for a blank row).
 pub fn last_letter(row: &ScreenRow) -> usize {
     let cols = row.starts.len().saturating_sub(1);
     (0..cols).rev().find(|&col| kind(row, col) != 0).unwrap_or(0)
+}
+
+/// Where `query` is found, as (column, row), in reading order. A query with no capital
+/// letter ignores case, like vim's smartcase.
+pub fn matches_of(rows: &[ScreenRow], query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let exact = query.chars().any(char::is_uppercase);
+    let needle = if exact { query.to_string() } else { query.to_ascii_lowercase() };
+
+    let mut found = Vec::new();
+    for (y, row) in rows.iter().enumerate() {
+        let text = if exact { row.text.to_string() } else { row.text.to_ascii_lowercase() };
+        for (byte, _) in text.match_indices(&needle) {
+            let col = row.starts.iter().position(|&start| start == byte).unwrap_or(0);
+            found.push((col, y));
+        }
+    }
+    found
+}
+
+/// The match after `from` (or before it, when `forward` is false), wrapping around the ends.
+pub fn match_from(
+    found: &[(usize, usize)],
+    from: (usize, usize),
+    forward: bool,
+) -> Option<(usize, usize)> {
+    // Matches are as (column, row); reading order puts the row first.
+    let order = |&(col, row): &(usize, usize)| (row, col);
+    let here = order(&from);
+
+    if forward {
+        let after = found.iter().find(|spot| order(spot) > here);
+        after.or(found.first()).copied()
+    } else {
+        let before = found.iter().rev().find(|spot| order(spot) < here);
+        before.or(found.last()).copied()
+    }
+}
+
+/// The text of a block pick: the columns between the two ends, on every row between them.
+pub fn block_text(rows: &[ScreenRow], a: (usize, usize), b: (usize, usize)) -> String {
+    let (cols, first, last) = ((a.0.min(b.0), a.0.max(b.0)), a.1.min(b.1), a.1.max(b.1));
+    let mut lines = Vec::new();
+
+    for (y, row) in rows.iter().enumerate().take(last + 1).skip(first) {
+        let range = selected_bytes(row, y, (cols.0, y), (cols.1, y));
+        lines.push(range.map_or("", |range| row.text[range].trim_end()));
+    }
+    lines.join("\r\n")
 }
 
 /// A key as copy mode reads it: "h", "G", "$", "ctrl-u", "pageup".
@@ -269,6 +428,15 @@ fn key_name(keystroke: &Keystroke) -> String {
 /// The color of copy mode's cursor.
 const COPY_CURSOR: u32 = 0xd29922;
 
+/// What a copy mode key did besides moving the cursor.
+#[derive(PartialEq, Debug)]
+enum Then {
+    Stay,
+    Leave,
+    /// Leave, and copy: the whole logical line under the cursor (Y), or the pick (y).
+    Copy { line: bool },
+}
+
 impl LiveChat {
     /// Ctrl+Shift+M: start copy mode with the cursor where the terminal's is, or leave it.
     pub fn toggle_copy(&mut self) {
@@ -282,7 +450,14 @@ impl LiveChat {
         let row = (bar.total - bar.len) as usize + at(self.terminal.cursor_y());
 
         self.selection = None;
-        self.copy = Some(CopyMode { col: at(self.terminal.cursor_x()), row, anchor: None });
+        self.copy = Some(CopyMode {
+            col: at(self.terminal.cursor_x()),
+            row,
+            anchor: None,
+            shape: Shape::Letters,
+            prompt: None,
+            search: None,
+        });
         self.show_copy_cursor();
     }
 
@@ -298,6 +473,22 @@ impl LiveChat {
         self.refresh_screen();
     }
 
+    /// The classes of one row of the whole scrollback (counted from its top), scrolling the
+    /// screen to it when it is not shown.
+    fn classes_at(&mut self, row: usize, big: bool) -> Vec<u8> {
+        let Ok(bar) = self.terminal.scrollbar() else {
+            return Vec::new();
+        };
+        let (mut top, rows) = (bar.offset as usize, bar.len as usize);
+
+        if row < top || row >= top + rows {
+            top = row.saturating_sub(rows / 2).min((bar.total as usize).saturating_sub(rows));
+            self.terminal.scroll_viewport(ScrollViewport::Row(top));
+            self.refresh_screen();
+        }
+        self.screen.get(row - top).map(|row| classes(row, big)).unwrap_or_default()
+    }
+
     /// A key while copy mode is on. None when it is off. Otherwise the key is used up, and
     /// the inner value is the text to put on the clipboard when the key copied.
     pub fn copy_key(&mut self, keystroke: &Keystroke) -> Option<Option<String>> {
@@ -307,46 +498,18 @@ impl LiveChat {
         };
         let (top, rows, total) = (bar.offset as usize, bar.len as usize, bar.total as usize);
         let cols = usize::from(self.terminal.cols().unwrap_or(crate::COLS));
-        let screen_row = self.screen.get(mode.row.saturating_sub(top));
-        let half = (rows / 2).max(1);
 
-        let mut copy = false;
-        let mut stay = true;
-        match key_name(keystroke).as_str() {
-            "escape" | "q" => stay = false,
-            "h" | "left" => mode.col = mode.col.saturating_sub(1),
-            "l" | "right" => mode.col = (mode.col + 1).min(cols - 1),
-            "k" | "up" => mode.row = mode.row.saturating_sub(1),
-            "j" | "down" => mode.row = (mode.row + 1).min(total - 1),
-            "ctrl-u" => mode.row = mode.row.saturating_sub(half),
-            "ctrl-d" => mode.row = (mode.row + half).min(total - 1),
-            "pageup" => mode.row = mode.row.saturating_sub(rows),
-            "pagedown" => mode.row = (mode.row + rows).min(total - 1),
-            "g" => mode.row = 0,
-            "G" => mode.row = total - 1,
-            "0" | "home" => mode.col = 0,
-            "$" | "end" => mode.col = screen_row.map_or(0, last_letter),
-            "w" => match screen_row.and_then(|row| word_forward(row, mode.col)) {
-                Some(col) => mode.col = col,
-                // No more words here: the start of the next row.
-                None => (mode.col, mode.row) = (0, (mode.row + 1).min(total - 1)),
-            },
-            "b" => match screen_row.and_then(|row| word_back(row, mode.col)) {
-                Some(col) => mode.col = col,
-                None => (mode.col, mode.row) = (cols - 1, mode.row.saturating_sub(1)),
-            },
-            "v" | "space" => {
-                mode.anchor = match mode.anchor {
-                    Some(_) => None,
-                    None => Some((mode.col, mode.row)),
-                }
-            }
-            "y" | "enter" => (copy, stay) = (true, false),
-            _ => {}
-        }
+        let then = if mode.prompt.is_some() {
+            self.prompt_key(&mut mode, keystroke)
+        } else {
+            self.move_key(&mut mode, keystroke, (top, rows, total, cols))
+        };
 
-        let text = copy.then(|| self.copied_text(&mode, cols));
-        if stay {
+        let text = match then {
+            Then::Copy { line } => Some(self.copied_text(&mode, cols, line)),
+            _ => None,
+        };
+        if then == Then::Stay {
             self.copy = Some(mode);
             self.show_copy_cursor();
         } else {
@@ -355,14 +518,150 @@ impl LiveChat {
         Some(text)
     }
 
-    /// What copy mode copies: the pick, or the cursor's line when nothing is picked.
-    /// Reading everything leaves the screen at the newest lines.
-    fn copied_text(&mut self, mode: &CopyMode, cols: usize) -> String {
-        let (from, to) = match mode.anchor {
-            Some(anchor) => (anchor, (mode.col, mode.row)),
-            None => ((0, mode.row), (cols - 1, mode.row)),
+    /// A key while a search is being typed: letters add to it, Enter runs it, Escape drops it.
+    fn prompt_key(&mut self, mode: &mut CopyMode, keystroke: &Keystroke) -> Then {
+        let Some((mut typed, forward)) = mode.prompt.take() else {
+            return Then::Stay;
         };
-        selected_text(&self.all_rows(), from, to)
+
+        match keystroke.key.as_str() {
+            "escape" => return Then::Stay,
+            "enter" => {
+                let query = if typed.is_empty() {
+                    mode.search.as_ref().map(|(last, _)| last.clone()).unwrap_or_default()
+                } else {
+                    typed
+                };
+                mode.search = Some((query, forward));
+                self.jump_to_match(mode, forward);
+                return Then::Stay;
+            }
+            "backspace" => {
+                typed.pop();
+            }
+            "space" => typed.push(' '),
+            // The typed letter; a key that carries no text but is one letter is that letter.
+            _ if !keystroke.modifiers.control => {
+                let letter = keystroke.key_char.as_deref();
+                let one = (keystroke.key.chars().count() == 1).then_some(keystroke.key.as_str());
+                typed.push_str(letter.or(one).unwrap_or_default());
+            }
+            _ => {}
+        }
+        mode.prompt = Some((typed, forward));
+        Then::Stay
+    }
+
+    /// Move the cursor to the next match of the last search (n), or the one before it (N).
+    /// `forward` is the way to go, already turned around for N by the caller.
+    fn jump_to_match(&mut self, mode: &mut CopyMode, forward: bool) {
+        let Some((query, _)) = mode.search.clone() else {
+            return;
+        };
+        let found = matches_of(&self.all_rows(), &query);
+        if let Some((col, row)) = match_from(&found, (mode.col, mode.row), forward) {
+            (mode.col, mode.row) = (col, row);
+        }
+    }
+
+    /// A key that moves the cursor or changes the pick. `view` is the screen's top row,
+    /// its rows, the rows in all, and the columns.
+    fn move_key(
+        &mut self,
+        mode: &mut CopyMode,
+        keystroke: &Keystroke,
+        view: (usize, usize, usize, usize),
+    ) -> Then {
+        let (top, rows, total, cols) = view;
+        let screen_row = self.screen.get(mode.row.saturating_sub(top));
+        let (first, last) = screen_row.map_or((0, 0), |row| (first_letter(row), last_letter(row)));
+        let half = (rows / 2).max(1);
+        let name = key_name(keystroke);
+        let spot = (mode.col, mode.row);
+
+        match name.as_str() {
+            "escape" | "q" => return Then::Leave,
+            "y" | "enter" => return Then::Copy { line: false },
+            "Y" => return Then::Copy { line: true },
+
+            "h" | "left" => mode.col = mode.col.saturating_sub(1),
+            "l" | "right" => mode.col = (mode.col + 1).min(cols - 1),
+            "k" | "up" => mode.row = mode.row.saturating_sub(1),
+            "j" | "down" => mode.row = (mode.row + 1).min(total - 1),
+            "0" | "home" => mode.col = 0,
+            "^" => mode.col = first,
+            "$" | "end" => mode.col = last,
+            "g" => mode.row = 0,
+            "G" => mode.row = total - 1,
+            "H" => mode.row = top,
+            "M" => mode.row = (top + rows / 2).min(total - 1),
+            "L" => mode.row = (top + rows - 1).min(total - 1),
+
+            "ctrl-u" => mode.row = mode.row.saturating_sub(half),
+            "ctrl-d" => mode.row = (mode.row + half).min(total - 1),
+            "pageup" | "ctrl-b" => mode.row = mode.row.saturating_sub(rows),
+            "pagedown" | "ctrl-f" => mode.row = (mode.row + rows).min(total - 1),
+
+            // Ctrl+Y and Ctrl+E scroll a line and keep the cursor on the screen.
+            "ctrl-y" | "ctrl-e" => {
+                let delta = if name == "ctrl-y" { -1 } else { 1 };
+                self.terminal.scroll_viewport(ScrollViewport::Delta(delta));
+                let now = self.terminal.scrollbar().map_or(top, |bar| bar.offset as usize);
+                mode.row = mode.row.clamp(now, (now + rows - 1).min(total - 1));
+            }
+
+            "w" | "W" | "b" | "B" | "e" | "E" => {
+                let big = name.chars().all(char::is_uppercase);
+                let mut get = |row: usize| self.classes_at(row, big);
+                let moved = match name.to_ascii_lowercase().as_str() {
+                    "w" => next_start(spot, total, &mut get),
+                    "b" => prev_start(spot, &mut get),
+                    _ => word_end(spot, total, &mut get),
+                };
+                (mode.col, mode.row) = moved;
+            }
+
+            // Picking: v by letters, V by lines, Ctrl+V by block; the same key again lets go.
+            "v" | "space" => pick(mode, Shape::Letters),
+            "V" => pick(mode, Shape::Lines),
+            "ctrl-v" => pick(mode, Shape::Block),
+            "o" => {
+                if let Some(anchor) = mode.anchor.replace(spot) {
+                    (mode.col, mode.row) = anchor;
+                }
+            }
+
+            "/" => mode.prompt = Some((String::new(), true)),
+            "?" => mode.prompt = Some((String::new(), false)),
+            "n" | "N" => {
+                let was = mode.search.as_ref().is_none_or(|(_, forward)| *forward);
+                self.jump_to_match(mode, was == (name == "n"));
+            }
+            _ => {}
+        }
+        Then::Stay
+    }
+
+    /// What copy mode copies: the pick, or the cursor's line when nothing is picked; with
+    /// `line`, the whole logical line (rows the terminal wrapped are one). Reading
+    /// everything leaves the screen at the newest lines.
+    fn copied_text(&mut self, mode: &CopyMode, cols: usize, line: bool) -> String {
+        let all = self.all_rows();
+        let cursor = (mode.col, mode.row);
+
+        if line {
+            let (first, last) = line_span(&all, mode.row);
+            return selected_text(&all, (0, first), (cols - 1, last));
+        }
+        match mode.anchor {
+            Some(anchor) if mode.shape == Shape::Letters => selected_text(&all, anchor, cursor),
+            Some(anchor) if mode.shape == Shape::Lines => {
+                let (first, last) = (anchor.1.min(cursor.1), anchor.1.max(cursor.1));
+                selected_text(&all, (0, first), (cols - 1, last))
+            }
+            Some(anchor) => block_text(&all, anchor, cursor),
+            None => selected_text(&all, (0, mode.row), (cols - 1, mode.row)),
+        }
     }
 
     /// A row's pieces with copy mode's pick and cursor drawn on them. `top` is the
@@ -379,11 +678,22 @@ impl LiveChat {
         };
         let at = top + y;
         let mut pieces = pieces;
+        let cursor = (mode.col, mode.row);
 
-        if let Some(anchor) = mode.anchor
-            && let Some(range) = selected_bytes(row, at, anchor, (mode.col, mode.row))
-        {
-            pieces = highlight(&pieces, range);
+        if let Some(anchor) = mode.anchor {
+            let (first, last) = (anchor.1.min(cursor.1), anchor.1.max(cursor.1));
+            let range = match mode.shape {
+                Shape::Letters => selected_bytes(row, at, anchor, cursor),
+                Shape::Lines => selected_bytes(row, at, (0, first), (usize::MAX, last)),
+                Shape::Block => {
+                    let (a, b) = (anchor.0.min(cursor.0), anchor.0.max(cursor.0));
+                    let inside = (first..=last).contains(&at);
+                    inside.then(|| selected_bytes(row, at, (a, at), (b, at))).flatten()
+                }
+            };
+            if let Some(range) = range {
+                pieces = highlight(&pieces, range);
+            }
         }
         if at == mode.row {
             let cell = (mode.col, at);
@@ -395,6 +705,17 @@ impl LiveChat {
         }
         pieces
     }
+}
+
+/// v, V or Ctrl+V: start a pick of this shape at the cursor, or let go of the pick when it
+/// already is this shape.
+fn pick(mode: &mut CopyMode, shape: Shape) {
+    if mode.anchor.is_some() && mode.shape == shape {
+        mode.anchor = None;
+        return;
+    }
+    mode.anchor.get_or_insert((mode.col, mode.row));
+    mode.shape = shape;
 }
 
 /// Put copy mode's text on the clipboard. On the test rig (AICONSOLE_NO_TOASTS set) the
@@ -487,10 +808,17 @@ impl LiveChat {
     }
 }
 
-/// The strip that says copy mode is on, and its keys.
+/// The strip that says copy mode is on, and its keys. While a search is typed it shows
+/// the search; while something is picked it names the pick.
 pub fn copy_bar(chat: &LiveChat) -> Option<Div> {
-    chat.copy.as_ref()?;
-    let help = "COPY  hjkl move  w b word  0 $ line  g G ends  v pick  y copy  q quit";
+    let mode = chat.copy.as_ref()?;
+    let help = match (&mode.prompt, mode.anchor, mode.shape) {
+        (Some((typed, forward)), _, _) => format!("{}{typed}\u{258f}", if *forward { '/' } else { '?' }),
+        (None, Some(_), Shape::Letters) => "PICK  v V ^v shape  o ends  y copy  Esc quit".into(),
+        (None, Some(_), Shape::Lines) => "PICK LINES  v V ^v shape  o ends  y copy  Esc quit".into(),
+        (None, Some(_), Shape::Block) => "PICK BLOCK  v V ^v shape  o ends  y copy  Esc quit".into(),
+        _ => "COPY  hjkl w b e  0 ^ $  g G H M L  / ? n N  v V ^v pick  y Y copy  q quit".into(),
+    };
 
     let bar = div()
         .min_w_0()
@@ -574,18 +902,107 @@ mod tests {
         assert_eq!(follow(0, 5, 4), 0);
     }
 
+    /// The rows of a screen as the word motions see them.
+    fn classes_of(screen: &[ScreenRow], big: bool) -> impl FnMut(usize) -> Vec<u8> + '_ {
+        move |row| screen.get(row).map(|row| classes(row, big)).unwrap_or_default()
+    }
+
     #[test]
     fn words_move_along_a_row() {
         let screen = rows(b"one two  three");
-        let row = &screen[0];
-        assert_eq!(word_forward(row, 0), Some(4));
-        assert_eq!(word_forward(row, 4), Some(9));
-        assert_eq!(word_forward(row, 9), None);
-        assert_eq!(word_back(row, 9), Some(4));
-        assert_eq!(word_back(row, 5), Some(4));
-        assert_eq!(word_back(row, 4), Some(0));
-        assert_eq!(word_back(row, 0), None);
-        assert_eq!(last_letter(row), 13);
+        let mut get = classes_of(&screen, false);
+        assert_eq!(next_start((0, 0), 3, &mut get), (4, 0));
+        assert_eq!(next_start((4, 0), 3, &mut get), (9, 0));
+        assert_eq!(prev_start((9, 0), &mut get), (4, 0));
+        assert_eq!(prev_start((5, 0), &mut get), (4, 0));
+        assert_eq!(prev_start((4, 0), &mut get), (0, 0));
+        assert_eq!(word_end((0, 0), 3, &mut get), (2, 0));
+        assert_eq!(word_end((2, 0), 3, &mut get), (6, 0));
+        assert_eq!(last_letter(&screen[0]), 13);
+        assert_eq!(first_letter(&rows(b"   x")[0]), 3);
+    }
+
+    #[test]
+    fn w_b_and_e_cross_rows() {
+        // Rows: "alpha beta", "", "  gamma-delta ok".
+        let screen = rows(b"alpha beta\r\n\r\n  gamma-delta ok");
+        let mut small = classes_of(&screen, false);
+
+        // w from the last word of a row lands on the empty row, then the next row's word.
+        assert_eq!(next_start((6, 0), 3, &mut small), (0, 1));
+        assert_eq!(next_start((0, 1), 3, &mut small), (2, 2));
+        // From the last word on the last row there is nowhere to go.
+        assert_eq!(next_start((14, 2), 3, &mut small), (14, 2));
+
+        // b goes back over the row ends: to the empty row, then the last word above it.
+        assert_eq!(prev_start((2, 2), &mut small), (0, 1));
+        assert_eq!(prev_start((0, 1), &mut small), (6, 0));
+        assert_eq!(prev_start((0, 0), &mut small), (0, 0));
+
+        // e skips the empty row and finds the end of the next word (a dash is a letter).
+        assert_eq!(word_end((9, 0), 3, &mut small), (12, 2));
+        assert_eq!(word_end((14, 2), 3, &mut small), (15, 2));
+        assert_eq!(word_end((15, 2), 3, &mut small), (15, 2));
+    }
+
+    #[test]
+    fn big_words_run_between_spaces() {
+        let screen = rows(b"a.b (c) d");
+        let mut small = classes_of(&screen, false);
+        let mut big = classes_of(&screen, true);
+        // The bracket ends a small word; a big word is everything up to the space.
+        assert_eq!(next_start((4, 0), 3, &mut small), (5, 0));
+        assert_eq!(next_start((4, 0), 3, &mut big), (8, 0));
+        assert_eq!(word_end((0, 0), 3, &mut big), (2, 0));
+        assert_eq!(prev_start((8, 0), &mut big), (4, 0));
+    }
+
+    #[test]
+    fn a_search_finds_matches_and_wraps() {
+        let screen = rows(b"Foo bar\r\nbar foo\r\nbar");
+        // No capital: case is ignored. A capital: it matters.
+        assert_eq!(matches_of(&screen, "foo"), [(0, 0), (4, 1)]);
+        assert_eq!(matches_of(&screen, "Foo"), [(0, 0)]);
+        assert_eq!(matches_of(&screen, "zzz"), []);
+
+        let bars = matches_of(&screen, "bar");
+        assert_eq!(bars, [(4, 0), (0, 1), (0, 2)]);
+        assert_eq!(match_from(&bars, (4, 0), true), Some((0, 1)));
+        assert_eq!(match_from(&bars, (0, 2), true), Some((4, 0)), "wraps to the first");
+        assert_eq!(match_from(&bars, (0, 1), false), Some((4, 0)));
+        assert_eq!(match_from(&bars, (4, 0), false), Some((0, 2)), "wraps to the last");
+        assert_eq!(match_from(&[], (0, 0), true), None);
+    }
+
+    #[test]
+    fn a_pick_starts_changes_shape_and_lets_go() {
+        let mut mode = CopyMode {
+            col: 2,
+            row: 5,
+            anchor: None,
+            shape: Shape::Letters,
+            prompt: None,
+            search: None,
+        };
+        pick(&mut mode, Shape::Letters);
+        assert_eq!((mode.anchor, mode.shape), (Some((2, 5)), Shape::Letters));
+
+        // V keeps where the pick began and turns it into whole lines.
+        mode.row = 7;
+        pick(&mut mode, Shape::Lines);
+        assert_eq!((mode.anchor, mode.shape), (Some((2, 5)), Shape::Lines));
+
+        // The same key again lets go.
+        pick(&mut mode, Shape::Lines);
+        assert_eq!(mode.anchor, None);
+    }
+
+    #[test]
+    fn a_block_pick_takes_the_same_columns_on_each_row() {
+        let screen = rows(b"abcdef\r\nghijkl\r\nmnopqr");
+        assert_eq!(block_text(&screen, (1, 0), (3, 2)), "bcd\r\nhij\r\nnop");
+        // The ends can come in either order.
+        assert_eq!(block_text(&screen, (3, 2), (1, 0)), "bcd\r\nhij\r\nnop");
     }
 
     #[test]
