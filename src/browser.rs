@@ -1678,6 +1678,9 @@ impl AiConsole {
 
         // Answers the app already has.
         match name {
+            _ if needs_a_page(name, &browser.url()) => {
+                return Err("no page is open in this pane".into());
+            }
             "url" => return Ok(json!({ "url": browser.url() })),
             "is_webview_focused" => return Ok(json!({ "focused": browser.has_keys() })),
             "console" | "errors" => {
@@ -1852,6 +1855,12 @@ impl AiConsole {
         }
         Ok(Value::Null)
     }
+}
+
+/// Commands that act on the page shown, which a pane that has not been taken anywhere lacks.
+/// WebView2 answers them with a Windows error instead of saying so.
+fn needs_a_page(name: &str, url: &str) -> bool {
+    matches!(name, "reload" | "addinitscript") && matches!(url, "" | "about:blank")
 }
 
 /// The request's params with the command's name added, for the page helper.
@@ -2392,6 +2401,14 @@ fn heard(page: &mut Page, text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_and_init_scripts_need_a_page() {
+        assert!(needs_a_page("reload", ""));
+        assert!(needs_a_page("addinitscript", "about:blank"));
+        assert!(!needs_a_page("reload", "https://example.com/"));
+        assert!(!needs_a_page("navigate", ""));
+    }
 
     #[test]
     fn only_web_addresses_open_on_their_own() {
