@@ -407,6 +407,16 @@ impl AiConsole {
                 let params = json!({ "folder": folder.display().to_string(), "model": model });
                 self.chat_new(&params, cx)?;
             }
+            UrlAction::Terminal(folder) => {
+                check_folder(&folder)?;
+                self.new_workspace_at(folder, cx);
+            }
+            UrlAction::Preview(file) => {
+                if !file.is_file() || file.to_string_lossy().starts_with(r"\\") {
+                    return Err(format!("no local file {}", file.display()));
+                }
+                self.open_preview(&file, None)?;
+            }
         }
         self.on_window(cx, bring_front_window);
         Ok(json!({}))
@@ -767,6 +777,11 @@ pub enum UrlAction {
     Focus(u64),
     /// aiconsole://new?folder=C%3A%5Cproject[&model=Opus]
     NewChat { folder: PathBuf, model: Option<String> },
+    /// aiconsole://terminal?folder=...: a workspace with a plain terminal in the folder (what
+    /// Explorer's "Open AIConsole here" sends).
+    Terminal(PathBuf),
+    /// aiconsole://preview?file=...: the file in a preview pane ("Open with AIConsole").
+    Preview(PathBuf),
 }
 
 pub fn is_url(word: &str) -> bool {
@@ -825,8 +840,45 @@ pub fn parse_url(url: &str) -> Result<UrlAction, String> {
             let folder = asked("folder").ok_or("new needs ?folder=...")?;
             Ok(UrlAction::NewChat { folder: PathBuf::from(folder), model: asked("model") })
         }
+        "terminal" => Ok(UrlAction::Terminal(PathBuf::from(
+            asked("folder").ok_or("terminal needs ?folder=...")?,
+        ))),
+        "preview" => {
+            Ok(UrlAction::Preview(PathBuf::from(asked("file").ok_or("preview needs ?file=...")?)))
+        }
         other => Err(format!("unknown link: {other}")),
     }
+}
+
+/// %-encode a path for a link: letters, digits and - _ . ~ stay, every other byte is %XX.
+fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// What a path on the command line means, as the link that says it: a folder opens a terminal
+/// there, a file opens its preview. Explorer's menu entries start the app this way. Only a
+/// full path counts (it has a drive or a slash), so a mistyped command is still an error.
+pub fn path_url(word: &str) -> Option<String> {
+    let path = Path::new(word);
+    if !word.contains(['\\', '/', ':']) || !path.exists() {
+        return None;
+    }
+    // A trailing slash goes, except on a bare drive ("C:\"), which needs it to be a folder.
+    let whole = if word.len() > 3 { word.trim_end_matches(['\\', '/']) } else { word };
+    let encoded = percent_encode(whole);
+    Some(match path.is_dir() {
+        true => format!("aiconsole://terminal?folder={encoded}"),
+        false => format!("aiconsole://preview?file={encoded}"),
+    })
 }
 
 /// A link may start a chat only in a folder that exists on this PC: a network path would
@@ -919,13 +971,56 @@ pub fn link_entries(root: &str, exe: &str) -> Vec<(String, &'static str, String)
     ]
 }
 
-/// Register the links for this user (no admin needed). Only an explicit `aiconsole install`
-/// does this: never at start, never on the rig.
+/// Register the links and Explorer's menu entries for this user (no admin needed). Only an
+/// explicit `aiconsole install` does this: never at start, never on the rig.
 pub fn install(rig: bool, exe: &str) -> Result<(), String> {
     if rig {
         return Err("not while AICONSOLE_NO_TOASTS is set".into());
     }
-    write_links(LINKS_KEY, exe)
+    write_links(LINKS_KEY, exe)?;
+    write_explorer(CLASSES, exe)
+}
+
+// 22.5b Explorer's menu: Open AIConsole here, Open with AIConsole
+
+/// Where the user's own classes are.
+const CLASSES: &str = r"Software\Classes";
+
+/// The three places under `classes` that get an AIConsole entry: a right click on a folder,
+/// on the empty part of a folder's window, and on any file.
+const EXPLORER_PLACES: [(&str, &str, &str); 3] = [
+    (r"Directory\shell\AIConsole", "Open AIConsole here", "%V"),
+    (r"Directory\Background\shell\AIConsole", "Open AIConsole here", "%V"),
+    (r"*\shell\AIConsole", "Open with AIConsole", "%1"),
+];
+
+/// The registry values for those entries: key, value name, value. The command passes the
+/// folder or file as the only argument, which `path_url` turns into a link.
+pub fn explorer_entries(classes: &str, exe: &str) -> Vec<(String, &'static str, String)> {
+    let mut all = Vec::new();
+    for (place, words, what) in EXPLORER_PLACES {
+        let key = format!(r"{classes}\{place}");
+        all.push((key.clone(), "", words.to_string()));
+        all.push((key.clone(), "Icon", format!("\"{exe}\",0")));
+        all.push((format!(r"{key}\command"), "", format!("\"{exe}\" \"{what}\"")));
+    }
+    all
+}
+
+fn write_explorer(classes: &str, exe: &str) -> Result<(), String> {
+    for (key, name, value) in explorer_entries(classes, exe) {
+        let made = windows_registry::CURRENT_USER.create(key).map_err(|err| err.to_string())?;
+        made.set_string(name, &value).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+/// Take only AIConsole's own three keys away, never their parents (Directory and * are
+/// Windows' own).
+fn remove_explorer(classes: &str) {
+    for (place, ..) in EXPLORER_PLACES {
+        let _ = windows_registry::CURRENT_USER.remove_tree(format!(r"{classes}\{place}"));
+    }
 }
 
 fn write_links(root: &str, exe: &str) -> Result<(), String> {
@@ -940,6 +1035,7 @@ pub fn uninstall(rig: bool) -> Result<(), String> {
     if rig {
         return Err("not while AICONSOLE_NO_TOASTS is set".into());
     }
+    remove_explorer(CLASSES);
     windows_registry::CURRENT_USER.remove_tree(LINKS_KEY).map_err(|err| err.to_string())
 }
 
@@ -1235,6 +1331,58 @@ mod tests {
 
         windows_registry::CURRENT_USER.remove_tree(&root).unwrap();
         assert!(windows_registry::CURRENT_USER.open(&open).is_err());
+    }
+
+    #[test]
+    fn explorer_entries_open_a_folder_or_a_file_with_the_exe() {
+        let entries = explorer_entries(r"Software\Classes", r"C:\a b\aiconsole.exe");
+        assert_eq!(entries.len(), 9);
+        let commands: Vec<&str> =
+            entries.iter().filter(|(key, ..)| key.ends_with("command")).map(|e| e.2.as_str()).collect();
+        assert_eq!(commands[0], r#""C:\a b\aiconsole.exe" "%V""#);
+        assert_eq!(commands[2], r#""C:\a b\aiconsole.exe" "%1""#);
+        // Only AIConsole's own keys are named: never Directory or * themselves.
+        assert!(entries.iter().all(|(key, ..)| key.contains(r"\shell\AIConsole")));
+    }
+
+    #[test]
+    fn the_explorer_entries_reach_a_scratch_key_and_go_again() {
+        // A top level scratch key of its own, so the real Classes keys are never touched.
+        let root = format!(r"Software\AIConsoleTest-explorer-{}", std::process::id());
+        write_explorer(&root, r"C:\x\aiconsole.exe").unwrap();
+
+        let open = format!(r"{root}\Directory\shell\AIConsole\command");
+        let key = windows_registry::CURRENT_USER.open(&open).unwrap();
+        assert_eq!(key.get_string("").unwrap(), r#""C:\x\aiconsole.exe" "%V""#);
+        let file = format!(r"{root}\*\shell\AIConsole");
+        let key = windows_registry::CURRENT_USER.open(&file).unwrap();
+        assert_eq!(key.get_string("").unwrap(), "Open with AIConsole");
+
+        remove_explorer(&root);
+        assert!(windows_registry::CURRENT_USER.open(&open).is_err());
+        // What was not ours stays: the parent key is still there to remove by hand.
+        windows_registry::CURRENT_USER.remove_tree(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_or_file_on_the_command_line_becomes_a_link() {
+        let here = std::env::temp_dir();
+        let folder = path_url(&here.display().to_string()).unwrap();
+        assert!(folder.starts_with("aiconsole://terminal?folder=C%3A%5C"), "{folder}");
+        // The link reads back to the same folder.
+        assert_eq!(parse_url(&folder), Ok(UrlAction::Terminal(here.clone())));
+
+        let file = here.join(format!("aic path test {}.txt", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        let link = path_url(&file.display().to_string()).unwrap();
+        assert!(link.contains("preview?file=") && link.contains("%20"));
+        assert_eq!(parse_url(&link), Ok(UrlAction::Preview(file.clone())));
+        let _ = std::fs::remove_file(&file);
+
+        // A mistyped command is not a path, and neither is a name that is only in this folder.
+        assert!(path_url("frobnicate").is_none());
+        assert!(path_url("Cargo.toml").is_none());
+        assert!(path_url(r"C:\no\such\folder\xyz").is_none());
     }
 
     #[test]

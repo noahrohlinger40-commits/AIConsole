@@ -7548,6 +7548,16 @@ fn main() {
         Some(word) if defterm::is_embedding(word) => {}
         Some(word) if cli::is_command(word) => std::process::exit(cli::run(&args)),
 
+        // A folder or file from Explorer's menu (see 22.5): the app that is running opens it,
+        // or this run starts and opens it.
+        Some(path) if shell::path_url(path).is_some() => {
+            if let Some(url) = shell::path_url(path)
+                && shell::send_url(&url)
+            {
+                return;
+            }
+        }
+
         // The app takes no arguments, so a word it doesn't know is a typo, not a request
         // to open the window.
         Some(word) => {
