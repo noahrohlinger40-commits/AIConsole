@@ -58,6 +58,7 @@
 //   44. The background session host (host.rs)
 //   45. The relay and attach (relay.rs)
 //   46. tmux and zellij (mux.rs)
+//   47. The updater: pill, installer swap, nightly channel (updater.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -96,6 +97,7 @@ mod ssh;
 mod termextras;
 mod termui;
 mod textbox;
+mod updater;
 
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
@@ -3493,7 +3495,7 @@ struct AiConsole {
     /// A close or a quit waiting for his answer, and his yes to the window's close.
     leaving: Option<shell::Leaving>,
     leave_ok: bool,
-    /// A newer release, when the check found one.
+    /// What the Check for updates menu line found, shown under the title.
     update: Option<SharedString>,
     /// The sidebar's workspace groups (see groups.rs).
     groups: Vec<groups::Group>,
@@ -5451,7 +5453,7 @@ impl Render for AiConsole {
             }))
             .children((self.top_bar_height() > 0.).then(|| self.top_bar(w, cx)))
             .children(problem)
-            .children(self.update_line())
+            .children(self.update_pill(cx))
             .child(right);
 
         // The background goes under everything, around the pages (see 20).

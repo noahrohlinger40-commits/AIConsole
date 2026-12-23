@@ -335,32 +335,14 @@ impl AiConsole {
         }
     }
 
-    /// The line under the title when a newer release is out.
-    pub fn update_line(&self) -> Option<Div> {
-        let words = self.update.clone()?;
-        Some(div().px_4().pt_2().text_color(rgb(super::RING)).child(words))
-    }
-
     /// Ask GitHub once, a few seconds after the first window opens, whether a newer release
-    /// is out. One small request per start; nothing is installed.
+    /// is out (see 47, which also installs it). One small request per start. The rig skips it
+    /// unless a server on this PC stands in for GitHub.
     pub fn watch_updates(&mut self, cx: &mut Context<Self>) {
-        if on_rig() || !update_check_on() {
+        if (on_rig() && !super::updater::local_server()) || !update_check_on() {
             return;
         }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(8)).await;
-            let found = cx.background_executor().spawn(async { latest_release() }).await;
-
-            let _ = this.update(cx, |console, cx| {
-                if let Ok((tag, page)) = found
-                    && newer(&tag, env!("CARGO_PKG_VERSION"))
-                {
-                    console.update = Some(format!("AIConsole {tag} is out: {page}").into());
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.check_for_update(cx);
     }
 
     /// The window methods of the command channel (see 14.1), and the links (see 22.4).
@@ -683,6 +665,7 @@ pub fn is_local(word: &str) -> bool {
             | "uninstall"
             | "check-update"
             | "default-terminal"
+            | "update"
     )
 }
 
@@ -700,6 +683,7 @@ pub fn command(args: &[String]) -> i32 {
             Ok("aiconsole:// links and the PATH entry removed".to_string())
         }),
         "check-update" => check_update_text(),
+        "update" => super::updater::command_text(&args[1..]),
         "default-terminal" => {
             defterm::command(on_rig(), &exe_path(), args.get(1).map(String::as_str))
         }
