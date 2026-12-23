@@ -9,7 +9,11 @@ use gpui::{
 };
 use gpui::{InteractiveElement, StatefulInteractiveElement};
 
-use crate::{ACTIONS, AiConsole, Shortcut, button, rgb};
+use crate::menu::Act;
+use crate::{ACTIONS, AiConsole, Shortcut, UI, button, ellipsized, rgb};
+
+/// How much of a row's width its title may take; the keys use the rest of the 560.
+const TITLE_WIDTH: f32 = 560. - 16. - 24. - 16. - 150.;
 
 /// How many rows show at once.
 const SHOWN: usize = 12;
@@ -18,6 +22,8 @@ const SHOWN: usize = 12;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pick {
     Action(Shortcut),
+    /// A group line, the SSH box and the like (see menu.rs).
+    Act(crate::menu::Act),
     Workspace(u64),
     Pane(u64),
 }
@@ -112,7 +118,7 @@ fn show_keys(keys: &str) -> String {
 }
 
 /// Keys as people read them: several keys joined by commas, and a chord's keystrokes by spaces.
-fn show_chords(keys: &str) -> String {
+pub fn show_chords(keys: &str) -> String {
     let chords: Vec<String> = keys
         .split(", ")
         .filter(|chord| !chord.is_empty())
@@ -141,6 +147,15 @@ impl AiConsole {
                 hint: show_chords(&crate::settings::hint(action, "")),
                 pick: Pick::Action(action),
             });
+        }
+
+        // Workspace groups, the SSH box and the theme (see groups.rs and menu.rs).
+        let mut acts = vec![("New SSH workspace".to_string(), Act::AskSsh)];
+        acts.push(("Switch light and dark theme".to_string(), Act::SwitchTheme));
+        acts.push(("Check for updates".to_string(), Act::CheckUpdates));
+        acts.extend(self.group_entries());
+        for (title, act) in acts {
+            entries.push(Entry { title, hint: String::new(), pick: Pick::Act(act) });
         }
 
         for (index, workspace) in self.workspaces.iter().enumerate() {
@@ -216,6 +231,7 @@ impl AiConsole {
 
         match pick {
             Some(Pick::Action(action)) => self.run_shortcut(action, cx),
+            Some(Pick::Act(act)) => self.run_act(act, cx),
             Some(Pick::Workspace(id)) => {
                 if let Some(index) = self.workspace_index(id) {
                     self.switch_to(index);
@@ -261,7 +277,7 @@ impl AiConsole {
                     .rounded_md()
                     .bg(rgb(background))
                     .cursor_pointer()
-                    .child(div().flex_1().truncate().child(entry.title.clone()))
+                    .child(div().flex_1().child(ellipsized(&entry.title, px(TITLE_WIDTH), UI, cx)))
                     .child(div().text_color(rgb(0x8b949e)).child(entry.hint.clone()))
                     // The row lies over a pane, which must not take the click too.
                     .on_click(cx.listener(move |console, _, window, cx| {

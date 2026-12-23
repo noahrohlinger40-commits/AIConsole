@@ -810,7 +810,7 @@ impl LiveChat {
 
 /// The strip that says copy mode is on, and its keys. While a search is typed it shows
 /// the search; while something is picked it names the pick.
-pub fn copy_bar(chat: &LiveChat) -> Option<Div> {
+pub fn copy_bar(chat: &LiveChat, pane_width: f32, cx: &gpui::App) -> Option<Div> {
     let mode = chat.copy.as_ref()?;
     let help = match (&mode.prompt, mode.anchor, mode.shape) {
         (Some((typed, forward)), _, _) => format!("{}{typed}\u{258f}", if *forward { '/' } else { '?' }),
@@ -819,6 +819,10 @@ pub fn copy_bar(chat: &LiveChat) -> Option<Div> {
         (None, Some(_), Shape::Block) => "PICK BLOCK  v V ^v shape  o ends  y copy  Esc quit".into(),
         _ => "COPY  hjkl w b e  0 ^ $  g G H M L  / ? n N  v V ^v pick  y Y copy  q quit".into(),
     };
+
+    // The bar sits 14 px in from each side of the pane, with its own padding and border.
+    let room = (pane_width - 2. * 14. - 2. * 8. - 2.).max(0.);
+    let help = crate::ellipsized(&help, gpui::px(room), crate::MONO, cx);
 
     let bar = div()
         .min_w_0()

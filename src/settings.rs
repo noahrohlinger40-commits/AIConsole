@@ -526,6 +526,14 @@ pub fn reload() -> Vec<String> {
     problems
 }
 
+/// Whether the settings file's theme is the light one.
+pub fn theme_is_light() -> bool {
+    let text = std::fs::read_to_string(crate::settings_file()).unwrap_or_default();
+    let all = config::read_json(&text).unwrap_or_default();
+    let base = all["theme"].as_str().or_else(|| all["theme"]["base"].as_str());
+    base == Some("light")
+}
+
 /// A color as the theme draws it: the dark color the window is written in, or its themed twin.
 pub fn remap(color: u32) -> u32 {
     let live = LIVE.read().unwrap();

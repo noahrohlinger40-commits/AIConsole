@@ -1000,6 +1000,7 @@ impl AiConsole {
             .border_b_1()
             .border_color(rgb(0x30363d))
             .text_color(rgb(0x8b949e))
+            .on_mouse_down(MouseButton::Right, Self::right_click(crate::menu::Target::Pane(id), cx))
             .child(back)
             .child(forward)
             .child(reload)
@@ -1043,7 +1044,7 @@ impl AiConsole {
 
     /// A browser's row in the sidebar: a globe, its title and its address. In the narrow
     /// sidebar, just the globe.
-    pub(crate) fn browser_row(&self, browser: &Browser, open: bool) -> Div {
+    pub(crate) fn browser_row(&self, browser: &Browser, open: bool, cx: &gpui::App) -> Div {
         let focused = self.focused == Some(browser.id);
         let row = div()
             .rounded_md()
@@ -1053,8 +1054,12 @@ impl AiConsole {
             return row.flex().justify_center().py_2().child("◎");
         }
 
-        let name = div().flex().gap_2().child("◎").child(div().truncate().child(browser.label()));
-        let url = div().text_sm().truncate().text_color(rgb(0x8b949e)).child(browser.url());
+        // The name and the address each end in "…" when the row is too narrow for them.
+        let room = crate::ROW_NAME_WIDTH;
+        let label = crate::ellipsized(&browser.label(), gpui::px(room), crate::UI, cx);
+        let name = div().flex().gap_2().child("◎").child(label);
+        let address = crate::ellipsized(&browser.url(), gpui::px(room), (crate::UI.0, 14.), cx);
+        let url = div().text_sm().text_color(rgb(0x8b949e)).child(address);
         row.flex().flex_col().p_2().child(name).child(url)
     }
 

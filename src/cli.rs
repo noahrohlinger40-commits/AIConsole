@@ -122,7 +122,7 @@ pub(crate) fn success(id: &Value, result: Value) -> String {
 }
 
 /// A parameter that must be there, as text.
-fn text_param<'a>(params: &'a Value, name: &str) -> Result<&'a str, String> {
+pub(crate) fn text_param<'a>(params: &'a Value, name: &str) -> Result<&'a str, String> {
     params
         .get(name)
         .and_then(Value::as_str)
@@ -130,7 +130,7 @@ fn text_param<'a>(params: &'a Value, name: &str) -> Result<&'a str, String> {
 }
 
 /// The chat or workspace a request is about: a number, or a number in quotes.
-fn number_param(params: &Value, name: &str) -> Result<u64, String> {
+pub(crate) fn number_param(params: &Value, name: &str) -> Result<u64, String> {
     let value = params.get(name).ok_or_else(|| format!("missing param: {name}"))?;
 
     value
@@ -290,6 +290,9 @@ impl AiConsole {
             "surface.list" | "pane.surfaces" | "surface.new" | "surface.rename"
             | "surface.move" | "surface.reorder" | "surface.drag_to_split"
             | "workspace.equalize" => self.surface_call(method, params, cx),
+
+            // Workspace groups (see groups.rs).
+            group if group.starts_with("workspace_group.") => self.group_call(group, params, cx),
 
             // Windows, the URL scheme and full screen (see 22).
             window if window.starts_with("window.") => self.window_method(window, params, cx),
@@ -683,6 +686,14 @@ const HELP: &[(&str, &str, &str)] = &[
     ("upload", "FILE [--chat N]", "copy a file to the host of an SSH pane"),
     ("select-workspace", "N", "bring a workspace on screen"),
     ("close-workspace", "N", "close a workspace and end its programs"),
+    (
+        "workspace-group",
+        concat!(
+            "list|create [NAME]|rename G NAME|collapse G|expand G|add G --workspace N|",
+            "remove N|delete G [--close-workspaces]|new-workspace G",
+        ),
+        "sidebar groups of workspaces",
+    ),
     ("list-windows", "", "list the open windows"),
     ("new-window", "", "open another window"),
     ("focus-window", "N", "bring a window to the front"),
@@ -703,7 +714,7 @@ pub fn is_command(word: &str) -> bool {
 }
 
 /// Flags that stand alone; every other `--name` takes the next word as its value.
-const SWITCHES: [&str; 4] = ["json", "scrollback", "paste", "all"];
+const SWITCHES: [&str; 5] = ["json", "scrollback", "paste", "all", "close-workspaces"];
 
 /// The text `aiconsole --help` prints.
 pub fn help_text() -> String {
@@ -928,6 +939,7 @@ pub fn build_call(
         // `select-workspace 3` or `select-workspace --workspace 3`.
         "select-workspace" => ("workspace.select", json!({ "workspace": workspace()? })),
         "close-workspace" => ("workspace.close", json!({ "workspace": workspace()? })),
+        "workspace-group" => return group_call_line(&words, &flags, want_json),
 
         // The windows commands that are not about all windows at once run in main (see 22).
         "new-window" => ("window.new", json!({})),
@@ -1023,6 +1035,8 @@ pub fn render(method: &str, result: &Value) -> String {
                 .collect();
             lines.join("\n")
         }
+        "workspace_group.list" => group_lines(result),
+        "workspace_group.create" => format!("group {}", result["group"]),
         "workspace.list" => {
             workspace_lines(result.as_array().map(Vec::as_slice).unwrap_or_default())
         }
@@ -1049,6 +1063,69 @@ pub fn render(method: &str, result: &Value) -> String {
         "sidebar.state" => state_text(result),
         _ => "ok".into(),
     }
+}
+
+/// `workspace-group SUB ...` as a method and its params. The group is `--group G` or the
+/// word after SUB; the workspace is `--workspace N`, or the word after the group.
+fn group_call_line(
+    words: &[&str],
+    flags: &serde_json::Map<String, Value>,
+    want_json: bool,
+) -> Result<(&'static str, Value, bool), String> {
+    let sub = words.first().copied().unwrap_or("list");
+    let rest = &words[words.len().min(1)..];
+    let flag = |name: &str| flags.get(name).cloned();
+    let group = || flag("group").or_else(|| rest.first().map(|word| json!(word)));
+    let need = || group().ok_or("which group? use --group G");
+    // The workspace: its flag, else the word after the group (or the only word, for remove).
+    let workspace = |after_group: bool| {
+        flag("workspace").or_else(|| rest.get(usize::from(after_group)).map(|word| json!(word)))
+    };
+
+    let call = match sub {
+        "list" => ("workspace_group.list", json!({})),
+        "create" => {
+            let said = rest.join(" ");
+            let name = flag("name").or_else(|| (!said.is_empty()).then(|| json!(said)));
+            ("workspace_group.create", json!({ "name": name, "workspace": flag("workspace") }))
+        }
+        "rename" => {
+            let name = flag("name").or_else(|| Some(json!(rest.get(1..)?.join(" "))));
+            ("workspace_group.rename", json!({ "group": need()?, "name": name }))
+        }
+        "collapse" => ("workspace_group.collapse", json!({ "group": need()? })),
+        "expand" => ("workspace_group.expand", json!({ "group": need()? })),
+        "add" => {
+            let workspace = workspace(true).ok_or("which workspace? use --workspace N")?;
+            ("workspace_group.add", json!({ "group": need()?, "workspace": workspace }))
+        }
+        "remove" => {
+            let workspace = workspace(false).ok_or("which workspace? use --workspace N")?;
+            ("workspace_group.remove", json!({ "workspace": workspace }))
+        }
+        "delete" => {
+            let close = flag("close-workspaces").is_some().then(|| json!(true));
+            ("workspace_group.delete", json!({ "group": need()?, "close_workspaces": close }))
+        }
+        "new-workspace" => ("workspace_group.new_workspace", json!({ "group": need()? })),
+        other => return Err(format!("unknown workspace-group command: {other}")),
+    };
+    Ok((call.0, compact(call.1), want_json))
+}
+
+/// One line per group: "  3  Work  folded  2 workspaces".
+fn group_lines(result: &Value) -> String {
+    let rows = result.as_array().map(Vec::as_slice).unwrap_or_default();
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|group| {
+            let name = group["name"].as_str().unwrap_or_default();
+            let fold = if group["collapsed"] == true { "folded" } else { "open" };
+            let count = group["workspaces"].as_array().map_or(0, Vec::len);
+            format!("  {}  {name}  {fold}  {count} workspaces", group["id"])
+        })
+        .collect();
+    lines.join("\n")
 }
 
 /// One line per workspace: "* 3  Notes  2 panes  0 unread  C:\b".
@@ -1374,6 +1451,9 @@ const METHODS: &[&str] = &[
     "sidebar.clear_log", "sidebar.state",
     "workspace.list", "workspace.current", "workspace.new", "workspace.create",
     "workspace.select", "workspace.close", "workspace.rename", "workspace.ssh", "chat.upload",
+    "workspace_group.list", "workspace_group.create", "workspace_group.rename",
+    "workspace_group.collapse", "workspace_group.expand", "workspace_group.add",
+    "workspace_group.remove", "workspace_group.delete", "workspace_group.new_workspace",
     "window.info", "window.new", "window.show", "window.fullscreen", "window.url",
 ];
 
@@ -1399,7 +1479,7 @@ fn normalize(method: &str, params: &Value) -> (String, Value) {
             map.entry("pane").or_insert(pane);
         }
         let names = [
-            ("workspace_id", "workspace"), ("surface_id", "chat"),
+            ("workspace_id", "workspace"), ("surface_id", "chat"), ("group_id", "group"),
             ("panel_id", "chat"), ("pane_id", "chat"),
         ];
         for (from, to) in names {
@@ -1567,7 +1647,7 @@ fn pill_from(params: &Value) -> Result<Pill, String> {
 }
 
 /// How a pane's row shows its pills, progress bar and last log line. None when it has none.
-pub fn side_view(side: &SideState) -> Option<Div> {
+pub fn side_view(side: &SideState, cx: &gpui::App) -> Option<Div> {
     if side.pills.is_empty() && side.progress.is_none() && side.log.is_empty() {
         return None;
     }
@@ -1579,6 +1659,8 @@ pub fn side_view(side: &SideState) -> Option<Div> {
             let short_icon = pill.icon.chars().count() <= 2;
             let icon = if short_icon { pill.icon.clone() } else { String::new() };
             let shown = format!("{icon} {}: {}", pill.key, pill.value);
+            let room = px(super::ROW_TEXT_WIDTH - 8.);
+            let shown = super::ellipsized(shown.trim(), room, super::SMALL, cx);
             let color = parse_color(&pill.color).unwrap_or(0xc9d1d9);
             div()
                 .px_1()
@@ -1587,7 +1669,7 @@ pub fn side_view(side: &SideState) -> Option<Div> {
                 .text_xs()
                 .text_color(rgb(color))
                 .whitespace_nowrap()
-                .child(shown.trim().to_string())
+                .child(shown)
         });
         column = column.child(div().flex().flex_wrap().gap_1().children(pills));
     }
@@ -1601,7 +1683,9 @@ pub fn side_view(side: &SideState) -> Option<Div> {
         let bar = div().w_full().h(px(4.)).rounded_full().bg(rgb(0x0d1117)).child(fill);
         column = column.child(bar);
         if !progress.label.is_empty() {
-            let label = div().text_xs().text_color(rgb(0x8b949e)).child(progress.label.clone());
+            let room = px(super::ROW_TEXT_WIDTH);
+            let words = super::ellipsized(&progress.label, room, super::SMALL, cx);
+            let label = div().text_xs().text_color(rgb(0x8b949e)).child(words);
             column = column.child(label);
         }
     }
@@ -1614,7 +1698,8 @@ pub fn side_view(side: &SideState) -> Option<Div> {
             "progress" => 0x58a6ff,
             _ => 0x8b949e,
         };
-        let text = div().text_xs().text_color(rgb(color)).truncate().child(line.message.clone());
+        let words = super::ellipsized(&line.message, px(super::ROW_TEXT_WIDTH), super::SMALL, cx);
+        let text = div().text_xs().text_color(rgb(color)).child(words);
         column = column.child(text);
     }
     Some(column)
@@ -1872,6 +1957,7 @@ impl AiConsole {
             "active": index == self.active,
             "panes": workspace.panes(),
             "unread": self.unread_in(workspace),
+            "group": workspace.group,
         })
     }
 
@@ -2460,12 +2546,50 @@ mod tests {
     }
 
     #[test]
+    fn workspace_group_commands_name_their_group_and_workspace() {
+        let call = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(String::from).collect();
+            let (method, params, _) = build_call(&args, None, "").unwrap();
+            (method, params)
+        };
+        assert_eq!(call("workspace-group list").0, "workspace_group.list");
+        assert_eq!(
+            call("workspace-group create Big Plan"),
+            ("workspace_group.create", json!({ "name": "Big Plan" }))
+        );
+        assert_eq!(
+            call("workspace-group rename 4 New name"),
+            ("workspace_group.rename", json!({ "group": "4", "name": "New name" }))
+        );
+        assert_eq!(
+            call("workspace-group add 4 --workspace 9"),
+            ("workspace_group.add", json!({ "group": "4", "workspace": "9" }))
+        );
+        assert_eq!(call("workspace-group add 4 9").1, json!({ "group": "4", "workspace": "9" }));
+        assert_eq!(
+            call("workspace-group remove 9"),
+            ("workspace_group.remove", json!({ "workspace": "9" }))
+        );
+        assert_eq!(
+            call("workspace-group delete 4 --close-workspaces").1,
+            json!({ "group": "4", "close_workspaces": true })
+        );
+        assert_eq!(call("workspace-group delete 4").1, json!({ "group": "4" }));
+        assert!(build_call(&["workspace-group".into(), "fold".into()], None, "").is_err());
+        assert!(build_call(&["workspace-group".into(), "collapse".into()], None, "").is_err());
+    }
+
+    #[test]
     fn every_command_is_listed_and_every_method_is_advertised() {
         // Each help entry builds a request (given the words it needs), and the method it
         // names is one capabilities reports.
         for (name, ..) in HELP {
             // `browser` takes a browser command first (see 20.8).
-            let words = if *name == "browser" { "url" } else { "left 1" };
+            let words = match *name {
+                "browser" => "url",
+                "workspace-group" => "list",
+                _ => "left 1",
+            };
             let text = format!("{name} {words}");
             let args: Vec<String> = text.split(' ').map(String::from).collect();
             // These run on this side, with no app to ask (see 22).

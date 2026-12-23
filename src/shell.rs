@@ -989,7 +989,7 @@ pub fn latest_release() -> Result<(String, String), String> {
     release_of(&text).ok_or_else(|| "GitHub's answer had no release".to_string())
 }
 
-fn check_update_text() -> Result<String, String> {
+pub fn check_update_text() -> Result<String, String> {
     let current = env!("CARGO_PKG_VERSION");
     let (tag, page) = latest_release()?;
     match newer(&tag, current) {
