@@ -105,12 +105,7 @@ fn show_keys(keys: &str) -> String {
     shown.push(rest.to_string());
     shown
         .iter()
-        .map(|word| {
-            let mut letters = word.chars();
-            letters.next().map_or_else(String::new, |first| {
-                first.to_uppercase().chain(letters).collect()
-            })
-        })
+        .map(|word| crate::settings_ui::capital(word))
         .collect::<Vec<_>>()
         .join("+")
 }

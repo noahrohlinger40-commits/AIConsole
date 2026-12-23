@@ -389,7 +389,7 @@ impl AiConsole {
         }
     }
 
-    fn focused_chat(&mut self) -> Option<&mut LiveChat> {
+    pub(crate) fn focused_chat(&mut self) -> Option<&mut LiveChat> {
         let focused = self.focused;
         self.chats.iter_mut().find(|chat| Some(chat.id) == focused)
     }

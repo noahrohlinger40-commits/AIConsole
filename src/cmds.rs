@@ -737,8 +737,7 @@ impl AiConsole {
                 let save = params.get("save").ok_or("missing param: save")?;
                 let saved =
                     crate::session::workspace_from_json(save).ok_or("not a saved workspace")?;
-                let config = std::fs::read_to_string(crate::settings_file()).unwrap_or_default();
-                let resume = crate::session::auto_resume(&config);
+                let resume = crate::session::resume_setting();
 
                 self.restore_workspaces(&[saved], resume, cx);
                 self.focused = self.workspaces[self.active].pane_for_keys();
@@ -1217,25 +1216,11 @@ pub fn descendants(root: u32, table: &[Proc]) -> Vec<&Proc> {
 /// The CPU time (milliseconds) and memory (bytes in use) of one program; zeros when Windows
 /// won't say.
 pub fn usage_of(pid: u32) -> (u64, u64) {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-
-    // The counters of kernel32's K32GetProcessMemoryInfo (PROCESS_MEMORY_COUNTERS).
-    #[repr(C)]
-    #[derive(Default)]
-    struct Counters {
-        size: u32,
-        page_faults: u32,
-        peak_working_set: usize,
-        working_set: usize,
-        rest: [usize; 6],
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn K32GetProcessMemoryInfo(process: HANDLE, counters: *mut Counters, size: u32) -> i32;
-    }
 
     let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
     else {
@@ -1251,15 +1236,11 @@ pub fn usage_of(pid: u32) -> (u64, u64) {
         Err(_) => 0,
     };
 
-    let mut counters = Counters {
-        size: std::mem::size_of::<Counters>() as u32,
-        ..Default::default()
-    };
-    let ok = unsafe { K32GetProcessMemoryInfo(process, &mut counters, counters.size) };
-    let memory = if ok != 0 {
-        counters.working_set as u64
-    } else {
-        0
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let memory = match unsafe { GetProcessMemoryInfo(process, &mut counters, size) } {
+        Ok(()) => counters.WorkingSetSize as u64,
+        Err(_) => 0,
     };
     let _ = unsafe { CloseHandle(process) };
     (cpu, memory)

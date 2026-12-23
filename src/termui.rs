@@ -60,16 +60,14 @@ impl AiConsole {
 
     /// Ctrl+Shift+K.
     pub fn clear_focused(&mut self) {
-        let focused = self.focused;
-        if let Some(chat) = self.chats.iter_mut().find(|chat| Some(chat.id) == focused) {
+        if let Some(chat) = self.focused_chat() {
             chat.clear();
         }
     }
 
     /// Ctrl+Shift+F.
     pub fn toggle_find(&mut self) {
-        let focused = self.focused;
-        if let Some(chat) = self.chats.iter_mut().find(|chat| Some(chat.id) == focused) {
+        if let Some(chat) = self.focused_chat() {
             chat.toggle_find();
         }
     }
