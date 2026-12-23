@@ -825,21 +825,16 @@ fn page_key(
 
 /// Typing in the address bar. Says whether Enter or Escape ended it.
 fn type_address(typed: &mut String, keystroke: &Keystroke, paste: Option<String>) -> Typed {
-    let plain = !keystroke.modifiers.control && !keystroke.modifiers.alt;
     match keystroke.key.as_str() {
         "enter" => return Typed::Done,
         "escape" => return Typed::Dropped,
-        "backspace" => {
-            typed.pop();
-        }
         "v" if keystroke.modifiers.control => {
             let text = paste.unwrap_or_default();
             typed.push_str(text.lines().next().unwrap_or_default().trim());
         }
-        // gpui on Windows gives the space bar no text.
-        "space" if plain => typed.push(' '),
-        _ if plain => typed.push_str(keystroke.key_char.as_deref().unwrap_or_default()),
-        _ => {}
+        _ => {
+            crate::dock::edit(typed, keystroke);
+        }
     }
     Typed::Typing
 }

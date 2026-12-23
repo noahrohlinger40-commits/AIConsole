@@ -3661,7 +3661,6 @@ impl AiConsole {
         let Some((id, typed)) = &mut self.describing else {
             return;
         };
-        let plain = !keystroke.modifiers.control && !keystroke.modifiers.alt;
 
         match keystroke.key.as_str() {
             "enter" => {
@@ -3672,12 +3671,9 @@ impl AiConsole {
                 self.describing = None;
             }
             "escape" => self.describing = None,
-            "backspace" => {
-                typed.pop();
+            _ => {
+                crate::dock::edit(typed, keystroke);
             }
-            "space" if plain => typed.push(' '),
-            _ if plain => typed.push_str(keystroke.key_char.as_deref().unwrap_or_default()),
-            _ => {}
         }
     }
 }
@@ -4621,7 +4617,6 @@ impl AiConsole {
         let Some((id, typed)) = &mut self.renaming else {
             return;
         };
-        let plain = !keystroke.modifiers.control && !keystroke.modifiers.alt;
 
         match keystroke.key.as_str() {
             "enter" => {
@@ -4638,13 +4633,9 @@ impl AiConsole {
                 self.renaming = None;
             }
             "escape" => self.renaming = None,
-            "backspace" => {
-                typed.pop();
+            _ => {
+                crate::dock::edit(typed, keystroke);
             }
-            // gpui on Windows gives the space bar no text.
-            "space" if plain => typed.push(' '),
-            _ if plain => typed.push_str(keystroke.key_char.as_deref().unwrap_or_default()),
-            _ => {}
         }
     }
 

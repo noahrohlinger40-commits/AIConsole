@@ -214,7 +214,6 @@ impl AiConsole {
         let Some(state) = &mut self.term.palette else {
             return;
         };
-        let plain = !keystroke.modifiers.control && !keystroke.modifiers.alt;
 
         match keystroke.key.as_str() {
             "escape" => self.term.palette = None,
@@ -226,22 +225,12 @@ impl AiConsole {
                 state.selected = state.selected.saturating_sub(1);
             }
             "n" if keystroke.modifiers.control && !keystroke.modifiers.alt => state.selected += 1,
-            "backspace" => {
-                state.query.pop();
-                state.selected = 0;
-            }
-            "space" if plain => {
-                state.query.push(' ');
-                state.selected = 0;
-            }
             _ if keystroke.unparse() == "ctrl-shift-p" => self.term.palette = None,
-            _ if plain => {
-                state
-                    .query
-                    .push_str(keystroke.key_char.as_deref().unwrap_or_default());
-                state.selected = 0;
+            _ => {
+                if crate::dock::edit(&mut state.query, keystroke) {
+                    state.selected = 0;
+                }
             }
-            _ => {}
         }
     }
 

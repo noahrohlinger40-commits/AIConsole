@@ -534,7 +534,6 @@ impl AiConsole {
         let Some(naming) = &mut self.bsurf.naming else {
             return;
         };
-        let plain = !keystroke.modifiers.control && !keystroke.modifiers.alt;
         naming.error = None;
 
         match keystroke.key.as_str() {
@@ -550,14 +549,9 @@ impl AiConsole {
                     }
                 }
             }
-            "backspace" => {
-                naming.typed.pop();
+            _ => {
+                crate::dock::edit(&mut naming.typed, keystroke);
             }
-            "space" if plain => naming.typed.push(' '),
-            _ if plain => naming
-                .typed
-                .push_str(keystroke.key_char.as_deref().unwrap_or_default()),
-            _ => {}
         }
         cx.notify();
     }
