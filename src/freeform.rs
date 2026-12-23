@@ -926,4 +926,16 @@ mod tests {
         assert_eq!(ids, vec![2, 1]);
         assert!(canvas.rect_of(2).unwrap().x < canvas.rect_of(1).unwrap().x);
     }
+    #[test]
+    fn a_box_only_just_past_the_edge_still_moves_and_the_pan_decides_what_is_in_view() {
+        // Its right edge is 1000, 8 past the gap line at 992.
+        let mut edge = panned(700., 100., 300., 100., (0., 0.));
+        edge.reveal(1, AREA);
+        assert_eq!(edge.pan, (-8., 0.));
+
+        // In view only because the canvas is panned left by 300: nothing to do.
+        let mut shifted = panned(900., 100., 300., 200., (-300., 0.));
+        shifted.reveal(1, AREA);
+        assert_eq!(shifted.pan, (-300., 0.));
+    }
 }
