@@ -1418,8 +1418,8 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::Browser(PageKey::ZoomReset), "Browser: actual size", ""),
     (Shortcut::Browser(PageKey::HardReload), "Browser: reload without the cache", "ctrl-f5"),
     (Shortcut::Browser(PageKey::FocusMode), "Browser: focus mode (Esc twice)", "ctrl-alt-enter"),
-    (Shortcut::Browser(PageKey::Design), "Browser: design mode", "ctrl-alt-d"),
-    (Shortcut::Browser(PageKey::Grab), "Browser: grab an element (React Grab)", "ctrl-alt-g"),
+    (Shortcut::Browser(PageKey::Design), "Browser: design mode", "ctrl-alt-shift-i"),
+    (Shortcut::Browser(PageKey::Grab), "Browser: grab an element (React Grab)", "ctrl-alt-shift-g"),
     // Panes and workspaces (see 8e).
     (Shortcut::FocusPane(0), "Focus pane 1", "alt-1"),
     (Shortcut::FocusPane(1), "Focus pane 2", "alt-2"),
