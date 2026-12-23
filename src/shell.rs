@@ -871,10 +871,12 @@ fn hand_over_to(settings: &Path, url: &str) -> bool {
     };
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     let asked = cli::ask(window.port, &window.token, "window.url", &json!({ "url": url }));
-    if let Err(message) = asked {
+    if let Err(message) = &asked {
         eprintln!("aiconsole: {message}");
     }
-    true
+
+    // Only a real answer counts: a stale port taken by another program must not end this run.
+    asked.is_ok()
 }
 
 pub fn hand_over(url: &str) -> bool {
@@ -1065,6 +1067,21 @@ mod tests {
         let line = request.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(line.contains("window.url") && line.contains("aiconsole://open"));
         assert!(line.contains("secret"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_stranger_on_a_stale_port_is_not_a_hand_over() {
+        // A port file left by a crash, its port now taken by some other program that
+        // never answers: the start must go on and open its own window.
+        let folder = std::env::temp_dir().join(format!("aic-single-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        cli::write_port_file(&folder, port, "secret", 1).unwrap();
+        std::thread::spawn(move || for stream in listener.incoming() { drop(stream) });
+
+        assert!(!hand_over_to(&folder, "aiconsole://open"));
         let _ = std::fs::remove_dir_all(&folder);
     }
 
