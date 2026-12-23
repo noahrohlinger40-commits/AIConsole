@@ -4,8 +4,9 @@
 // CLI, Cursor's agent and OpenCode have hook systems too: `aiconsole hooks setup` adds
 // hooks to their settings that run `aiconsole agent-hook <agent> <event>`, which turns
 // the agent's news into Claude's shape and passes it to the app, so their panes show
-// Working, Needs you, Done and Error like Claude's. Any other agent (Amp, Antigravity,
-// Kiro and the rest) is seen only through the escape sequences it prints (see 11a).
+// Working, Needs you, Done and Error like Claude's. Factory, Qoder, CodeBuddy, Kiro, Pi,
+// OMP, Hermes and Rovo Dev are in agentkit.rs (see 34). Any other agent (Amp, Grok,
+// Antigravity, Campfire) is seen only through the escape sequences it prints (see 11a).
 //
 // The tmux shim: Claude Code's agent teams open each teammate in a tmux pane. The app
 // links itself into its shim folder as tmux.exe; run as tmux inside a pane started by
@@ -35,9 +36,17 @@ const AGENTS: [(&str, &str); 4] = [
     ("opencode", "opencode"),
 ];
 
+/// Every agent `hooks setup` covers: these four, and the ones in agentkit.rs.
+fn all_agents() -> impl Iterator<Item = (&'static str, &'static str)> {
+    AGENTS.into_iter().chain(crate::agentkit::installable())
+}
+
 /// An agent's hook news in Claude's shape, which read_hook understands. None for news
 /// that changes nothing. `agent_kind` names the agent for the notification command.
 pub fn bridge(agent: &str, event: &str, input: &str) -> Option<Value> {
+    if !AGENTS.iter().any(|(name, _)| *name == agent) {
+        return crate::agentkit::bridge(agent, event, input);
+    }
     let news: Value = serde_json::from_str(input).unwrap_or_default();
     let text = |value: &Value| value.as_str().map(String::from);
 
@@ -104,6 +113,7 @@ pub fn bridge(agent: &str, event: &str, input: &str) -> Option<Value> {
     if let Some(tool) = tool {
         claude["tool_name"] = json!(tool);
     }
+    crate::agentkit::copy_common(&news, &mut claude);
     Some(claude)
 }
 
@@ -167,7 +177,7 @@ fn read_json(file: &Path) -> Result<Value, String> {
 }
 
 /// Take our hooks out of each event's list, add `ours`, and drop lists left empty.
-fn merge_hooks(hooks: &mut Value, ours: &[(&str, Value)]) {
+pub fn merge_hooks(hooks: &mut Value, ours: &[(&str, Value)]) {
     if !hooks.is_object() {
         *hooks = json!({});
     }
@@ -261,6 +271,9 @@ fn opencode_plugin(app: &str) -> String {
 /// Add (or with `add` false, take out) AIConsole's hooks for one agent. Only our own
 /// entries change; the agent's other settings and hooks stay.
 pub fn set_agent_hooks(agent: &str, home: &Path, app: &str, add: bool) -> Result<PathBuf, String> {
+    if let Some(result) = crate::agentkit::set_hooks(agent, home, app, add) {
+        return result;
+    }
     let file = hook_file(agent, home);
     let save = |text: String| {
         let folder = file.parent().unwrap_or(Path::new("."));
@@ -301,7 +314,7 @@ pub fn hooks_command(args: &[String]) -> i32 {
         Some("setup" | "install") => true,
         Some("uninstall" | "remove") => false,
         _ => {
-            let names: Vec<&str> = AGENTS.iter().map(|(name, _)| *name).collect();
+            let names: Vec<&str> = all_agents().map(|(name, _)| name).collect();
             let usage = format!("usage: aiconsole hooks setup|uninstall [{}]", names.join("|"));
             let _ = writeln!(err, "{usage}");
             return 2;
@@ -312,7 +325,7 @@ pub fn hooks_command(args: &[String]) -> i32 {
     let (home, app) = (crate::home_folder(), crate::app_path());
 
     let mut code = 0;
-    for (agent, program) in AGENTS {
+    for (agent, program) in all_agents() {
         if named.is_some_and(|named| named != agent) {
             continue;
         }
@@ -331,9 +344,10 @@ pub fn hooks_command(args: &[String]) -> i32 {
             }
         }
     }
-    if named.is_some_and(|named| AGENTS.iter().all(|(agent, _)| *agent != named)) {
+    if named.is_some_and(|named| all_agents().all(|(agent, _)| agent != named)) {
         let _ = writeln!(err, "aiconsole: no hooks for {}: it only shows its own escape \
-            sequences (OSC 9, 99 and 777)", named.unwrap_or_default());
+            sequences (OSC 9, 99 and 777); `aiconsole surface resume set --agent NAME --session \
+            ID` records its session so a restart can continue it", named.unwrap_or_default());
         code = 1;
     }
     code
@@ -362,11 +376,70 @@ fn claude_teams_text() -> String {
     lines.join("\r\n") + "\r\n"
 }
 
+/// The tmux look-alike variables a wrapper sets, so the agent's teammates open in panes.
+const TMUX_LINES: [&str; 5] = [
+    "if not defined AICONSOLE_CHAT (",
+    "  echo %~n0: run this in an AIConsole pane 1>&2",
+    "  exit /b 1",
+    ")",
+    "set \"AICONSOLE_TMUX=1\"",
+];
+
+/// The wrappers beside claude-teams, as cmux has them: its name, and the program it runs.
+/// codex-teams is Codex (through its own shim, which adds the hooks); the oh-my family is
+/// each tool's own program, found further down PATH (never this shim: omp is both).
+const WRAPPERS: [(&str, &str); 5] = [
+    ("codex-teams", "codex"),
+    ("omo", "opencode"),
+    ("omx", "omx"),
+    ("omc", "omc"),
+    ("omp", "omp"),
+];
+
+/// Codex with its teammates in panes. It calls `codex`, so the shim's hook settings apply.
+fn codex_teams_text() -> String {
+    let mut lines: Vec<String> = ["@echo off".to_string(), "setlocal".to_string()].into();
+    lines.extend(TMUX_LINES.map(String::from));
+    lines.extend([
+        "set \"TMUX=aiconsole,%AICONSOLE_PORT%,0\"".to_string(),
+        "set \"TMUX_PANE=%%%AICONSOLE_CHAT%\"".to_string(),
+        "call codex %*".to_string(),
+        "exit /b %ERRORLEVEL%".to_string(),
+    ]);
+    lines.join("\r\n") + "\r\n"
+}
+
+fn wrapper_text(program: &str) -> String {
+    let mut lines: Vec<String> = ["@echo off".to_string(), "setlocal".to_string()].into();
+    lines.extend(TMUX_LINES.map(String::from));
+    lines.extend([
+        "set \"TMUX=aiconsole,%AICONSOLE_PORT%,0\"".to_string(),
+        "set \"TMUX_PANE=%%%AICONSOLE_CHAT%\"".to_string(),
+        "set \"REAL=\"".to_string(),
+        format!("for /f \"delims=\" %%F in ('where $PATH:{program} 2^>nul') do ("),
+        "  if not defined REAL if /i not \"%%~dpF\"==\"%~dp0\" (".to_string(),
+        "    for %%X in (.exe .cmd .bat .com) do if /i \"%%~xF\"==\"%%X\" set \"REAL=%%F\"".into(),
+        "  )".to_string(),
+        ")".to_string(),
+        "if not defined REAL (".to_string(),
+        format!("  echo %~n0: could not find {program} on PATH 1>&2"),
+        "  exit /b 9009".to_string(),
+        ")".to_string(),
+        "call \"%REAL%\" %*".to_string(),
+        "exit /b %ERRORLEVEL%".to_string(),
+    ]);
+    lines.join("\r\n") + "\r\n"
+}
+
 /// Write claude-teams.cmd, and link the app in as tmux.exe (a hard link costs no space;
 /// a copy when the folder is on another drive). A tmux.exe in use is left as it is.
 pub fn write_agent_shims(folder: &Path, app: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(folder)?;
     std::fs::write(folder.join("claude-teams.cmd"), claude_teams_text())?;
+    for (name, program) in WRAPPERS {
+        let text = if name == "codex-teams" { codex_teams_text() } else { wrapper_text(program) };
+        std::fs::write(folder.join(format!("{name}.cmd")), text)?;
+    }
 
     let tmux = folder.join("tmux.exe");
     let _ = std::fs::remove_file(&tmux);
@@ -977,6 +1050,58 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(outside.status.code(), Some(1));
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_wrappers_run_their_program_with_tmux_variables() {
+        let folder = scratch("wrappers");
+        let (bin, real) = (folder.join("bin"), folder.join("real"));
+        write_agent_shims(&bin, &std::env::current_exe().unwrap()).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+
+        // Each program is a fake further down PATH that says it ran. omp is both a wrapper
+        // here and a program, so the wrapper must find the other one, not itself.
+        let fake = "@echo RAN %~n0 TMUX=%TMUX% PANE=%TMUX_PANE% SHIM=%AICONSOLE_TMUX% ARGS=%*\r\n";
+        for program in ["opencode", "omx", "omc", "omp", "codex"] {
+            std::fs::write(real.join(format!("{program}.cmd")), fake).unwrap();
+        }
+        // codex-teams goes through the codex shim first, as in a pane; stand in for it.
+        std::fs::copy(real.join("codex.cmd"), bin.join("codex.cmd")).unwrap();
+
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs = vec![bin.clone(), real.clone()];
+        dirs.extend(std::env::split_paths(&path));
+        let path = std::env::join_paths(dirs).unwrap();
+
+        let run = |name: &str| {
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", name, "--flag"])
+                .env("PATH", &path)
+                .env("AICONSOLE_CHAT", "6")
+                .env("AICONSOLE_PORT", "4100")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let tmux = "TMUX=aiconsole,4100,0 PANE=%6 SHIM=1 ARGS=--flag";
+        assert_eq!(run("codex-teams"), format!("RAN codex {tmux}"));
+        assert_eq!(run("omo"), format!("RAN opencode {tmux}"));
+        assert_eq!(run("omx"), format!("RAN omx {tmux}"));
+        assert_eq!(run("omc"), format!("RAN omc {tmux}"));
+        assert_eq!(run("omp"), format!("RAN omp {tmux}"));
+
+        // With the program missing it says so, and ends (it must not call itself).
+        std::fs::remove_file(real.join("omx.cmd")).unwrap();
+        let missing = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "omx"])
+            .env("PATH", &path)
+            .env("AICONSOLE_CHAT", "6")
+            .output()
+            .unwrap();
+        assert_eq!(missing.status.code(), Some(9009));
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("could not find omx"));
 
         let _ = std::fs::remove_dir_all(&folder);
     }

@@ -155,11 +155,6 @@ pub const HELP: &[crate::cli::Entry] = &[
         "",
         "for each pane: programs, threads, CPU time and memory",
     ),
-    (
-        "agent",
-        "sleep|wake [--chat N]",
-        "stop an agent to save memory, or start it again",
-    ),
 ];
 
 /// The methods the app answers here, for `capabilities`.
@@ -345,7 +340,8 @@ pub fn build(
         "proc" => Ok(("system.processes", json!({ "chat": named() }))),
         "top" => Ok(("system.top", json!({}))),
 
-        "agent" => {
+        // Only sleep and wake: agent message, inbox and sessions are agentcli.rs's (see 35).
+        "agent" if matches!(first, Some("sleep" | "wake")) => {
             let chat = named().or_else(|| words.get(1).map(|word| json!(word)));
             let chat = chat.or_else(own);
             match sub(["sleep", "wake"]) {
@@ -2131,7 +2127,8 @@ mod tests {
             built("agent sleep", None).unwrap_err(),
             "which chat? use --chat N"
         );
-        assert_eq!(built("agent nap 1", None).unwrap_err(), "say sleep or wake");
+        // Any other word goes on to agentcli.rs, whose usage line names sleep and wake too.
+        assert!(built("agent nap 1", None).unwrap_err().contains("sleep | wake"));
     }
 
     #[test]

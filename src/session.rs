@@ -29,8 +29,9 @@ use serde_json::{Value, json};
 
 use super::{
     AiConsole, CLAUDE, CODEX, Layout, Node, Tool, Workspace, chat_command, folder_name,
-    home_folder, settings_folder, shell_command,
+    home_folder, settings_file, settings_folder, shell_command,
 };
+use crate::agentcli::Binding;
 use crate::shell;
 use crate::ssh::Remote;
 
@@ -133,6 +134,8 @@ pub struct PaneSave {
     pub renamed: Option<String>,
     /// A browser's address.
     pub url: Option<String>,
+    /// What it starts again with after a restart (see 35): resume bindings, as saved.
+    pub resume: Vec<Value>,
 }
 
 /// One pane of the layout: its tabs in order, and which one it shows.
@@ -199,6 +202,9 @@ fn pane_to_json(pane: &PaneSave) -> Value {
     if let Some(url) = &pane.url {
         json["url"] = json!(url);
     }
+    if !pane.resume.is_empty() {
+        json["resume"] = json!(pane.resume);
+    }
     json
 }
 
@@ -231,6 +237,14 @@ fn pane_from_json(json: &Value) -> Option<PaneSave> {
         title: text("title"),
         renamed: text("renamed"),
         url: text("url"),
+        resume: json
+            .get("resume")
+            .and_then(Value::as_array)
+            .map(|list| {
+                let readable = list.iter().filter(|one| Binding::from_json(one).is_some());
+                readable.cloned().collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -549,7 +563,7 @@ fn is_news(last: &mut Option<String>, error: Option<&str>) -> bool {
 
 /// A session id goes into a command line typed in a shell, so only plain ids are kept. It
 /// starts with a letter or digit, so a program never reads it as a flag.
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id.len() <= 100
         && id
@@ -563,7 +577,10 @@ pub fn hook_session(json: &str) -> Option<(Tool, String)> {
     let news: Value = serde_json::from_str(json).ok()?;
     let field = |name: &str| news.get(name).and_then(Value::as_str);
 
-    let (tool, id) = if field("hook_event_name").is_some() {
+    // News the agent-hook bridge passed on names its agent (see 34).
+    let (tool, id) = if let Some(kind) = field("agent_kind") {
+        (crate::agentkit::tool_of(kind)?, field("session_id")?)
+    } else if field("hook_event_name").is_some() {
         (CLAUDE, field("session_id")?)
     } else if field("type").is_some() {
         (CODEX, field("thread-id").or_else(|| field("session_id"))?)
@@ -594,6 +611,9 @@ pub fn resume_words(tool: Tool, mut words: Vec<String>, id: &str) -> Vec<String>
 pub fn resume_line(tool: Tool, id: &str) -> Option<String> {
     if !valid_id(id) {
         return None;
+    }
+    if tool != CLAUDE && tool != CODEX {
+        return crate::agentkit::resume_line(tool, id);
     }
     Some(if tool == CLAUDE {
         format!("{} --resume {id}\r", tool.program)
@@ -878,6 +898,7 @@ impl AiConsole {
                 title: None,
                 renamed: None,
                 url: Some(browser.url()),
+                resume: Vec::new(),
             });
         }
         if let Some(panel) = self.panels.get(id) {
@@ -894,6 +915,7 @@ impl AiConsole {
                 title: None,
                 renamed: None,
                 url: None,
+                resume: Vec::new(),
             });
         }
         let chat = self.chats.iter().find(|chat| chat.id == id)?;
@@ -926,6 +948,7 @@ impl AiConsole {
             title: chat.title.as_ref().map(ToString::to_string),
             renamed: chat.renamed.as_ref().map(ToString::to_string),
             url: None,
+            resume: chat.agent_state.bindings.iter().map(Binding::to_json).collect(),
         })
     }
 
@@ -966,9 +989,7 @@ impl AiConsole {
 
         // The saved agent stays on the pane, so the next save still has it.
         let agent = pane.agent.as_ref().and_then(|(program, id)| {
-            let tool = [CLAUDE, CODEX]
-                .into_iter()
-                .find(|tool| tool.program == program)?;
+            let tool = crate::agentkit::tool_named(program)?;
             valid_id(id).then(|| (tool, id.clone()))
         });
 
@@ -1014,6 +1035,17 @@ impl AiConsole {
 
         chat.shown = true;
         chat.agent = agent;
+
+        // What he told the pane to start with: a binding starts by itself only when approved
+        // for this folder; the rest wait for `surface resume run`.
+        let config = std::fs::read_to_string(settings_file()).unwrap_or_default();
+        let powershell = chat.model.contains("pwsh");
+        for one in pane.resume.iter().filter_map(Binding::from_json) {
+            if resume && one.trusted(&config, &chat.info.folder) {
+                chat.paste_line(&one.line(powershell));
+            }
+            chat.agent_state.bindings.push(one);
+        }
         chat.title = pane.title.clone().map(Into::into);
         chat.renamed = pane.renamed.clone().map(Into::into);
         Some(chat.id)
@@ -1263,6 +1295,7 @@ mod tests {
             title: None,
             renamed: None,
             url: None,
+            resume: Vec::new(),
         }
     }
 
@@ -1277,6 +1310,7 @@ mod tests {
             title: None,
             renamed: None,
             url: None,
+            resume: Vec::new(),
         }
     }
 
@@ -1291,6 +1325,7 @@ mod tests {
             title: None,
             renamed: None,
             url: Some(url.into()),
+            resume: Vec::new(),
         }
     }
 
@@ -1695,7 +1730,8 @@ mod props {
             (prop::option::of(text()), prop::option::of(text()), prop::option::of(text())),
         )
             .prop_map(|(kind, (model, folder, name), agent, scrollback, (title, renamed, url))| {
-                PaneSave { kind, model, folder, name, agent, scrollback, title, renamed, url }
+                let resume = Vec::new();
+                PaneSave { kind, model, folder, name, agent, scrollback, title, renamed, url, resume }
             })
     }
 
