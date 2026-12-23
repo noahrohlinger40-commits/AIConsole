@@ -799,14 +799,9 @@ impl AiConsole {
         let ask = self.set.ask.as_ref()?;
         let (words, yes_label) = match ask {
             Ask::Paste { why, .. } => (format!("Paste anyway? {}.", capital(why)), "Paste (Enter)"),
-            Ask::Trust { file, command, .. } => (
-                format!(
-                    "{} holds commands that start programs, like \"{}\". Trust this file and run it?",
-                    file.display(),
-                    command.name
-                ),
-                "Trust and run (Enter)",
-            ),
+            Ask::Trust { file, command, .. } => {
+                (comforts::trust_words(file, command), "Trust and run (Enter)")
+            }
         };
 
         let yes = crate::button("ask-trust-yes", yes_label).on_click(cx.listener(|console, _, window, cx| {
