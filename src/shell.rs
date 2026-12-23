@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use async_channel::Sender;
-use gpui::{App, Context, Div, Window, WindowHandle, div, prelude::*, rgb};
+use gpui::{App, Context, Div, Window, WindowHandle, prelude::*, rgb};
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_NOREPEAT, MOD_WIN, RegisterHotKey};

@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use gpui::{App, Context, Div, Keystroke, MouseButton, ParentElement, Pixels, Stateful, Styled};
+use gpui::{App, Context, Div, Keystroke, ParentElement, Pixels, Stateful, Styled};
 use gpui::{InteractiveElement, StatefulInteractiveElement, div, px};
 use serde_json::{Value, json};
 
@@ -24,7 +24,7 @@ use crate::cli::number_param;
 use crate::groups::{Line, sidebar_lines};
 use crate::menu::{Act, Item};
 use crate::{
-    AiConsole, AskShape, CLOSE_HOVER, Face, Layout, MAX_CHATS, RING, TEXT, UI, Workspace, ask_card,
+    AiConsole, AskShape, CLOSE_HOVER, Face, Layout, MAX_CHATS, RING, UI, Workspace, ask_card,
     ask_click, button, config, ellipsized, home_folder, mid_turn, note_settings, reorder_target,
     rgb, settings,
 };
