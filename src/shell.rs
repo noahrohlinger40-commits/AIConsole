@@ -1012,18 +1012,14 @@ pub fn separate() -> bool {
     std::env::var(SEPARATE_WORD).is_ok_and(|value| !value.is_empty() && value != "0")
 }
 
-/// The window of a running app to talk to, found only through the port files in `settings`.
-/// The pane's own AICONSOLE_PORT is not looked at, so a test with a settings folder of its
-/// own can never reach the app a person is using.
-fn running_window(settings: &Path) -> Option<cli::Window> {
-    cli::live_windows(settings).into_iter().next()
-}
-
 /// Ask the app that is already running to follow `url` (aiconsole://open just brings its
 /// newest window forward) and say whether one answered. This run was started by the person,
 /// so Windows lets that app take the front.
 fn hand_over_to(settings: &Path, url: &str) -> bool {
-    let Some(window) = running_window(settings) else {
+    // The window is found only through the port files in `settings`. The pane's own
+    // AICONSOLE_PORT is not looked at, so a test with a settings folder of its own can never
+    // reach the app a person is using.
+    let Some(window) = cli::live_windows(settings).into_iter().next() else {
         return false;
     };
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
