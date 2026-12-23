@@ -574,12 +574,13 @@ mod tests {
     use std::time::Duration;
 
     /// A scratch key under HKEY_CURRENT_USER standing in for the whole user hive; it is
-    /// deleted when the test ends. Nothing here touches the real Console key.
+    /// deleted when the test ends. Nothing here touches the real Console key. Each test has
+    /// a key of its own, with no shared parent, so one test ending never deletes another's.
     struct Scratch(Key, String);
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let path = format!(r"Software\AIConsoleTest\{name}-{}", std::process::id());
+            let path = format!(r"Software\AIConsoleTest-{name}-{}", std::process::id());
             let key = windows_registry::CURRENT_USER.create(&path).unwrap();
             Scratch(key, path)
         }
@@ -588,12 +589,6 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = windows_registry::CURRENT_USER.remove_tree(&self.1);
-            // The parent is only ours for the test; remove it when it is empty.
-            let _ = windows_registry::CURRENT_USER.open(r"Software\AIConsoleTest").map(|parent| {
-                if parent.keys().map(|mut keys| keys.next().is_none()).unwrap_or(false) {
-                    let _ = windows_registry::CURRENT_USER.remove_tree(r"Software\AIConsoleTest");
-                }
-            });
         }
     }
 
