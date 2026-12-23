@@ -997,4 +997,33 @@ mod tests {
         }
         assert!(keymap_preset("default").is_empty());
     }
+
+    // Second mutation pass.
+
+    #[test]
+    fn the_text_box_submit_key_reads_both_ways() {
+        let (set, problems) = read(json!({"textBox": {"submit": "enter"}}));
+        assert!(set.box_enter_sends && problems.is_empty());
+        let (set, problems) = read(json!({"textBox": {"submit": "ctrl-enter"}}));
+        assert!(!set.box_enter_sends && problems.is_empty());
+        let (set, problems) = read(json!({"textBox": {"submit": "shift-enter"}}));
+        assert!(set.box_enter_sends, "a wrong word keeps the default");
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn the_integration_files_sit_in_the_settings_folder() {
+        let path = integration_path();
+        assert!(path.starts_with(crate::settings_folder()), "{path:?}");
+        assert!(path.extension().is_some(), "{path:?}");
+    }
+
+    #[test]
+    fn the_first_port_may_be_zero_or_a_high_number_and_nothing_between() {
+        for (base, kept) in [(0, true), (1024, true), (65000, true), (1023, false), (65001, false)] {
+            let (set, problems) = read(json!({"ports": {"base": base}}));
+            assert_eq!(set.port_base == base as u16 && problems.is_empty(), kept, "{base}");
+            assert_eq!(problems.is_empty(), kept, "{base}");
+        }
+    }
 }

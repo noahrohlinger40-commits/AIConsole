@@ -890,4 +890,56 @@ mod tests {
         assert!(!links.join("aiconsole.old.exe").exists());
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    // Second mutation pass: which asset is the exe and which is its hash.
+
+    fn release_with(names: &[&str]) -> String {
+        let assets: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"name": n, "browser_download_url": format!("http://x/{n}")}))
+            .collect();
+        json!({"tag_name": "v1", "html_url": "http://x/p", "assets": assets}).to_string()
+    }
+
+    #[test]
+    fn the_exe_is_the_aiconsole_exe_and_nothing_else() {
+        let text = release_with(&[
+            "notes-aiconsole.txt",
+            "other.exe",
+            "aiconsole.old.exe",
+            "aiconsole.exe.sha256",
+            "AIConsole.EXE",
+        ]);
+        let found = release_found(&text).unwrap();
+        assert_eq!(found.exe_url, "http://x/AIConsole.EXE");
+    }
+
+    #[test]
+    fn a_release_with_no_aiconsole_exe_is_not_offered() {
+        for names in [
+            vec!["other.exe"],
+            vec!["aiconsole.old.exe"],
+            vec!["aiconsole.zip", "aiconsole.exe.sha256"],
+            vec![],
+        ] {
+            assert!(release_found(&release_with(&names)).is_none(), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn the_hash_file_is_the_aiconsole_sha256_and_is_optional() {
+        let text = release_with(&["other.exe.sha256", "aiconsole.sha256", "aiconsole.exe", "aiconsole.exe.sha256"]);
+        let found = release_found(&text).unwrap();
+        assert_eq!(found.sha_url.as_deref(), Some("http://x/aiconsole.exe.sha256"));
+
+        let none = release_found(&release_with(&["aiconsole.exe", "other.exe.sha256"])).unwrap();
+        assert_eq!(none.sha_url, None);
+    }
+
+    #[test]
+    fn only_a_server_on_this_pc_can_replace_the_release_address() {
+        assert_eq!(base_for(Some("http://127.0.0.1:9/")), "http://127.0.0.1:9");
+        assert_eq!(base_for(Some("http://example.com")), BASE);
+        assert_eq!(base_for(None), BASE);
+    }
 }
