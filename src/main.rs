@@ -53,11 +53,11 @@
 //   33. More commands for the command line and the socket (cmds.rs)
 //   34. More agents: hooks and resume (agentkit.rs)
 //   35. Agent commands: messages, sessions, fork, handoff, resume bindings (agentcli.rs)
+//   36. The right sidebar: files, find, sessions, feed, tasks, vault, todo, inbox (dock.rs)
+//   37. Drawing the right sidebar (dockview.rs)
 //   40. Canvas layout, overview and tidy (freeform.rs)
 //   41. Layout templates (layouts.rs)
 //   42. Custom sidebars (customside.rs)
-//   36. The right sidebar: files, find, sessions, feed, tasks, vault, todo, inbox (dock.rs)
-//   37. Drawing the right sidebar (dockview.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
