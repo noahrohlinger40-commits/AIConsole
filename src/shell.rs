@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::time::Duration;
 
 use async_channel::Sender;
 use gpui::{App, Context, Div, Window, WindowHandle, div, prelude::*, rgb};
@@ -1200,28 +1199,7 @@ pub fn release_of(text: &str) -> Option<(String, String)> {
 /// One request to GitHub. A person starts it, or the window does a few seconds after it
 /// opens (see watch_updates).
 pub fn latest_release() -> Result<(String, String), String> {
-    // Windows' own TLS (schannel): it is the one provider this build has.
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
-        .build();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(8)))
-        .tls_config(tls)
-        .build()
-        .into();
-    let mut answer = agent
-        .get(LATEST)
-        .header("User-Agent", "AIConsole")
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|err| match err {
-            ureq::Error::StatusCode(404) => "no release is published yet".to_string(),
-            other => other.to_string(),
-        })?;
-    let text = answer
-        .body_mut()
-        .read_to_string()
-        .map_err(|err| err.to_string())?;
+    let text = crate::updater::get_text(LATEST)?;
     release_of(&text).ok_or_else(|| "GitHub's answer had no release".to_string())
 }
 
@@ -1317,7 +1295,9 @@ mod tests {
         let (folder, request) = fake_app("hand");
         assert!(hand_over_to(&folder, "aiconsole://open"));
 
-        let line = request.recv_timeout(Duration::from_secs(5)).unwrap();
+        let line = request
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         assert!(line.contains("window.url") && line.contains("aiconsole://open"));
         assert!(line.contains("secret"));
         let _ = std::fs::remove_dir_all(&folder);

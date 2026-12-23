@@ -160,7 +160,7 @@ fn agent(seconds: u64) -> ureq::Agent {
         .into()
 }
 
-fn get_text(url: &str) -> Result<String, String> {
+pub(crate) fn get_text(url: &str) -> Result<String, String> {
     let mut answer = agent(10)
         .get(url)
         .header("User-Agent", "AIConsole")
