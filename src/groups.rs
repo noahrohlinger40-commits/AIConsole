@@ -126,6 +126,14 @@ pub fn sidebar_lines(
 }
 
 impl AiConsole {
+    /// What the sidebar's layout needs: each workspace's group, and each group's id and whether
+    /// it is folded.
+    pub fn group_inputs(&self) -> (Vec<Option<u64>>, Vec<(u64, bool)>) {
+        let members = self.workspaces.iter().map(|w| w.group).collect();
+        let groups = self.groups.iter().map(|g| (g.id, g.collapsed)).collect();
+        (members, groups)
+    }
+
     fn group(&self, id: u64) -> Option<&Group> {
         self.groups.iter().find(|group| group.id == id)
     }
@@ -142,7 +150,7 @@ impl AiConsole {
     /// enough to run on every draw, which is what keeps the rule true after a pin, a drag or
     /// a restore.
     pub fn tidy_groups(&mut self) {
-        let members: Vec<Option<u64>> = self.workspaces.iter().map(|w| w.group).collect();
+        let (members, _) = self.group_inputs();
         let order = arranged(&members, &self.pinned_flags());
         if order.iter().enumerate().all(|(place, &at)| place == at) {
             return;
@@ -164,14 +172,12 @@ impl AiConsole {
         for saved in &session.groups {
             let id = self.next_id;
             self.next_id += 1;
-            let (name, collapsed) = (saved.name.clone().into(), saved.collapsed);
-            let (pinned, color) = (saved.pinned, saved.color);
             self.groups.push(Group {
                 id,
-                name,
-                collapsed,
-                pinned,
-                color,
+                name: saved.name.clone().into(),
+                collapsed: saved.collapsed,
+                pinned: saved.pinned,
+                color: saved.color,
             });
         }
         if self.workspaces.len() != session.workspaces.len() {
@@ -217,7 +223,7 @@ impl AiConsole {
             return;
         };
 
-        let members: Vec<Option<u64>> = self.workspaces.iter().map(|w| w.group).collect();
+        let (members, _) = self.group_inputs();
         let place = join_place(&members, from, group);
 
         let shown = self.workspaces[self.active].id;
@@ -305,8 +311,7 @@ impl AiConsole {
 
     /// The sidebar's rows between the buttons and the end: workspaces with group headers.
     pub fn sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<Div> {
-        let members: Vec<Option<u64>> = self.workspaces.iter().map(|w| w.group).collect();
-        let groups: Vec<(u64, bool)> = self.groups.iter().map(|g| (g.id, g.collapsed)).collect();
+        let (members, groups) = self.group_inputs();
 
         // Each line sits in a thin frame that lights up while the keys are on it (see 29).
         sidebar_lines(&members, &groups, Some(self.active))

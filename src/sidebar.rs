@@ -401,8 +401,7 @@ pub fn nav_step(marks: &[Mark], at: Option<Mark>, by: isize) -> Option<Mark> {
 impl AiConsole {
     /// Every line the keys can stand on, in the order the sidebar shows them.
     pub fn sidebar_marks(&self) -> Vec<Mark> {
-        let members: Vec<Option<u64>> = self.workspaces.iter().map(|w| w.group).collect();
-        let groups: Vec<(u64, bool)> = self.groups.iter().map(|g| (g.id, g.collapsed)).collect();
+        let (members, groups) = self.group_inputs();
 
         let lines = sidebar_lines(&members, &groups, Some(self.active));
         lines
