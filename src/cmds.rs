@@ -2564,8 +2564,11 @@ mod tests {
         for (name, usage, what) in crate::cli::every_command() {
             let text = crate::cli::command_help(name).unwrap();
             assert!(text.starts_with(&format!("aiconsole {name}")), "{name}");
-            assert!(text.contains(what), "{name}");
-            assert!(text.contains(usage), "{name}");
+
+            // Long lines wrap, so compare the words, not where the lines break.
+            let squeezed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(squeezed(&text).contains(&squeezed(what)), "{name}");
+            assert!(squeezed(&text).contains(&squeezed(usage)), "{name}");
             assert!(text.contains("--window"), "{name}");
         }
         assert!(crate::cli::command_help("nope").is_none());

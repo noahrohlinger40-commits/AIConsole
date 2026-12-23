@@ -945,23 +945,48 @@ pub(crate) fn every_command() -> impl Iterator<Item = &'static Entry> {
 pub fn command_help(name: &str) -> Option<String> {
     let (name, usage, what) = every_command().find(|(known, ..)| *known == name)?;
     let line = if usage.is_empty() { name.to_string() } else { format!("{name} {usage}") };
-    Some(format!("aiconsole {line}\n  {what}\n\n{}", options_text()))
+    let (line, what) = (wrapped(&format!("aiconsole {line}"), 4), wrapped(&format!("  {what}"), 2));
+    Some(format!("{line}\n{what}\n\n{}", options_text()))
+}
+
+/// The widest a line of help gets, so it fits a normal pane.
+const HELP_COLUMNS: usize = 80;
+
+/// `text` cut on its spaces to fit HELP_COLUMNS, each further line indented by `hang`.
+fn wrapped(text: &str, hang: usize) -> String {
+    let (mut out, mut column) = (String::new(), 0);
+    for (at, word) in text.split(' ').enumerate() {
+        let width = word.chars().count();
+        if at > 0 && !word.is_empty() && column + 1 + width > HELP_COLUMNS {
+            out.push('\n');
+            out.push_str(&" ".repeat(hang));
+            column = hang;
+        } else if at > 0 {
+            out.push(' ');
+            column += 1;
+        }
+        out.push_str(word);
+        column += width;
+    }
+    out
 }
 
 /// The options every command takes.
 fn options_text() -> String {
-    [
+    let lines = [
         "Options for any command:",
         "  --json               print the raw JSON result",
         "  --chat N             the pane to act on (also --surface, --panel; N may be surface:N)",
         "  --workspace N        the workspace to act on",
         "  --window N           the window to ask (see list-windows)",
-        "  --socket PORT        talk to this port directly (the token comes from AICONSOLE_TOKEN",
-        "                       or the window's port file)",
+        concat!(
+            "  --socket PORT        talk to this port directly (the token comes from ",
+            "AICONSOLE_TOKEN or the window's port file)"
+        ),
         "  --id-format F        accepted for cmux scripts; ids are always plain numbers",
         "A pane's own number and workspace are the default inside a pane.",
-    ]
-    .join("\n")
+    ];
+    lines.map(|line| wrapped(line, 23)).join("\n")
 }
 
 /// Flags that stand alone; every other `--name` takes the next word as its value.
@@ -976,9 +1001,9 @@ pub fn help_text() -> String {
         String::new(),
     ];
     for (name, usage, what) in every_command() {
-        lines.push(format!("  {:<24} {what}", name));
+        lines.push(wrapped(&format!("  {name:<24} {what}"), 27));
         if !usage.is_empty() {
-            lines.push(format!("      {name} {usage}"));
+            lines.push(wrapped(&format!("      {name} {usage}"), 8));
         }
     }
     lines.push(String::new());
@@ -2747,6 +2772,16 @@ mod tests {
         assert!(said.starts_with("no folder "), "{said}");
         let there = std::env::temp_dir();
         assert!(build(&format!("new --folder {}", there.display())).is_ok());
+    }
+
+    #[test]
+    fn help_fits_a_pane_of_80_columns() {
+        let widest = |text: &str| text.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+        assert!(widest(&help_text()) <= 80, "{}", widest(&help_text()));
+        for (name, ..) in every_command() {
+            let help = command_help(name).unwrap();
+            assert!(widest(&help) <= 80, "{name}: {}", widest(&help));
+        }
     }
 
     #[test]
