@@ -469,6 +469,7 @@ pub struct Loaded {
     pub keys: Keymap,
     pub commands: Vec<Command>,
     pub theme: Theme,
+    pub panes: crate::panes::PaneSettings,
     pub problems: Vec<String>,
 }
 
@@ -503,6 +504,7 @@ impl Loaded {
         let mut problems = Vec::new();
         loaded.keys = parse_keys(&all, &keys, &mut problems);
         loaded.theme = parse_theme(&all, &mut problems);
+        loaded.panes = crate::panes::parse(&all, &mut problems);
         loaded.problems.extend(problems);
         loaded
     }
@@ -514,6 +516,7 @@ static LIVE: RwLock<Loaded> = RwLock::new(Loaded {
     keys: Keymap { bound: Vec::new(), freed: Vec::new() },
     commands: Vec::new(),
     theme: Theme { colors: Vec::new() },
+    panes: crate::panes::PaneSettings::DEFAULT,
     problems: Vec::new(),
 });
 
@@ -524,6 +527,11 @@ pub fn reload() -> Vec<String> {
     let problems = loaded.problems.clone();
     *LIVE.write().unwrap() = loaded;
     problems
+}
+
+/// The pane and tab settings in use (see panes.rs).
+pub fn panes() -> crate::panes::PaneSettings {
+    LIVE.read().unwrap().panes
 }
 
 /// Whether the settings file's theme is the light one.

@@ -58,6 +58,7 @@ mod groups;
 mod links;
 mod menu;
 mod palette;
+mod panes;
 mod session;
 mod settings;
 mod shell;
@@ -1266,6 +1267,10 @@ enum Shortcut {
     Color,
     Describe,
     Lane,
+    /// Close every tab of the focused pane but the shown one; bring back the tab closed last
+    /// (see 8f).
+    CloseOtherTabs,
+    ReopenTab,
     /// Custom command number n from the settings file (see 21).
     Custom(usize),
     /// Open aiconsole.json in an editor.
@@ -1369,6 +1374,8 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::Color, "Next workspace color", "ctrl-alt-shift-c"),
     (Shortcut::Describe, "Edit workspace description", "ctrl-alt-shift-r"),
     (Shortcut::Lane, "Next workspace status lane", "ctrl-alt-shift-m"),
+    (Shortcut::CloseOtherTabs, "Close other tabs", "ctrl-alt-w"),
+    (Shortcut::ReopenTab, "Reopen closed tab", "ctrl-alt-shift-z"),
 ];
 
 /// The app's shortcut for a key, if it is one: the settings file's keys first (see 21), then
@@ -1469,6 +1476,8 @@ fn default_shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-alt-shift-c" => Shortcut::Color,
         "ctrl-alt-shift-r" => Shortcut::Describe,
         "ctrl-alt-shift-m" => Shortcut::Lane,
+        "ctrl-alt-w" => Shortcut::CloseOtherTabs,
+        "ctrl-alt-shift-z" => Shortcut::ReopenTab,
         "ctrl-alt-n" => Shortcut::NewWindow,
         "f11" => Shortcut::FullScreen,
         "ctrl-shift-q" => Shortcut::Quit,
@@ -1990,6 +1999,13 @@ impl LiveChat {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |console, event: &MouseDownEvent, window, cx| {
+                    // With focusOnFirstClick off, the click that gives a pane the keys goes
+                    // no further: no pick starts and the program hears nothing.
+                    if console.focused != Some(id) && !settings::panes().focus_on_first_click {
+                        console.focused = Some(id);
+                        cx.notify();
+                        return;
+                    }
                     let cell_w = cell_advance(window);
                     if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
                         // Ctrl+click opens a link in the browser pane and starts no pick.
@@ -2178,9 +2194,6 @@ const GAP: f32 = 8.;
 const BOX_PAD: f32 = 8.;
 const HEADER: f32 = 28.;
 
-/// The veil over a pane that doesn't have the keys: the background's own color, part clear.
-const DIM: gpui::Rgba = gpui::Rgba { r: 0.05, g: 0.07, b: 0.09, a: 0.4 };
-
 /// What one sign on a box's top line takes, with its padding.
 const SIGN_WIDTH: f32 = 18.;
 
@@ -2249,6 +2262,15 @@ impl Dir {
     fn forward(self) -> bool {
         matches!(self, Dir::Right | Dir::Down)
     }
+
+    fn opposite(self) -> Dir {
+        match self {
+            Dir::Left => Dir::Right,
+            Dir::Right => Dir::Left,
+            Dir::Up => Dir::Down,
+            Dir::Down => Dir::Up,
+        }
+    }
 }
 
 /// Panes split by hand. A split holds two parts, side by side (`across`) or one over the
@@ -2310,14 +2332,16 @@ impl Node {
     }
 
     /// Move the divider nearest to `pane` that runs the right way one step toward `dir`,
-    /// like Windows Terminal. Says whether there was one.
-    fn resize(&mut self, pane: u64, dir: Dir) -> bool {
+    /// like Windows Terminal. A step is `step_px` pixels of the split's `room`, or a twentieth
+    /// of it when none is given. Says whether there was one.
+    fn resize(&mut self, pane: u64, dir: Dir, step_px: Option<f32>, room: Rect) -> bool {
         let Node::Split { across, share, first, second } = self else {
             return false;
         };
 
         // A deeper divider is nearer, so it goes first.
-        if first.resize(pane, dir) || second.resize(pane, dir) {
+        let (one, two) = halves(room, *across, *share);
+        if first.resize(pane, dir, step_px, one) || second.resize(pane, dir, step_px, two) {
             return true;
         }
 
@@ -2326,7 +2350,9 @@ impl Node {
             return false;
         }
 
-        let step = if dir.forward() { SHARE_STEP } else { -SHARE_STEP };
+        let extent = if *across { room.w } else { room.h } - GAP;
+        let step = panes::resize_share(step_px, extent, SHARE_STEP);
+        let step = if dir.forward() { step } else { -step };
         *share = (*share + step).clamp(MIN_SHARE, 1. - MIN_SHARE);
         true
     }
@@ -2469,6 +2495,32 @@ fn neighbor(places: &[(u64, Rect)], from: u64, dir: Dir) -> Option<u64> {
     candidates.min_by(nearest).map(|(id, _, _)| id)
 }
 
+/// Like `neighbor`, but the pane `came_from` wins when it is lined up with `from` that way:
+/// going left and then right comes back to where it started, not to a nearer pane.
+fn neighbor_back(
+    places: &[(u64, Rect)],
+    from: u64,
+    dir: Dir,
+    came_from: Option<u64>,
+) -> Option<u64> {
+    let found = neighbor(places, from, dir)?;
+    let (_, here) = places.iter().find(|(id, _)| *id == from)?;
+    let back = came_from.and_then(|id| places.iter().find(|(other, _)| *other == id));
+
+    let lined_up = |place: &Rect| match dir {
+        Dir::Left => place.x + place.w <= here.x,
+        Dir::Right => place.x >= here.x + here.w,
+        Dir::Up => place.y + place.h <= here.y,
+        Dir::Down => place.y >= here.y + here.h,
+    } && if dir.across() {
+        here.y < place.y + place.h && place.y < here.y + here.h
+    } else {
+        here.x < place.x + place.w && place.x < here.x + here.w
+    };
+
+    Some(back.filter(|(_, place)| lined_up(place)).map_or(found, |(id, _)| *id))
+}
+
 // 8c. Workspaces
 
 /// How a workspace places its panes (see the rule at the top of 8).
@@ -2604,15 +2656,19 @@ impl Workspace {
             return;
         };
         node.split_at(target, pane, across, before);
+        if settings::panes().equalize_on_create {
+            node.equalize();
+        }
         self.layout = Layout::Splits(node);
         self.zoomed = None;
     }
 
-    /// Move a divider of `pane` toward `dir`. A grid only turns into splits when a divider
-    /// really moved, so a key that does nothing leaves the grid tiling.
-    fn resize(&mut self, pane: u64, dir: Dir) {
+    /// Move a divider of `pane` toward `dir`, by `step_px` pixels of an `area` that size. A
+    /// grid only turns into splits when a divider really moved, so a key that does nothing
+    /// leaves the grid tiling.
+    fn resize(&mut self, pane: u64, dir: Dir, step_px: Option<f32>, area: (f32, f32)) {
         if let Some(mut node) = self.as_splits()
-            && node.resize(pane, dir)
+            && node.resize(pane, dir, step_px, room(area.0, area.1))
         {
             self.layout = Layout::Splits(node);
             self.zoomed = None;
@@ -2651,6 +2707,11 @@ impl Workspace {
 
 /// Bring workspace `to` on screen. The one left remembers which pane had the keys, and the
 /// one shown gives its own back (or its first pane). A number past the end does nothing.
+/// Ctrl+Alt+1 to 8 pick that workspace (0 to 7), and Ctrl+Alt+9 (8) the last, as in cmux.
+fn workspace_slot(index: usize, count: usize) -> usize {
+    if index == 8 { count.saturating_sub(1) } else { index }
+}
+
 fn switch_workspace(
     workspaces: &mut [Workspace],
     active: &mut usize,
@@ -3213,6 +3274,10 @@ struct AiConsole {
     describing: Option<(u64, String)>,
     /// The panes that had the keys, for Back and Forward (see 8e).
     trail: Trail,
+    /// The last Alt+arrow: the pane it left, the pane it reached, and the way it went.
+    came: Option<(u64, u64, Dir)>,
+    /// Tabs closed lately, newest last, with the workspace each was in (see 19).
+    closed_tabs: Vec<(u64, session::PaneSave)>,
     /// Workspaces closed lately, newest last, for Reopen (see 19).
     closed: Vec<session::WorkspaceSave>,
     /// The panes area's size at the last draw, for placing a new pane and moving focus.
@@ -3220,8 +3285,9 @@ struct AiConsole {
     /// Where the panes area starts in the window, for dragging a divider.
     panes_at: Rc<Cell<Point<Pixels>>>,
 
-    /// Each tab strip's scroll position, by its first tab (see pane_title).
-    tab_scrolls: std::cell::RefCell<std::collections::HashMap<u64, gpui::ScrollHandle>>,
+    /// Each tab strip's scroll position, by its first tab, with the tab and the pane width
+    /// it was last scrolled into view for (see pane_title).
+    tab_scrolls: std::cell::RefCell<std::collections::HashMap<u64, TabScroll>>,
     /// The divider being dragged.
     dragging: Option<Divider>,
     /// The setup box's chat, while it is open.
@@ -3291,6 +3357,8 @@ impl AiConsole {
             renaming: None,
             describing: None,
             trail: Trail::default(),
+            came: None,
+            closed_tabs: Vec::new(),
             closed: Vec::new(),
             area: (0., 0.),
             panes_at: Rc::default(),
@@ -3712,7 +3780,7 @@ impl AiConsole {
     fn close_workspace(&mut self, index: usize, cx: &mut Context<Self>) {
         self.remember_closed(index);
         for pane in self.workspaces[index].chats() {
-            self.close_chat(pane, cx);
+            self.end_chat(pane, cx);
         }
         self.workspaces.remove(index);
 
@@ -3735,9 +3803,13 @@ impl AiConsole {
             return;
         };
 
-        if let Some(next) = neighbor(&workspace.places(w, h), from, dir) {
+        // Going back the way it came returns to the pane it left (see neighbor_back).
+        let came_from = self.came.filter(|&(_, to, went)| to == from && went.opposite() == dir);
+        let places = workspace.places(w, h);
+        if let Some(next) = neighbor_back(&places, from, dir, came_from.map(|(prev, _, _)| prev)) {
             workspace.zoomed = None;
             self.focused = Some(next);
+            self.came = Some((from, next, dir));
         }
     }
 
@@ -3823,7 +3895,8 @@ impl AiConsole {
             Shortcut::Focus(dir) => self.move_focus(dir),
             Shortcut::Resize(dir) => {
                 if let Some(pane) = self.focused {
-                    self.workspaces[self.active].resize(pane, dir);
+                    let step = settings::panes().resize_step_px;
+                    self.workspaces[self.active].resize(pane, dir, step, self.area);
                 }
             }
             Shortcut::Zoom => self.toggle_zoom(),
@@ -3834,7 +3907,7 @@ impl AiConsole {
             }
             Shortcut::NextWorkspace => self.switch_to((self.active + 1) % count),
             Shortcut::PreviousWorkspace => self.switch_to((self.active + count - 1) % count),
-            Shortcut::Workspace(index) => self.switch_to(index),
+            Shortcut::Workspace(index) => self.switch_to(workspace_slot(index, count)),
             Shortcut::Rename => self.start_rename(self.active),
             Shortcut::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Shortcut::JumpToUnread => {
@@ -3911,6 +3984,8 @@ impl AiConsole {
                 let look = &mut self.workspaces[self.active].look;
                 look.lane = Lane::after(look.lane);
             }
+            Shortcut::CloseOtherTabs => self.close_other_tabs(cx),
+            Shortcut::ReopenTab => self.reopen_tab(cx),
             Shortcut::Custom(index) => self.run_custom(index, cx),
             Shortcut::OpenSettings => self.open_settings_file(),
             Shortcut::NewWindow => self.new_window(cx),
@@ -4105,6 +4180,12 @@ impl AiConsole {
     /// the last pane left on screen. Closing the setup box checks the tools again, so a new
     /// sign-in shows without a restart.
     fn close_chat(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.remember_tab(id);
+        self.end_chat(id, cx);
+    }
+
+    /// End a chat without keeping it for Reopen: its whole workspace is going.
+    fn end_chat(&mut self, id: u64, cx: &mut Context<Self>) {
         self.chats.retain(|chat| chat.id != id);
         let mut shown = None;
         self.web.close(id);
@@ -4606,7 +4687,12 @@ impl AiConsole {
     /// Clicking the box sends the keys there.
     fn chat_box(&self, chat: &LiveChat, place: Rect, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = chat.id;
-        let border = if self.focused == Some(id) { 0x388bfd } else { 0x30363d };
+        let look = settings::panes();
+        let border = if self.focused == Some(id) {
+            look.active_border.unwrap_or(0x388bfd)
+        } else {
+            look.border.unwrap_or(0x30363d)
+        };
         // An unread notice puts a thicker, brighter ring on the box.
         let (border, ring) = if chat.unread > 0 { (RING, true) } else { (border, false) };
         // trigger-flash lights the box for a moment.
@@ -4615,6 +4701,7 @@ impl AiConsole {
 
         // The panes he is not typing in are dimmed, while there is more than one.
         let dim = self.focused != Some(id) && self.workspaces[self.active].panes().len() > 1;
+        let dim = dim && look.unfocused_opacity < 1.;
 
         // Each sign acts on this pane, so the keys go to it first.
         let split = |sign, across| {
@@ -4659,7 +4746,8 @@ impl AiConsole {
         }
         let signs = self.alert_signs(chat, cx);
         let room = place.w - 2. * BOX_PAD - 2. - SIGN_WIDTH * (5 + signs.len()) as f32;
-        let title = self.pane_title(id, ellipsized(&words, px(room.max(0.)), MONO, cx), cx);
+        let words = ellipsized(&words, px(room.max(0.)), MONO, cx);
+        let title = self.pane_title(id, place.w, words, cx);
 
         let header = div()
             .h(px(HEADER))
@@ -4694,7 +4782,11 @@ impl AiConsole {
             .overflow_hidden()
             .child(header)
             .child(chat.screen_view(cx))
-            .children(dim.then(|| div().absolute().top_0().left_0().size_full().bg(DIM)))
+            .children(dim.then(|| {
+                // The background's own color, part clear, so a light theme fades to white.
+                let veil = gpui::Hsla::from(rgb(BACKGROUND)).opacity(1. - look.unfocused_opacity);
+                div().absolute().top_0().left_0().size_full().bg(veil)
+            }))
             .children(self.find_bar(chat, cx))
             .children(termextras::copy_bar(chat, place.w, cx))
             .children(sleep::badge(chat))
@@ -5075,6 +5167,16 @@ enum Place {
     Edge(Dir),
 }
 
+/// A tab strip's scroll position, the tab and pane width it last brought into view, and
+/// whether the wheel moved it since.
+#[derive(Default)]
+struct TabScroll {
+    handle: gpui::ScrollHandle,
+    shown: u64,
+    width: i32,
+    wheeled: bool,
+}
+
 /// A tab being dragged. It is also what follows the mouse: a box with the tab's name.
 #[derive(Clone)]
 struct DraggedTab {
@@ -5223,18 +5325,44 @@ impl AiConsole {
 
     /// The left part of the top line of the pane showing `id`: its tabs when it has more
     /// than one, else its name and model (`words`), which act as its only tab.
-    fn pane_title(&self, id: u64, words: String, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn pane_title(
+        &self,
+        id: u64,
+        width: f32,
+        words: String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let tabs = self.workspaces[self.active].tabs_of(id);
-        if tabs.len() < 2 {
+        let bar = settings::panes().tab_bar;
+        let strip = match bar {
+            panes::TabBar::Auto => tabs.len() > 1,
+            panes::TabBar::Always => true,
+            panes::TabBar::Hidden => false,
+        };
+        if !strip {
             let name = self.name_field(id, words);
             return self.tab_handle(id, name, cx).flex_1().min_w(px(0.));
         }
 
-        // A strip too narrow for its tabs scrolls, and keeps the shown tab in view.
-        let scroll = self.tab_scrolls.borrow_mut().entry(tabs[0]).or_default().clone();
-        if let Some(shown) = tabs.iter().position(|&tab| tab == id) {
-            scroll.scroll_to_item(shown);
+        // A strip too narrow for its tabs scrolls, and keeps the shown tab in view, until the
+        // wheel moves it: then it stays where the wheel left it, until another tab is shown
+        // or the pane's width changes.
+        let first = tabs[0];
+        let mut scrolls = self.tab_scrolls.borrow_mut();
+        let strip = scrolls.entry(first).or_default();
+        if strip.shown != id || strip.width != width as i32 {
+            (strip.shown, strip.width, strip.wheeled) = (id, width as i32, false);
         }
+        if let Some(shown) = tabs.iter().position(|&tab| tab == id).filter(|_| !strip.wheeled) {
+            strip.handle.scroll_to_item(shown);
+        }
+        let scroll = strip.handle.clone();
+        drop(scrolls);
+        let wheel = cx.listener(move |console, _: &ScrollWheelEvent, _, _| {
+            if let Some(strip) = console.tab_scrolls.borrow_mut().get_mut(&first) {
+                strip.wheeled = true;
+            }
+        });
         let tabs = tabs.iter().map(|&tab| self.tab(tab, tab == id, cx));
 
         div()
@@ -5246,6 +5374,7 @@ impl AiConsole {
             .gap_1()
             .overflow_x_scroll()
             .track_scroll(&scroll)
+            .on_scroll_wheel(wheel)
             .children(tabs)
     }
 
@@ -5256,14 +5385,16 @@ impl AiConsole {
         let dot = (unread > 0 && !shown)
             .then(|| div().flex_none().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(RING)));
 
-        let close = icon(("close-tab", id as usize), "×", CLOSE_HOVER).on_click(cx.listener(
-            move |console, _, window, cx| {
-                console.ask_to_close(id, cx);
-                window.focus(&console.focus);
-                cx.stop_propagation();
-                cx.notify();
-            },
-        ));
+        let close = (!settings::panes().hide_tab_close).then(|| {
+            icon(("close-tab", id as usize), "×", CLOSE_HOVER).on_click(cx.listener(
+                move |console, _, window, cx| {
+                    console.ask_to_close(id, cx);
+                    window.focus(&console.focus);
+                    cx.stop_propagation();
+                    cx.notify();
+                },
+            ))
+        });
 
         let (background, color) = if shown { (0x30363d, TEXT) } else { (0x161b22, 0x8b949e) };
         let look = div()
@@ -5276,7 +5407,7 @@ impl AiConsole {
             .text_color(rgb(color))
             .children(dot)
             .child(self.name_field(id, ellipsized(&self.tab_label(id), TAB_NAME_WIDTH, MONO, cx)))
-            .child(close);
+            .children(close);
 
         self.tab_handle(id, look, cx).flex_none()
     }
@@ -6680,7 +6811,8 @@ impl AiConsole {
     /// app (cmux's app.warnBeforeClosingAgentSession). Any other closes at once.
     fn ask_to_close(&mut self, id: u64, cx: &mut Context<Self>) {
         let busy = self.chats.iter().any(|chat| chat.id == id && mid_turn(chat.status));
-        if busy && note_settings().warn_close {
+        let asks = (busy && note_settings().warn_close) || settings::panes().warn_close_tab;
+        if asks {
             self.focus_chat(id);
             self.alerts.closing = Some(id);
             return;
@@ -6729,7 +6861,13 @@ impl AiConsole {
             },
         ));
 
-        let question = format!("{} is still working. Close it anyway?", name.unwrap_or_default());
+        let name = name.unwrap_or_default();
+        let busy = self.chats.iter().any(|chat| chat.id == id && mid_turn(chat.status));
+        let question = if busy {
+            format!("{name} is still working. Close it anyway?")
+        } else {
+            format!("Close {name}?")
+        };
         let card = div()
             .flex()
             .flex_col()
@@ -7166,8 +7304,13 @@ fn open_numbered_window(cx: &mut App, number: u32, restore: bool) {
 
     let opened = cx.open_window(options, |window, cx| {
         let console = cx.new(|cx| AiConsole::new(number, window, cx));
-        if let Some(saved) = saved {
-            console.update(cx, |console, cx| console.restore_session(saved, cx));
+        // With no saved session the window opens one terminal, as cmux does, not an empty
+        // window.
+        match saved {
+            Some(saved) => console.update(cx, |console, cx| console.restore_session(saved, cx)),
+            None => console.update(cx, |console, cx| {
+                console.open_terminal(None, cx);
+            }),
         }
         if first && let Some(url) = shell::take_start_url() {
             let _ = console.update(cx, |console, cx| console.open_link(&url, cx));
@@ -8505,6 +8648,8 @@ mod tests {
         assert_eq!(cells_in(488., 288., 10.), (47, 13));
     }
 
+    const TEST_AREA: (f32, f32) = (1000., 600.);
+
     /// Pane 1 on the left half, 2 over 3 on the right half, split by hand.
     fn one_beside_two() -> Workspace {
         let mut workspace = Workspace::new(0, PathBuf::new());
@@ -8576,35 +8721,79 @@ mod tests {
     }
 
     #[test]
+    fn focus_goes_back_the_way_it_came() {
+        let places = one_beside_two().places(1000., 600.);
+
+        // From 1, Right alone finds 2 (first of two equally near). Having come from 3, it
+        // returns there.
+        assert_eq!(neighbor_back(&places, 1, Dir::Right, None), Some(2));
+        assert_eq!(neighbor_back(&places, 1, Dir::Right, Some(3)), Some(3));
+
+        // A pane that is not that way is not a way back.
+        assert_eq!(neighbor_back(&places, 1, Dir::Right, Some(1)), Some(2));
+        assert_eq!(neighbor_back(&places, 3, Dir::Up, Some(1)), Some(2));
+        assert_eq!(neighbor_back(&places, 2, Dir::Right, Some(3)), None);
+    }
+
+    #[test]
+    fn the_ninth_workspace_key_is_the_last_workspace() {
+        assert_eq!(workspace_slot(2, 5), 2);
+        assert_eq!(workspace_slot(8, 5), 4);
+        assert_eq!(workspace_slot(8, 12), 11);
+        assert_eq!(workspace_slot(8, 0), 0);
+    }
+
+    #[test]
+    fn a_divider_step_can_be_set_in_pixels() {
+        // The first split: 100 pixels more of its room go to pane 1.
+        let mut workspace = one_beside_two();
+        workspace.resize(1, Dir::Right, Some(100.), TEST_AREA);
+        let wide = room(TEST_AREA.0, TEST_AREA.1).w - GAP;
+        assert!((share_of(&workspace) - (0.5 + 100. / wide)).abs() < 1e-5);
+
+        // The nested split (2 over 3) is measured by its own height, not its width.
+        let mut nested = one_beside_two();
+        nested.resize(2, Dir::Down, Some(50.), TEST_AREA);
+        let Layout::Splits(Node::Split { second, .. }) = &nested.layout else {
+            panic!("not split");
+        };
+        let Node::Split { share, .. } = &**second else {
+            panic!("no nested split");
+        };
+        let height = room(TEST_AREA.0, TEST_AREA.1).h - GAP;
+        assert!((share - (0.5 + 50. / height)).abs() < 1e-5);
+    }
+
+    #[test]
     fn dividers_move_and_stop_at_the_edges() {
         let mut workspace = one_beside_two();
 
         // The divider beside pane 1 runs down the middle; Right moves it right.
-        workspace.resize(1, Dir::Right);
+        workspace.resize(1, Dir::Right, None, TEST_AREA);
         assert!((share_of(&workspace) - 0.55).abs() < 1e-6);
 
         // Many steps stop at the edge, leaving each part a tenth.
         for _ in 0..30 {
-            workspace.resize(1, Dir::Right);
+            workspace.resize(1, Dir::Right, None, TEST_AREA);
         }
         assert_eq!(share_of(&workspace), 1. - MIN_SHARE);
         for _ in 0..30 {
-            workspace.resize(1, Dir::Left);
+            workspace.resize(1, Dir::Left, None, TEST_AREA);
         }
         assert_eq!(share_of(&workspace), MIN_SHARE);
 
         // No divider beside pane 1 runs across, so Up moves nothing.
         let before = workspace.clone();
-        workspace.resize(1, Dir::Up);
+        workspace.resize(1, Dir::Up, None, TEST_AREA);
         assert_eq!(workspace, before);
 
         // A key that moves nothing leaves a grid a grid; one that moves a divider doesn't.
         let mut grid = Workspace::new(0, PathBuf::new());
         grid.tile(1, 1000., 600.);
         grid.tile(2, 1000., 600.);
-        grid.resize(1, Dir::Up);
+        grid.resize(1, Dir::Up, None, TEST_AREA);
         assert_eq!(grid.layout, Layout::Grid(vec![1, 2]));
-        grid.resize(1, Dir::Right);
+        grid.resize(1, Dir::Right, None, TEST_AREA);
         assert!((share_of(&grid) - 0.55).abs() < 1e-6);
 
         // Dragging a divider: its middle sits at 500 when the share is half.
@@ -9618,7 +9807,7 @@ mod props {
             let mut node = tree(&splits);
             for (pick, d) in moves {
                 let panes = node.panes();
-                node.resize(panes[pick % panes.len()], d);
+                node.resize(panes[pick % panes.len()], d, None, room(1000., 600.));
             }
             let mut all = Vec::new();
             shares(&node, &mut all);

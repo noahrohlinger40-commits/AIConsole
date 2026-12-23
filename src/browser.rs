@@ -953,7 +953,12 @@ impl AiConsole {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = browser.id;
-        let border = if self.focused == Some(id) { 0x388bfd } else { 0x30363d };
+        let look = crate::settings::panes();
+        let border = if self.focused == Some(id) {
+            look.active_border.unwrap_or(0x388bfd)
+        } else {
+            look.border.unwrap_or(0x30363d)
+        };
 
         // Each sign acts on this pane, so the keys go to it first.
         let sign = |name: &'static str, sign: &'static str, act: fn(&Browser)| {
@@ -1010,9 +1015,11 @@ impl AiConsole {
             .child(zoom)
             .child(close);
 
+        // A hidden tab bar (see panes.rs) shows no strip here, since a page has no name line.
         let tabs = self.workspaces[self.active].tabs_of(id).len() > 1;
+        let tabs = tabs && crate::settings::panes().tab_bar != crate::panes::TabBar::Hidden;
         let strip = tabs.then(|| {
-            let strip = self.pane_title(id, String::new(), cx);
+            let strip = self.pane_title(id, place.w, String::new(), cx);
             let line = div().h(px(HEADER)).flex().items_center().border_b_1();
             line.border_color(rgb(0x30363d)).child(strip)
         });

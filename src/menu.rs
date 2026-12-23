@@ -212,6 +212,8 @@ impl AiConsole {
             Item::keyed(zoom, Shortcut::Zoom),
             Item::sep(),
             Item::keyed("Close tab", Shortcut::ClosePane),
+            Item::keyed("Close other tabs", Shortcut::CloseOtherTabs),
+            Item::keyed("Reopen closed tab", Shortcut::ReopenTab),
         ]
     }
 
