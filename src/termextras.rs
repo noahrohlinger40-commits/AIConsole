@@ -766,6 +766,20 @@ fn ends_path(c: char) -> bool {
     c.is_whitespace() || "\"'`<>|*?()[]{},;".contains(c) || c.is_control()
 }
 
+/// The file or folder a path in the output names, if it is there. A path with no drive starts
+/// in the chat's folder. A network path (\\host\share) is left alone: asking whether it
+/// exists would contact that host.
+fn existing_path(folder: &std::path::Path, text: &str) -> Option<std::path::PathBuf> {
+    if text.starts_with(r"\\") || text.starts_with("//") {
+        return None;
+    }
+    let found = folder.join(text);
+    found.exists().then_some(found).or_else(|| {
+        let whole = std::path::PathBuf::from(text);
+        whole.exists().then_some(whole)
+    })
+}
+
 /// The path text under a byte of a line, without a trailing ":12:5" line and column or the
 /// sentence's punctuation. None when the text there doesn't look like a path.
 pub fn path_at(text: &str, byte: usize) -> Option<String> {
@@ -803,13 +817,7 @@ impl LiveChat {
             return false;
         };
 
-        // A path with no drive starts in the chat's folder.
-        let found = self.info.folder.join(&text);
-        let found = found.exists().then_some(found).or_else(|| {
-            let whole = std::path::PathBuf::from(&text);
-            whole.exists().then_some(whole)
-        });
-        let Some(found) = found else {
+        let Some(found) = existing_path(&self.info.folder, &text) else {
             return false;
         };
 
@@ -1034,6 +1042,15 @@ mod tests {
         assert_eq!(block_text(&screen, (1, 0), (3, 2)), "bcd\r\nhij\r\nnop");
         // The ends can come in either order.
         assert_eq!(block_text(&screen, (3, 2), (1, 0)), "bcd\r\nhij\r\nnop");
+    }
+
+    #[test]
+    fn a_network_path_is_never_looked_up() {
+        // This PC's own admin share exists, so a lookup would say yes.
+        let folder = std::path::Path::new("C:/");
+        assert_eq!(existing_path(folder, r"\\localhost\C$\Windows"), None);
+        assert_eq!(existing_path(folder, "//localhost/C$/Windows"), None);
+        assert!(existing_path(folder, "Windows").is_some());
     }
 
     #[test]
