@@ -20,7 +20,9 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{
+    AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle,
+};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -312,30 +314,15 @@ struct Lent {
 
 /// A copy of a handle that is ours to keep: COM closes the lent one when the call ends.
 fn own(handle: windows::Win32::Foundation::HANDLE) -> windows::core::Result<OwnedHandle> {
-    use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-    use windows::Win32::System::Threading::GetCurrentProcess;
-
-    let mut copy = HANDLE::default();
-    // SAFETY: both handles are in this process, and `copy` gets a new handle that we own.
-    unsafe {
-        let me = GetCurrentProcess();
-        DuplicateHandle(me, handle, me, &mut copy, 0, false, DUPLICATE_SAME_ACCESS)?;
-        Ok(OwnedHandle::from_raw_handle(copy.0 as RawHandle))
-    }
+    // SAFETY: COM keeps the lent handle valid for the length of the call; we copy it at once.
+    let lent = unsafe { BorrowedHandle::borrow_raw(handle.0 as RawHandle) };
+    Ok(lent.try_clone_to_owned()?)
 }
 
 /// An anonymous pipe: its read end and its write end.
 fn pipe() -> windows::core::Result<(OwnedHandle, OwnedHandle)> {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Pipes::CreatePipe;
-
-    let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
-    // SAFETY: CreatePipe fills both handles, which we then own.
-    unsafe {
-        CreatePipe(&mut read, &mut write, None, 0)?;
-        let own = |handle: HANDLE| OwnedHandle::from_raw_handle(handle.0 as RawHandle);
-        Ok((own(read), own(write)))
-    }
+    let (read, write) = std::io::pipe()?;
+    Ok((OwnedHandle::from(read), OwnedHandle::from(write)))
 }
 
 /// Wait for the console program to end and say how.

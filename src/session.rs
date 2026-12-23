@@ -170,16 +170,22 @@ impl NodeSave {
 
 // 19.2 The file
 
+/// Each pane kind and the word the file writes for it.
+const KIND_NAMES: [(Kind, &str); 6] = [
+    (Kind::Claude, "claude"),
+    (Kind::Codex, "codex"),
+    (Kind::Shell, "shell"),
+    (Kind::Browser, "browser"),
+    (Kind::Preview, "preview"),
+    (Kind::Diff, "diff"),
+];
+
 /// The pane's whole description in the file.
 fn pane_to_json(pane: &PaneSave) -> Value {
-    let kind = match pane.kind {
-        Kind::Claude => "claude",
-        Kind::Codex => "codex",
-        Kind::Shell => "shell",
-        Kind::Browser => "browser",
-        Kind::Preview => "preview",
-        Kind::Diff => "diff",
-    };
+    let kind = KIND_NAMES
+        .iter()
+        .find(|(kind, _)| *kind == pane.kind)
+        .map_or("shell", |(_, name)| name);
     let mut json = json!({
         "kind": kind,
         "model": pane.model,
@@ -212,15 +218,9 @@ fn pane_to_json(pane: &PaneSave) -> Value {
 fn pane_from_json(json: &Value) -> Option<PaneSave> {
     let text = |name: &str| json.get(name).and_then(Value::as_str).map(String::from);
 
-    let kind = match json.get("kind")?.as_str()? {
-        "claude" => Kind::Claude,
-        "codex" => Kind::Codex,
-        "shell" => Kind::Shell,
-        "browser" => Kind::Browser,
-        "preview" => Kind::Preview,
-        "diff" => Kind::Diff,
-        _ => return None,
-    };
+    let word = json.get("kind")?.as_str()?;
+    let (kind, _) = KIND_NAMES.iter().find(|(_, name)| *name == word)?;
+    let kind = *kind;
     let agent = json.get("agent").and_then(|agent| {
         let tool = agent.get("tool")?.as_str()?;
         let id = agent.get("id")?.as_str()?;
@@ -657,6 +657,11 @@ pub fn auto_resume(config: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// `auto_resume` on the settings file as it is now.
+pub fn resume_setting() -> bool {
+    auto_resume(&std::fs::read_to_string(crate::settings_file()).unwrap_or_default())
+}
+
 // 19.4 Scrollback
 
 /// Everything a terminal holds as plain text, cut to its last lines and bytes. None when it
@@ -862,8 +867,7 @@ impl AiConsole {
         if let Some(index) = self.workspace_index(workspace) {
             self.switch_to(index);
         }
-        let config = std::fs::read_to_string(settings_folder().join("aiconsole.json"));
-        let resume = auto_resume(&config.unwrap_or_default());
+        let resume = resume_setting();
 
         self.opening_tab = self.focused_pane();
         let started = self.restore_pane(&saved, resume, cx);
@@ -906,8 +910,7 @@ impl AiConsole {
         let Some(saved) = self.closed.pop() else {
             return;
         };
-        let config = std::fs::read_to_string(settings_folder().join("aiconsole.json"));
-        let resume = auto_resume(&config.unwrap_or_default());
+        let resume = resume_setting();
         let blank = self.workspaces.len() == 1 && self.workspaces[0].panes().is_empty();
 
         self.restore_workspaces(&[saved], resume, cx);
@@ -1098,8 +1101,7 @@ impl AiConsole {
 
     /// Open the saved workspaces and panes. Runs once at start up, before the first draw.
     pub fn restore_session(&mut self, session: Session, cx: &mut Context<Self>) {
-        let config = std::fs::read_to_string(settings_folder().join("aiconsole.json"));
-        let resume = auto_resume(&config.unwrap_or_default());
+        let resume = resume_setting();
 
         self.workspaces.clear();
         self.restore_workspaces(&session.workspaces, resume, cx);

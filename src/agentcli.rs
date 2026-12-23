@@ -568,8 +568,7 @@ impl AiConsole {
                 let text = std::fs::read_to_string(path)
                     .map_err(|err| format!("could not read {path}: {err}"))?;
                 let session = Session::from_json(&text).map_err(|err| format!("{path}: {err}"))?;
-                let config = std::fs::read_to_string(settings_file()).unwrap_or_default();
-                let resume = crate::session::auto_resume(&config);
+                let resume = crate::session::resume_setting();
                 self.restore_workspaces(&session.workspaces, resume, cx);
                 Ok(json!({ "workspaces": session.workspaces.len() }))
             }
