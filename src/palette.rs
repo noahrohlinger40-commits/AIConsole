@@ -153,7 +153,7 @@ impl AiConsole {
             });
         }
 
-        // The commands of the project the workspace is in (see 31.8).
+        // The commands of the project the workspace is in (see 31.7).
         for (index, command) in self.project_commands().into_iter().enumerate() {
             entries.push(Entry {
                 title: format!("Project: {}", command.name),

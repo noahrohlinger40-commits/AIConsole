@@ -59,7 +59,7 @@ pub enum Act {
     ColorGroup(u64),
     /// A pane (by id) moves into another workspace (by id), as a new pane (see sidebar.rs).
     JoinPane(u64, u64),
-    /// A command of the project's own settings file, by its place in it (see 31.8).
+    /// A command of the project's own settings file, by its place in it (see 31.7).
     Project(usize),
     /// Save the layout, start a saved one, or choose a custom sidebar (see 39 and 40).
     AskLayout,

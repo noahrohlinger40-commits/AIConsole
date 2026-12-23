@@ -20,7 +20,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
-use crate::comforts::{self, Ahead, Hit, Lang};
+use crate::comforts::{self, Ahead, Hit};
 use crate::settings::Command;
 use crate::textbox::TextBox;
 use crate::{AiConsole, TEXT, config, ellipsized, rgb, sidebar};
@@ -101,13 +101,6 @@ pub static DEFS: &[Def] = &[
             step: 0.1,
             default: 1.,
         },
-    ),
-    def(
-        "Appearance",
-        "appearance",
-        "language",
-        "Language of this window",
-        Choice(&["en", "es"], "en"),
     ),
     def(
         "Appearance",
@@ -646,41 +639,7 @@ pub fn doctor(text: &str) -> Vec<String> {
     found
 }
 
-// 31.4 Words in another language
-
-/// A word or sentence of this window in the chosen language. What has no translation stays
-/// English.
-pub fn tr(lang: Lang, text: &str) -> String {
-    if lang == Lang::En {
-        return text.to_string();
-    }
-    let es: &[(&str, &str)] = &[
-        ("Settings", "Ajustes"),
-        ("Appearance", "Apariencia"),
-        ("Panes", "Paneles"),
-        ("Workspaces", "Espacios de trabajo"),
-        ("Sidebar", "Barra lateral"),
-        ("Terminal", "Terminal"),
-        ("Notifications", "Notificaciones"),
-        ("on", "sí"),
-        ("off", "no"),
-        ("(none)", "(nada)"),
-        (
-            "The settings file is fine.",
-            "El archivo de ajustes está bien.",
-        ),
-        (
-            "Up Down pick   Left Right change   Tab section   U undo   D check   E open file   Esc close",
-            "Arriba Abajo elegir   Izq Der cambiar   Tab sección   U deshacer   D revisar   E abrir archivo   Esc cerrar",
-        ),
-        ("Up", "Arriba"),
-    ];
-    es.iter()
-        .find(|(en, _)| *en == text)
-        .map_or_else(|| text.to_string(), |(_, es)| es.to_string())
-}
-
-// 31.5 The state of all this
+// 31.4 The state of all this
 
 /// One change made in the window, kept so it can be undone.
 #[derive(Clone, Debug, PartialEq)]
@@ -755,7 +714,7 @@ impl State {
 const FIND_SHOWN: usize = 12;
 const KEEP_RECEIPTS: usize = 50;
 
-// 31.6 Opening, changing and undoing
+// 31.5 Opening, changing and undoing
 
 impl AiConsole {
     fn read_file(&self) -> Value {
@@ -796,7 +755,6 @@ impl AiConsole {
         }
         self.reload_config();
 
-        let lang = comforts::current().language;
         let note = format!(
             "{}: {shown_old} → {}. U undoes it.",
             def.label,
@@ -804,7 +762,7 @@ impl AiConsole {
         );
         let text = std::fs::read_to_string(crate::settings_file()).unwrap_or_default();
         if let Some(win) = &mut self.set.window {
-            win.note = tr(lang, &note);
+            win.note = note;
             win.doctor = doctor(&text);
         }
     }
@@ -939,7 +897,7 @@ impl AiConsole {
     }
 }
 
-// 31.6b What the window and a pane show because of the settings
+// 31.5b What the window and a pane show because of the settings
 
 impl AiConsole {
     /// The window's title from its template, with the workspace on screen and the pane that
@@ -1007,14 +965,12 @@ impl crate::LiveChat {
     }
 }
 
-// 31.7 Drawing the window
+// 31.6 Drawing the window
 
 impl AiConsole {
     pub fn settings_view(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let win = self.set.window.as_ref()?;
-        let lang = comforts::current().language;
         let all = self.read_file();
-        let t = |text: &str| tr(lang, text);
 
         let sections: Vec<_> = groups()
             .into_iter()
@@ -1029,7 +985,7 @@ impl AiConsole {
                     .cursor_pointer()
                     .bg(rgb(if on { 0x30363d } else { 0x161b22 }))
                     .text_color(rgb(if on { TEXT } else { 0x8b949e }))
-                    .child(t(name))
+                    .child(name)
                     .on_click(cx.listener(move |console, _, window, cx| {
                         if let Some(win) = &mut console.set.window {
                             win.group = index;
@@ -1050,7 +1006,7 @@ impl AiConsole {
                 let picked = index == win.row;
                 let value = match (&win.editing, picked) {
                     (Some(typed), true) => format!("{typed}▏"),
-                    _ => t(&show(def, &value_of(def, &all))),
+                    _ => show(def, &value_of(def, &all)),
                 };
                 let value = sidebar::tail_fit(&value, px(220.), crate::UI, cx);
                 let label = ellipsized(def.label, px(330.), crate::UI, cx);
@@ -1091,7 +1047,7 @@ impl AiConsole {
             vec![
                 div()
                     .text_color(rgb(0x3fb950))
-                    .child(t("The settings file is fine.")),
+                    .child("The settings file is fine."),
             ]
         } else {
             win.doctor
@@ -1122,7 +1078,7 @@ impl AiConsole {
             .border_color(rgb(0x388bfd))
             .bg(rgb(0x161b22))
             .text_color(rgb(TEXT))
-            .child(div().px_3().text_color(rgb(0x8b949e)).child(t("Settings")))
+            .child(div().px_3().text_color(rgb(0x8b949e)).child("Settings"))
             .child(
                 div()
                     .flex()
@@ -1153,7 +1109,7 @@ impl AiConsole {
                     .px_3()
                     .text_color(rgb(0x6e7681))
                     .text_size(px(12.))
-                    .child(t(HELP)),
+                    .child(HELP),
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
@@ -1194,7 +1150,7 @@ fn backdrop(
         .child(panel)
 }
 
-// 31.8 Pasting
+// 31.7 Pasting
 
 impl AiConsole {
     /// Paste into a pane. The text may come out as one line (the setting, or `one_line`), and
@@ -1405,7 +1361,7 @@ fn capital(text: &str) -> String {
     })
 }
 
-// 31.9 Finding text in a folder
+// 31.8 Finding text in a folder
 
 impl AiConsole {
     /// Ctrl+Alt+F: a box that finds text in the files of the focused pane's folder.
@@ -1573,7 +1529,7 @@ impl AiConsole {
     }
 }
 
-// 31.10 Keys for whichever of these boxes is open
+// 31.9 Keys for whichever of these boxes is open
 
 impl AiConsole {
     /// A key while a box of this part is open: it takes all of them.
@@ -1797,19 +1753,6 @@ mod tests {
             "oneLine",
         ] {
             assert!(all.contains(need), "{need} in {all}");
-        }
-    }
-
-    #[test]
-    fn words_come_in_the_chosen_language() {
-        assert_eq!(tr(Lang::En, "Settings"), "Settings");
-        assert_eq!(tr(Lang::Es, "Settings"), "Ajustes");
-        assert_eq!(
-            tr(Lang::Es, "a sentence nobody translated"),
-            "a sentence nobody translated"
-        );
-        for group in groups() {
-            assert_ne!(tr(Lang::Es, group), "", "{group}");
         }
     }
 }

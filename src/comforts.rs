@@ -9,7 +9,7 @@
 //   "input":      {"predictiveEcho": "off" | "ssh" | "always", "passwordIndicator": true}
 //   "textBox":    {"maxLines": 6, "submit": "enter" | "ctrl-enter", "openWithPane": false}
 //   "ports":      {"base": 9100, "range": 10}   (base 0 turns it off)
-//   "appearance": {"mode": "system" | "light" | "dark", "accent": "#388bfd", "language": "en" | "es",
+//   "appearance": {"mode": "system" | "light" | "dark", "accent": "#388bfd",
 //                  "fontScale": 1.0, "windowTitle": "{workspace} - {app}",
 //                  "backgroundImage": "C:\\pics\\wall.png", "backgroundImageOpacity": 0.25}
 //   "app":        {"baseKeymap": "default" | "tmux" | "vscode", "warnBeforeClosingWorkspace": false,
@@ -36,12 +36,6 @@ pub enum Echo {
     Always,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Lang {
-    En,
-    Es,
-}
-
 #[derive(Clone, PartialEq, Debug)]
 pub struct Comforts {
     pub shell: String,
@@ -61,7 +55,6 @@ pub struct Comforts {
     /// "system" follows Windows; "" leaves the theme section alone.
     pub mode: String,
     pub accent: Option<u32>,
-    pub language: Lang,
     pub font_scale: f32,
     pub window_title: String,
     pub image: Option<PathBuf>,
@@ -91,7 +84,6 @@ impl Default for Comforts {
             port_range: 10,
             mode: String::new(),
             accent: None,
-            language: Lang::En,
             font_scale: 1.,
             window_title: "AIConsole".into(),
             image: None,
@@ -218,11 +210,6 @@ impl Comforts {
                     .is_some(),
             ),
             "accent" => Some(hex(value).map(|c| now.accent = Some(c)).is_some()),
-            "language" => Some(
-                choice(value, &["en", "es"])
-                    .map(|at| now.language = [Lang::En, Lang::Es][at])
-                    .is_some(),
-            ),
             "fontScale" => Some(
                 value
                     .as_f64()
@@ -880,7 +867,7 @@ mod tests {
             "input": {"predictiveEcho": "always", "passwordIndicator": false},
             "textBox": {"maxLines": 3, "submit": "ctrl-enter", "openWithPane": true},
             "ports": {"base": 5000, "range": 20},
-            "appearance": {"mode": "system", "accent": "#ff8800", "language": "es",
+            "appearance": {"mode": "system", "accent": "#ff8800",
                 "fontScale": 1.25, "windowTitle": "{workspace}", "backgroundImage": "C:\\a.png",
                 "backgroundImageOpacity": 0.5},
             "app": {"baseKeymap": "tmux", "warnBeforeClosingWorkspace": true,
@@ -896,8 +883,8 @@ mod tests {
         );
         assert_eq!((set.port_base, set.port_range), (5000, 20));
         assert_eq!(
-            (set.mode.as_str(), set.accent, set.language),
-            ("system", Some(0xff8800), Lang::Es)
+            (set.mode.as_str(), set.accent),
+            ("system", Some(0xff8800))
         );
         assert_eq!(set.font_scale, 1.25);
         assert_eq!(set.image, Some(PathBuf::from("C:\\a.png")));
