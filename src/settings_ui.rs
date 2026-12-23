@@ -1291,50 +1291,29 @@ impl AiConsole {
             ),
         };
 
-        let yes = crate::button("ask-trust-yes", yes_label).on_click(cx.listener(
-            |console, _, window, cx| {
-                console.answer_set(true, cx);
-                window.focus(&console.focus);
-                cx.stop_propagation();
-                cx.notify();
-            },
+        let yes = crate::button("ask-trust-yes", yes_label).on_click(crate::ask_click(
+            cx,
+            true,
+            |console, cx| console.answer_set(true, cx),
         ));
-        let no = crate::button("ask-trust-no", "No (Esc)").on_click(cx.listener(
-            |console, _, window, cx| {
-                console.answer_set(false, cx);
-                window.focus(&console.focus);
-                cx.stop_propagation();
-                cx.notify();
-            },
+        let no = crate::button("ask-trust-no", "No (Esc)").on_click(crate::ask_click(
+            cx,
+            true,
+            |console, cx| console.answer_set(false, cx),
         ));
 
-        let card = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .w(px(520.))
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(0xf5c542))
-            .bg(rgb(0x161b22))
-            .text_color(rgb(TEXT))
-            .child(words)
-            .child(div().flex().flex_wrap().gap_2().child(yes).child(no));
-
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .p_2()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui::Hsla::from(rgb(crate::BACKGROUND)).opacity(0.85))
-                .child(card),
-        )
+        Some(crate::ask_card(
+            words,
+            yes,
+            no,
+            crate::AskShape {
+                width: Some(520.),
+                max_full: false,
+                inset: true,
+                shade: 0.85,
+                catch_clicks: false,
+            },
+        ))
     }
 
     /// Yes or no to the question that waits.
