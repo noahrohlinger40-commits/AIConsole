@@ -453,6 +453,17 @@ impl Host {
     }
 }
 
+/// The one line an answer goes out as: its fields plus `ok`, or `ok` false and the error.
+pub fn reply_line(answer: Result<Value, String>) -> String {
+    match answer {
+        Ok(mut result) => {
+            result["ok"] = json!(true);
+            result.to_string()
+        }
+        Err(error) => json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
 /// One connection: requests until an attach, then frames until it closes.
 fn serve(host: &Host, reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Send>) {
     let mut reader = BufReader::new(reader);
@@ -505,14 +516,7 @@ fn serve(host: &Host, reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + 
             other => Err(format!("unknown op: {other}")),
         };
 
-        let text = match answer {
-            Ok(mut result) => {
-                result["ok"] = json!(true);
-                result.to_string()
-            }
-            Err(error) => json!({ "ok": false, "error": error }).to_string(),
-        };
-        if writeln!(writer, "{text}")
+        if writeln!(writer, "{}", reply_line(answer))
             .and_then(|()| writer.flush())
             .is_err()
         {

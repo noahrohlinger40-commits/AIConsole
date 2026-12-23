@@ -71,14 +71,7 @@ pub fn serve(
         let op = request["op"].as_str().unwrap_or_default().to_string();
 
         if let Some(answer) = local_answer(&op, &request) {
-            let text = match answer {
-                Ok(mut result) => {
-                    result["ok"] = json!(true);
-                    result.to_string()
-                }
-                Err(error) => json!({ "ok": false, "error": error }).to_string(),
-            };
-            let _ = writeln!(output, "{text}").and_then(|()| output.flush());
+            let _ = writeln!(output, "{}", host::reply_line(answer)).and_then(|()| output.flush());
             continue;
         }
 
