@@ -131,7 +131,9 @@ pub struct Link {
 impl Link {
     pub fn tcp(info: &Info) -> Result<Link, String> {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], info.port));
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        // Loopback answers at once or not at all: a host that left its host.json behind
+        // refuses, and Windows takes about 2 s to say so unless we stop waiting sooner.
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300))
             .map_err(|err| err.to_string())?;
         let _ = stream.set_nodelay(true);
         let read = stream.try_clone().map_err(|err| err.to_string())?;
@@ -1054,6 +1056,18 @@ mod tests {
         let (kind, payload) = read_frame(&mut from).unwrap();
         assert_eq!((kind, size_of_payload(&payload)), (SIZE, Some((30, 100))));
         assert!(read_frame(&mut from).is_err());
+    }
+
+    #[test]
+    fn a_host_that_left_its_file_behind_is_given_up_on_at_once() {
+        // A port nothing listens on, as a host.json that outlived its host names.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let gone = Info { port, token: "x".into(), pid: 0 };
+
+        let started = Instant::now();
+        assert!(Link::tcp(&gone).is_err());
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_millis(1000), "waited {waited:?}");
     }
 
     #[test]
