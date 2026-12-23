@@ -85,10 +85,11 @@ fn decode(data: &[u8]) -> Option<DynamicImage> {
     if pixels <= u64::from(ITERM_PIXELS) {
         return Some(picture);
     }
-    // thumbnail keeps the shape and fits inside the box it is given.
-    let side = (f64::from(ITERM_PIXELS)).sqrt() as u32;
-    let wide = (f64::from(picture.width()) / f64::from(picture.height()) * f64::from(side)) as u32;
-    Some(picture.thumbnail(wide.max(side), side.max(1)))
+    // Scale both sides by the same factor so the area lands on the cap.
+    let scale = (f64::from(ITERM_PIXELS) / pixels as f64).sqrt();
+    let wide = (f64::from(picture.width()) * scale) as u32;
+    let high = (f64::from(picture.height()) * scale) as u32;
+    Some(picture.thumbnail(wide.max(1), high.max(1)))
 }
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -170,6 +171,23 @@ impl Rewriter {
                 }
                 Reading::Image { body, esc, too_big } => {
                     let byte = bytes[i];
+
+                    // A byte no header or base64 body holds (the prompt after a cancelled
+                    // imgcat, or an ESC that does not start ESC \) ends the wait. What was
+                    // held comes back as text, and this byte is read again as plain.
+                    let stray = if *esc {
+                        byte != b'\\'
+                    } else {
+                        byte != 0x07 && byte != 0x1b && (byte < 0x20 || byte >= 0x7f)
+                    };
+                    if stray {
+                        if !*too_big {
+                            out.extend_from_slice(OPENING);
+                            out.extend_from_slice(body);
+                        }
+                        self.reading = Reading::Plain { held: Vec::new() };
+                        continue;
+                    }
                     i += 1;
                     let ended = match (byte, *esc) {
                         (0x07, _) | (b'\\', true) => true,
@@ -626,6 +644,34 @@ mod tests {
         assert!(text.starts_with("before \x1b_Ga=T,f=32,s=16,v=9,i=3000000000,q=2,m=0;"));
         assert!(text.ends_with("\x1b\\ after"));
         assert!(!text.contains("1337"));
+    }
+
+    #[test]
+    fn a_cancelled_iterm_image_gives_the_output_back() {
+        let mut rewriter = Rewriter::new();
+        let first = rewriter.rewrite(b"\x1b]1337;File=inline=1:iVBORw0K", GRID);
+        let then = rewriter.rewrite(b"^C\r\nPS C:\\> ls\r\n", GRID);
+        let all = [first, then].concat();
+        assert_eq!(all, b"\x1b]1337;File=inline=1:iVBORw0K^C\r\nPS C:\\> ls\r\n");
+
+        // The next image still works.
+        let sequence = iterm(&png(8, 8), "inline=1");
+        assert!(rewriter.rewrite(&sequence, GRID).starts_with(b"\x1b_Ga=T"));
+    }
+
+    #[test]
+    fn a_wide_picture_is_shrunk_to_the_cap_and_a_small_one_is_not() {
+        let area = |w: u32, h: u32| {
+            let size = decode(&png(w, h)).unwrap();
+            u64::from(size.width()) * u64::from(size.height())
+        };
+        let cap = u64::from(ITERM_PIXELS);
+        // 8 Mpx, wide: it was left as it was (4096 x 2048) before.
+        assert!(area(4096, 2048) <= cap, "{}", area(4096, 2048));
+        // 40 Mpx: it grew to 20480 x 2048 before.
+        assert!(area(20_000, 2000) <= cap, "{}", area(20_000, 2000));
+        // Under the cap it is not touched.
+        assert_eq!(area(1000, 500), 500_000);
     }
 
     #[test]
