@@ -109,9 +109,21 @@ pub fn is_offer(channel: Channel, found: &Found, current: &str, installed: &str)
 /// setting (and nothing else).
 pub fn base_for(override_url: Option<&str>) -> String {
     match override_url {
-        Some(url) if url.starts_with("http://127.0.0.1") => url.trim_end_matches('/').to_string(),
+        Some(url) if is_this_pc(url) => url.trim_end_matches('/').to_string(),
         _ => BASE.to_string(),
     }
+}
+
+/// True when the address is http on exactly 127.0.0.1 or localhost, with any port.
+fn is_this_pc(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+
+    let port_ok = port.bytes().all(|b| b.is_ascii_digit());
+    port_ok && (host == "127.0.0.1" || host == "localhost")
 }
 
 fn base() -> String {
@@ -606,10 +618,18 @@ mod tests {
             "http://127.0.0.1:8080/repo"
         );
         assert_eq!(base_for(Some("https://evil.example/x")), BASE);
-        assert_eq!(
-            base_for(Some("http://127.0.0.1.evil.example")),
-            "http://127.0.0.1.evil.example"
-        );
+        for bad in [
+            "http://127.0.0.1.evil.example",
+            "http://localhost.evil.example/x",
+            "http://127.0.0.1@evil.example/",
+            "http://127.0.0.1:80@evil.example/",
+            "http://127.0.0.1:x/",
+            "https://127.0.0.1/",
+        ] {
+            assert_eq!(base_for(Some(bad)), BASE, "{bad}");
+        }
+        assert_eq!(base_for(Some("http://localhost:9/x")), "http://localhost:9/x");
+        assert_eq!(base_for(Some("http://127.0.0.1")), "http://127.0.0.1");
         assert_eq!(base_for(None), BASE);
     }
 
