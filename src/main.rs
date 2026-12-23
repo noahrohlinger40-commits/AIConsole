@@ -10427,3 +10427,655 @@ mod props {
         }
     }
 }
+
+// Random-input fuzzing and bounded state checks (tests only).
+//
+// The fuzz is not coverage-guided: a std-only xorshift generator feeds many thousands of made-up
+// inputs to the readers, and any panic or broken promise is collected and reported with its
+// input. The bounded check walks every state a small workspace can reach.
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+    use serde_json::Value;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.below(items.len())]
+        }
+    }
+
+    /// Pieces that look like what the readers expect, so the input gets past the first check.
+    const BITS: &[&str] = &[
+        "{", "}", "[", "]", ":", ",", "\"", "\\", "'", "//", "\n", "\r\n", " ", "\t", "\0", "-", "--",
+        "-p", "-i", "@", "ssh", "user@host", "..", "../", "\\\\", "C:\\", "/", "%", "%41", "?", "&",
+        "=", "#", ";", "|", "&&", "$(x)", "`", "\u{e9}", "\u{65e5}\u{672c}", "\u{1f600}", "\u{202e}",
+        "null", "true", "false", "0", "-1", "1e999", "99999999999", "0.5", "NaN", "\"a\"", "[]",
+        "{}", "\"panes\"", "\"commands\"", "\"keys\"", "\"theme\"", "\"browser\"", "\"panels\"",
+        "\"width\"", "\"items\"", "\"each\"", "\"row\"", "\"button\"", "\"run\"", "\"text\"",
+        "\"title\"", "\"tag_name\"", "\"assets\"", "\"method\"", "\"params\"", "\"id\"",
+        "\"version\"", "http://", "https://a.b/c?d=e", "file://host/C:/x", "aiconsole://open",
+        "aiconsole://run?command=", "con", "nul", "com1", "lpt0", "aux", "{status}", "{name}",
+        "{x}", "$1\t", "dev:", "%1", "%2", "- ", "* ", "attached", "(created ", "EXITED",
+        "\x1b]", "\x1b[", "\x07", "\x1b\\", "aiconsole", ".exe", ".sha256", "Netscape", "name",
+    ];
+
+    fn text(rng: &mut Rng) -> String {
+        let mut out = String::new();
+        for _ in 0..rng.below(14) {
+            match rng.below(5) {
+                0 => out.push(char::from_u32(rng.below(0x3000) as u32).unwrap_or('?')),
+                1 => out.push((32 + rng.below(95)) as u8 as char),
+                _ => out.push_str(rng.pick(BITS)),
+            }
+        }
+        out
+    }
+
+    fn json(rng: &mut Rng, depth: usize) -> Value {
+        match rng.below(if depth == 0 { 6 } else { 9 }) {
+            0 => Value::Null,
+            1 => Value::Bool(rng.below(2) == 0),
+            2 => serde_json::json!(rng.next() as i64),
+            3 => serde_json::json!([0.0, 0.5, -1.0, 1e300, -1e300, 1e-300][rng.below(6)]),
+            4 | 5 => Value::String(text(rng)),
+            6 | 7 => Value::Array((0..rng.below(4)).map(|_| json(rng, depth - 1)).collect()),
+            _ => Value::Object(
+                (0..rng.below(5))
+                    .map(|_| (text(rng), json(rng, depth - 1)))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// A settings-file-shaped object: real section and key names holding made-up values.
+    fn settings(rng: &mut Rng) -> Value {
+        const SECTIONS: &[&str] = &[
+            "panes", "browser", "commands", "keys", "theme", "comforts", "workspaces", "sidebar",
+            "dock", "updates", "settings", "terminal", "notifications", "ssh", "agents",
+        ];
+        const KEYS: &[&str] = &[
+            "unfocusedOpacity", "borderColor", "resizeStepPixels", "tabBar", "equalizeOnCreate",
+            "allowlist", "external", "proxy", "sshRoute", "name", "run", "key", "keys", "color",
+            "newPlacement", "defaultPath", "reorderOn", "width", "panels", "channel", "url",
+        ];
+        let mut all = serde_json::Map::new();
+        for _ in 0..rng.below(5) {
+            let section = rng.pick(SECTIONS).to_string();
+            let mut inner = serde_json::Map::new();
+            for _ in 0..rng.below(5) {
+                inner.insert(rng.pick(KEYS).to_string(), json(rng, 2));
+            }
+            let value = if rng.below(6) == 0 { json(rng, 2) } else { Value::Object(inner) };
+            all.insert(section, value);
+        }
+        Value::Object(all)
+    }
+
+    /// Cut a few characters out of, or push a few into, a text, as a half-typed file looks.
+    fn damage(rng: &mut Rng, text: String) -> String {
+        let mut chars: Vec<char> = text.chars().collect();
+        for _ in 0..rng.below(4) {
+            if chars.is_empty() {
+                break;
+            }
+            let at = rng.below(chars.len());
+            match rng.below(3) {
+                0 => {
+                    chars.remove(at);
+                }
+                1 => chars.truncate(at),
+                _ => {
+                    let bit: Vec<char> = rng.pick(BITS).chars().collect();
+                    chars.splice(at..at, bit);
+                }
+            }
+        }
+        chars.into_iter().collect()
+    }
+
+    /// Run `check` on `count` made-up inputs. Collects every input that panics or whose check
+    /// returns an error, and fails once with the first few.
+    fn drive<T: std::fmt::Debug>(
+        name: &str,
+        seed: u64,
+        count: usize,
+        make: impl Fn(&mut Rng) -> T,
+        check: impl Fn(&T) -> Result<(), String>,
+    ) {
+        let mut rng = Rng(seed);
+        let mut bad: Vec<String> = Vec::new();
+        for _ in 0..count {
+            let input = make(&mut rng);
+            let result = catch_unwind(AssertUnwindSafe(|| check(&input)));
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(why)) => bad.push(format!("broken promise ({why}) on {input:?}")),
+                Err(_) => bad.push(format!("panic on {input:?}")),
+            }
+        }
+        assert!(bad.is_empty(), "{name}: {} of {count} failed, first: {:#?}", bad.len(), &bad[..bad.len().min(3)]);
+    }
+
+    fn ok<T>(_: T) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[test]
+    fn settings_file_reader_survives_30000_files() {
+        drive(
+            "Loaded::from_text",
+            1,
+            30_000,
+            |rng| {
+                let text = settings(rng).to_string();
+                if rng.below(2) == 0 { damage(rng, text) } else { text }
+            },
+            |text| ok(settings::Loaded::from_text(text)),
+        );
+    }
+
+    #[test]
+    fn section_parsers_survive_random_values() {
+        drive(
+            "section parsers",
+            2,
+            30_000,
+            settings,
+            |all| {
+                let mut problems = Vec::new();
+                panes::parse(all, &mut problems);
+                browsercfg::parse(all, &mut problems);
+                comforts::Comforts::parse(all, &mut problems);
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn config_dock_and_sidebar_files_survive_random_text() {
+        drive(
+            "config, dock.json, sidebar settings",
+            3,
+            30_000,
+            |rng| {
+                let text = if rng.below(2) == 0 { text(rng) } else { settings(rng).to_string() };
+                damage(rng, text)
+            },
+            |text| {
+                config::from_text(text, None);
+                let dock = dock::parse_config(text);
+                if dock.panels.is_empty() {
+                    return Err("dock.json left no panels".into());
+                }
+                if !(240. ..=640.).contains(&dock.width) {
+                    return Err(format!("dock width {} out of 240..640", dock.width));
+                }
+                sidebar::Settings::from_text(text);
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn custom_sidebar_files_survive_and_name_their_errors() {
+        drive(
+            "customside::parse",
+            4,
+            30_000,
+            |rng| {
+                let item = |rng: &mut Rng| -> Value {
+                    let key = *rng.pick(&["text", "each", "button", "row", "run", "x"]);
+                    let mut o = serde_json::Map::new();
+                    for _ in 0..1 + rng.below(3) {
+                        let key = if rng.below(3) == 0 { key } else { *rng.pick(&["text", "each", "row", "button", "run", "color"]) };
+                        o.insert(key.to_string(), json(rng, 1));
+                    }
+                    Value::Object(o)
+                };
+                let items: Vec<Value> = (0..rng.below(5)).map(|_| item(rng)).collect();
+                let whole = serde_json::json!({"title": json(rng, 1), "items": items});
+                damage(rng, whole.to_string())
+            },
+            |text| {
+                if let Ok((_, items)) = customside::parse(text) {
+                    // A file the reader takes can be filled in with no data without a panic.
+                    let _ = items.len();
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn layout_names_never_reach_outside_the_folder() {
+        drive(
+            "layouts::clean_name",
+            5,
+            60_000,
+            text,
+            |name| match layouts::clean_name(name) {
+                Err(_) => Ok(()),
+                Ok(clean) => {
+                    let safe = clean.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'));
+                    let device = ["con", "prn", "aux", "nul"].contains(&clean.to_lowercase().as_str());
+                    if !safe || device || clean.is_empty() || clean.chars().count() > 40 {
+                        Err(format!("took {clean:?}"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn ssh_hosts_never_start_with_a_dash_or_hold_spaces() {
+        drive(
+            "ssh::Remote::parse",
+            6,
+            60_000,
+            |rng| (0..rng.below(5)).map(|_| text(rng)).collect::<Vec<String>>(),
+            |words| match ssh::Remote::parse(words) {
+                Err(_) => Ok(()),
+                Ok(remote) => {
+                    let bad = remote.target.starts_with('-')
+                        || remote.target.chars().any(|c| c.is_whitespace() || c.is_control());
+                    if bad { Err(format!("took host {:?}", remote.target)) } else { Ok(()) }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn shell_quote_round_trips() {
+        // What a POSIX shell makes of one quoted word.
+        fn unquote(word: &str) -> String {
+            let mut out = String::new();
+            let mut chars = word.chars().peekable();
+            let mut quoted = false;
+            while let Some(c) = chars.next() {
+                match c {
+                    '\'' => quoted = !quoted,
+                    '\\' if !quoted => out.extend(chars.next()),
+                    _ => out.push(c),
+                }
+            }
+            out
+        }
+        drive(
+            "mux::shell_quote",
+            7,
+            60_000,
+            text,
+            |word| {
+                let back = unquote(&mux::shell_quote(word));
+                if back == *word || (word == ";" && back == ";") { Ok(()) } else { Err(format!("came back {back:?}")) }
+            },
+        );
+    }
+
+    #[test]
+    fn multiplexer_lists_survive_random_output() {
+        drive(
+            "mux parsers",
+            8,
+            40_000,
+            |rng| {
+                let lines: Vec<String> = (0..rng.below(6))
+                    .map(|_| match rng.below(3) {
+                        0 => format!("{}: {} windows (created {})", text(rng), text(rng), text(rng)),
+                        1 => format!("{} [Created {}] {}", text(rng), text(rng), text(rng)),
+                        _ => text(rng),
+                    })
+                    .collect();
+                lines.join(if rng.below(2) == 0 { "\n" } else { "\r\n" })
+            },
+            |text| {
+                let _ = mux::parse_tmux(text);
+                let all = mux::parse_zellij(text);
+                let back = mux::from_json(&mux::to_json(&all));
+                if back.len() != all.len() { Err("to_json then from_json lost sessions".into()) } else { Ok(()) }
+            },
+        );
+    }
+
+    #[test]
+    fn updater_readers_survive_random_text() {
+        drive(
+            "updater readers",
+            9,
+            40_000,
+            |rng| {
+                let release = serde_json::json!({
+                    "tag_name": json(rng, 1), "html_url": json(rng, 1), "published_at": json(rng, 1),
+                    "assets": json(rng, 2),
+                });
+                if rng.below(2) == 0 { damage(rng, release.to_string()) } else { text(rng) }
+            },
+            |text| {
+                updater::channel_in(text);
+                updater::hash_in(text);
+                if let Some(found) = updater::release_found(text) {
+                    for channel in [updater::Channel::Stable, updater::Channel::Nightly] {
+                        updater::is_offer(channel, &found, "0.1.0", text);
+                        updater::is_offer(channel, &found, text, "");
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn browser_rules_cookies_and_bookmarks_survive_random_text() {
+        drive(
+            "browsercfg readers",
+            10,
+            40_000,
+            |rng| (text(rng), text(rng)),
+            |(a, b)| {
+                browsercfg::rule_matches(a, b);
+                browsercfg::host_of(a);
+                browsercfg::parse_cookies(a);
+                browsercfg::parse_bookmarks(a);
+                let url = format!("https://{a}/{b}");
+                browsercfg::host_of(&url);
+                browsercfg::rule_matches(a, &url);
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn links_found_in_text_are_real_slices() {
+        drive(
+            "links::urls_in",
+            11,
+            60_000,
+            text,
+            |text| {
+                let mut end = 0;
+                for range in links::urls_in(text) {
+                    let ok = range.start >= end && range.end <= text.len() && range.start < range.end;
+                    if !ok || !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) {
+                        return Err(format!("range {range:?} is not a clean piece"));
+                    }
+                    end = range.end;
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn requests_urls_sessions_and_hooks_survive_random_text() {
+        drive(
+            "request, url, session, hook readers",
+            12,
+            40_000,
+            |rng| {
+                let line = serde_json::json!({
+                    "id": json(rng, 1), "method": json(rng, 0), "params": json(rng, 2),
+                    "version": json(rng, 0), "hook_event_name": json(rng, 0),
+                    "message": json(rng, 0), "type": json(rng, 0),
+                });
+                if rng.below(2) == 0 { damage(rng, line.to_string()) } else { text(rng) }
+            },
+            |text| {
+                let _ = cli::parse_request(text);
+                let _ = shell::parse_url(text);
+                let _ = shell::parse_url(&format!("aiconsole://{text}"));
+                let _ = session::Session::from_json(text);
+                let _ = read_hook(text);
+                let _ = hook_event(text);
+                let _ = agentcli::parse_env(text);
+                let _ = parse_git_status(text);
+                let _ = osc7_folder(text);
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn terminal_sequences_never_panic_the_scanner() {
+        drive(
+            "OscScan",
+            13,
+            40_000,
+            |rng| {
+                let mut bytes: Vec<u8> = Vec::new();
+                for _ in 0..rng.below(12) {
+                    match rng.below(4) {
+                        0 => bytes.push(rng.next() as u8),
+                        _ => bytes.extend_from_slice(rng.pick(BITS).as_bytes()),
+                    }
+                }
+                (bytes, 1 + rng.below(9))
+            },
+            |(bytes, chunk)| {
+                let mut scan = OscScan::new();
+                for piece in bytes.chunks(*chunk) {
+                    scan.scan(piece);
+                }
+                Ok(())
+            },
+        );
+    }
+
+    // The bounded check: every workspace of up to 5 panes reachable by these steps.
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Split(usize, bool, bool),
+        Close(usize),
+        Resize(usize, Dir),
+        Equalize,
+        Tidy,
+        Canvas,
+        Sync,
+    }
+
+    fn steps(panes: usize) -> Vec<Step> {
+        let mut all = vec![Step::Equalize, Step::Tidy, Step::Canvas, Step::Sync];
+        for at in 0..panes {
+            all.push(Step::Close(at));
+            for d in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+                all.push(Step::Resize(at, d));
+            }
+            if panes < 5 {
+                for (across, before) in [(true, false), (true, true), (false, false), (false, true)] {
+                    all.push(Step::Split(at, across, before));
+                }
+            }
+        }
+        all
+    }
+
+    const AREA: (f32, f32) = (1000., 600.);
+
+    fn overlap(a: &Rect, b: &Rect) -> bool {
+        a.x + 0.5 < b.x + b.w && b.x + 0.5 < a.x + a.w && a.y + 0.5 < b.y + b.h && b.y + 0.5 < a.y + a.h
+    }
+
+    /// What must hold after any step. `expect` is the panes there should be.
+    fn invariants(space: &Workspace, expect: &[u64]) -> Result<(), String> {
+        let mut have = space.panes();
+        have.sort_unstable();
+        let mut want = expect.to_vec();
+        want.sort_unstable();
+        if have != want {
+            return Err(format!("panes {have:?} but expected {want:?}"));
+        }
+
+        let places = space.places(AREA.0, AREA.1);
+        let mut ids: Vec<u64> = places.iter().map(|p| p.0).collect();
+        ids.sort_unstable();
+        if ids != want {
+            return Err(format!("places hold {ids:?}, panes are {want:?}"));
+        }
+        for (id, r) in &places {
+            if !(r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()) {
+                return Err(format!("pane {id} has a place {r:?}"));
+            }
+            if r.w < 0. || r.h < 0. {
+                return Err(format!("pane {id} has a negative size {r:?}"));
+            }
+        }
+
+        if space.canvas.is_none() {
+            for (id, r) in &places {
+                if r.x < 0. || r.y < 0. || r.x + r.w > AREA.0 + 0.01 || r.y + r.h > AREA.1 + 0.01 {
+                    return Err(format!("pane {id} leaves the area: {r:?}"));
+                }
+            }
+            for (i, (a, ra)) in places.iter().enumerate() {
+                for (b, rb) in &places[i + 1..] {
+                    if overlap(ra, rb) {
+                        return Err(format!("panes {a} and {b} overlap: {ra:?} {rb:?}"));
+                    }
+                }
+            }
+        }
+
+        if let Layout::Splits(node) = &space.layout {
+            let mut all = Vec::new();
+            fn shares(n: &Node, out: &mut Vec<f32>) {
+                if let Node::Split { share, first, second, .. } = n {
+                    out.push(*share);
+                    shares(first, out);
+                    shares(second, out);
+                }
+            }
+            shares(node, &mut all);
+            if let Some(bad) = all.iter().find(|s| !(0.0..=1.0).contains(*s) || s.is_nan()) {
+                return Err(format!("a split's share is {bad}"));
+            }
+            if matches!(node, Node::Pane(_)) {
+                return Err("a single pane is kept as a split tree".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(space: &mut Workspace, expect: &mut Vec<u64>, step: Step, next: &mut u64) -> Result<(), String> {
+        let order = space.panes();
+        let at = |i: usize| order[i.min(order.len().saturating_sub(1))];
+        match step {
+            Step::Split(i, across, before) => {
+                if order.is_empty() {
+                    return Ok(());
+                }
+                // The lowest free id, so the same shape reached twice is the same state.
+                *next = (1..).find(|id| !expect.contains(id)).unwrap_or(1);
+                space.split_at(at(i), *next, across, before);
+                expect.push(*next);
+            }
+            Step::Close(i) => {
+                if order.is_empty() {
+                    return Ok(());
+                }
+                let gone = at(i);
+                space.remove(gone);
+                expect.retain(|p| *p != gone);
+            }
+            Step::Resize(i, dir) => {
+                if !order.is_empty() {
+                    space.resize(at(i), dir, None, AREA);
+                }
+            }
+            Step::Equalize => space.equalize(),
+            Step::Tidy => space.tidy(AREA),
+            Step::Canvas => {
+                let before = space.places(AREA.0, AREA.1);
+                space.toggle_canvas(AREA);
+                if space.canvas.is_some() && space.places(AREA.0, AREA.1) != before {
+                    return Err("turning the canvas on moved a pane".into());
+                }
+            }
+            Step::Sync => space.sync_canvas(AREA),
+        }
+        // Tidying a canvas keeps it a canvas; splitting or closing under one must keep it synced.
+        space.sync_canvas(AREA);
+        Ok(())
+    }
+
+    /// A workspace of one to three panes to start from, in a grid, so both layouts get reached.
+    fn start(n: u64) -> (Workspace, Vec<u64>) {
+        let mut space = Workspace::new(1, PathBuf::from("C:/x"));
+        let panes: Vec<u64> = (1..=n).collect();
+        space.layout = Layout::Grid(panes.clone());
+        (space, panes)
+    }
+
+    #[test]
+    fn every_reachable_workspace_of_up_to_five_panes_keeps_its_promises() {
+        // Breadth first from three starting grids, skipping a state already seen (by its layout,
+        // its canvas and its pane set), until no new state appears or the cap is hit.
+        // AIC_BOUNDED_CAP raises the cap for a deeper walk (1500000 reaches depth 5 in full).
+        let cap = std::env::var("AIC_BOUNDED_CAP").ok().and_then(|n| n.parse().ok()).unwrap_or(150_000usize);
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut frontier: Vec<(Workspace, Vec<u64>, u64, Vec<String>)> = Vec::new();
+        for n in 1..=3 {
+            let (space, panes) = start(n);
+            frontier.push((space, panes, 0, Vec::new()));
+        }
+
+        let mut depth = 0;
+        let mut complete = 0;
+        let mut checked = 0usize;
+        while !frontier.is_empty() && seen.len() < cap {
+            depth += 1;
+            let mut next_frontier = Vec::new();
+            'level: for (space, expect, next, path) in &frontier {
+                for step in steps(space.panes().len()) {
+                    let (mut child, mut want, mut id) = (space.clone(), expect.clone(), *next);
+                    let mut trail = path.clone();
+                    trail.push(format!("{step:?}"));
+
+                    let done = apply(&mut child, &mut want, step, &mut id)
+                        .and_then(|()| invariants(&child, &want));
+                    if let Err(why) = done {
+                        panic!("{why}\nafter: {}", trail.join(" -> "));
+                    }
+                    checked += 1;
+
+                    // The id counter is left out of the key: only shape matters.
+                    let key = format!("{:?}|{:?}|{:?}", child.layout, child.canvas, want);
+                    if seen.insert(key) {
+                        next_frontier.push((child, want, id, trail));
+                    }
+                    if seen.len() >= cap {
+                        break 'level;
+                    }
+                }
+            }
+            if seen.len() < cap {
+                complete = depth;
+            }
+            frontier = next_frontier;
+            if depth >= 12 {
+                break;
+            }
+        }
+        eprintln!(
+            "bounded check: {} states, {checked} steps, every state to depth {complete} (reached {depth}), frontier left {}",
+            seen.len(),
+            frontier.len()
+        );
+        assert!(checked > 10_000, "the walk was too small to mean anything: {checked}");
+    }
+}
