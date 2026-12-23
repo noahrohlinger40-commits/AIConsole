@@ -110,6 +110,10 @@ async (a) => {
 
   // 3. Acting on elements
 
+  // Tell the page a value changed, as a person editing it would.
+  const fire = (el) => ['input', 'change'].forEach(
+    type => el.dispatchEvent(new Event(type, { bubbles: true })));
+
   const setValue = (el, value) => {
     if (el.isContentEditable) {
       el.textContent = value;
@@ -118,8 +122,7 @@ async (a) => {
       const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set;
       if (setter) setter.call(el, value); else el.value = value;
     }
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
+    fire(el);
   };
 
   const mouse = (el, type) => el.dispatchEvent(new MouseEvent(type, {
@@ -161,7 +164,7 @@ async (a) => {
     // would.
     announce_file_input: () => {
       const el = window.__aicFileInput;
-      ['input', 'change'].forEach(type => el.dispatchEvent(new Event(type, { bubbles: true })));
+      fire(el);
       return el.files.length;
     },
 
@@ -210,8 +213,7 @@ async (a) => {
       const option = [...el.options].find(o => o.value === a.value || o.text.trim() === a.value);
       if (!option) throw new Error('no option ' + a.value + ' in ' + a.selector);
       el.value = option.value;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
+      fire(el);
       return option.value;
     },
 
