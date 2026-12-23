@@ -52,6 +52,8 @@
 //   33. More commands for the command line and the socket (cmds.rs)
 //   34. More agents: hooks and resume (agentkit.rs)
 //   35. Agent commands: messages, sessions, fork, handoff, resume bindings (agentcli.rs)
+//   36. The right sidebar: files, find, sessions, feed, tasks, vault, todo, inbox (dock.rs)
+//   37. Drawing the right sidebar (dockview.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -66,6 +68,8 @@ mod cmds;
 mod comforts;
 mod config;
 mod defterm;
+mod dock;
+mod dockview;
 mod find;
 mod groups;
 mod links;
@@ -1331,6 +1335,8 @@ enum Shortcut {
     NewWindow,
     FullScreen,
     Quit,
+    /// The right sidebar: hide or show it (None), or show one panel (see 36).
+    Dock(Option<dock::Panel>),
 }
 
 /// Every shortcut the palette lists: the action, its name, and its keys as gpui writes them.
@@ -1444,6 +1450,16 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::FindInFolder, "Find text in this folder", "ctrl-alt-f"),
     (Shortcut::UndoSetting, "Undo the last setting change", ""),
     (Shortcut::ConfigDoctor, "Check the settings file", ""),
+    // The right sidebar and its panels (see 36).
+    (Shortcut::Dock(None), "Show or hide the right sidebar", "ctrl-alt-d"),
+    (Shortcut::Dock(Some(dock::Panel::Find)), "Search everywhere", "ctrl-alt-g"),
+    (Shortcut::Dock(Some(dock::Panel::Tasks)), "Task manager", "ctrl-alt-y"),
+    (Shortcut::Dock(Some(dock::Panel::Vault)), "Vault: past agent sessions", "ctrl-alt-h"),
+    (Shortcut::Dock(Some(dock::Panel::Inbox)), "Agent inbox", "ctrl-alt-i"),
+    (Shortcut::Dock(Some(dock::Panel::Todo)), "Todo list", "ctrl-alt-e"),
+    (Shortcut::Dock(Some(dock::Panel::Files)), "Files panel", ""),
+    (Shortcut::Dock(Some(dock::Panel::Sessions)), "Conversations panel", ""),
+    (Shortcut::Dock(Some(dock::Panel::Feed)), "Feed panel", ""),
 ];
 
 /// The app's shortcut for a key, if it is one: the settings file's keys first (see 21), then
@@ -1531,6 +1547,12 @@ fn default_shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-alt-shift-v" => Shortcut::PasteOneLine,
         "ctrl-alt-v" => Shortcut::PasteScreenshot,
         "ctrl-alt-f" => Shortcut::FindInFolder,
+        "ctrl-alt-d" => Shortcut::Dock(None),
+        "ctrl-alt-g" => Shortcut::Dock(Some(dock::Panel::Find)),
+        "ctrl-alt-y" => Shortcut::Dock(Some(dock::Panel::Tasks)),
+        "ctrl-alt-h" => Shortcut::Dock(Some(dock::Panel::Vault)),
+        "ctrl-alt-i" => Shortcut::Dock(Some(dock::Panel::Inbox)),
+        "ctrl-alt-e" => Shortcut::Dock(Some(dock::Panel::Todo)),
         "ctrl-shift-p" => Shortcut::Palette,
         "ctrl-shift-l" => Shortcut::OpenBrowser,
         "ctrl-alt-o" => Shortcut::PreviewFile,
@@ -3447,6 +3469,8 @@ struct AiConsole {
     side: sidebar::State,
     /// The settings window, the TextBoxes and the questions that go with them (see 31).
     set: settings_ui::State,
+    /// The right sidebar (see 36).
+    dock: dock::State,
 }
 
 impl AiConsole {
@@ -3503,6 +3527,7 @@ impl AiConsole {
             prompt: None,
             side: sidebar::State::default(),
             set: settings_ui::State::default(),
+            dock: dock::State::default(),
         };
         console.hear_deliveries(deliveries, window, cx);
 
@@ -3993,6 +4018,7 @@ impl AiConsole {
                 | Shortcut::ClearNotifications
                 | Shortcut::LastPrompt
                 | Shortcut::Prompt(_)
+                | Shortcut::Dock(_)
         );
         if !keeps_picker {
             self.picking = None;
@@ -4130,6 +4156,7 @@ impl AiConsole {
             Shortcut::NewWindow => self.new_window(cx),
             Shortcut::FullScreen => self.toggle_fullscreen(cx),
             Shortcut::Quit => self.quit(cx),
+            Shortcut::Dock(panel) => self.dock_run(panel, cx),
         }
     }
 
@@ -4429,6 +4456,11 @@ impl AiConsole {
 
         // The app's own keys never reach the program.
         if self.app_key(keystroke, cx) {
+            return;
+        }
+
+        // A box in the right sidebar that has the keys takes the rest (see 36).
+        if self.dock_key(keystroke, cx) {
             return;
         }
 
@@ -5036,8 +5068,14 @@ impl AiConsole {
                 }
                 cx.notify();
             }))
+            // A past session from the vault, let go here, continues in this pane.
+            .on_drop(cx.listener(move |console, dragged: &dock::DraggedSession, _, cx| {
+                console.resume_dropped(dragged, id, cx);
+                cx.notify();
+            }))
             .on_click(cx.listener(move |console, _, window, cx| {
                 console.focused = Some(id);
+                console.dock.typing = false;
                 window.focus(&console.focus);
                 cx.notify();
             }))
@@ -5305,6 +5343,7 @@ impl Render for AiConsole {
 
         let viewport = window.viewport_size();
         let sidebar_w = if self.sidebar_open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
+        let sidebar_w = sidebar_w + self.dock.width();
         let (w, h) = (f32::from(viewport.width) - sidebar_w, f32::from(viewport.height));
         let h = h - self.top_bar_height();
         self.area = (w, h);
@@ -5383,6 +5422,7 @@ impl Render for AiConsole {
             .child(self.web.background())
             .child(self.sidebar(cx))
             .child(panel)
+            .children(self.dock_view(cx))
             .children(self.notes_open.then(|| self.notes_panel(cx)))
             .children(self.palette_view(cx))
             .children(self.prompt_view(cx))
