@@ -175,9 +175,12 @@ pub fn from_json(list: &Value) -> Vec<MuxSession> {
 
 // 43.2 Starting a tab
 
-/// The program that starts a tab on a host: ssh with a terminal, or nothing for this PC.
-pub fn ssh_prefix(host: &str) -> Vec<String> {
-    vec!["ssh".into(), "-t".into(), host.into()]
+/// The program that starts a tab on a host: ssh with a terminal, or nothing for this PC. The
+/// host must be one `aiconsole ssh` accepts: a word like `-oProxyCommand=calc` would be an
+/// ssh option, not a host.
+pub fn ssh_prefix(host: &str) -> Result<Vec<String>, String> {
+    let remote = crate::ssh::Remote::parse(&[host.to_string()])?;
+    Ok(vec!["ssh".into(), "-t".into(), remote.target])
 }
 
 /// The words that start the client for one window. `front` is the ssh prefix (empty for this
@@ -283,6 +286,9 @@ fn run(args: &[String]) -> Result<String, String> {
     }
 
     // The listing: through a relay when there is one, else straight on this PC.
+    if let Some(host) = &host {
+        ssh_prefix(host)?;
+    }
     let relay = match (&host, &via) {
         (_, Some(via)) => Some(split_words(via)),
         (Some(host), None) => Some(
@@ -366,7 +372,7 @@ impl AiConsole {
             .filter_map(|w| w.as_str().map(String::from))
             .collect();
         let host = params["host"].as_str().map(String::from);
-        let front = host.as_deref().map(ssh_prefix).unwrap_or_default();
+        let front = host.as_deref().map(ssh_prefix).transpose()?.unwrap_or_default();
 
         let mut made = 0;
         for session in &sessions {
@@ -479,7 +485,7 @@ mod tests {
             "my work",
             &win,
             &["tmux".into()],
-            &ssh_prefix("dev@box"),
+            &ssh_prefix("dev@box").unwrap(),
         );
         assert_eq!(&words[..3], ["ssh", "-t", "dev@box"]);
         assert_eq!(words.len(), 4);
@@ -488,6 +494,14 @@ mod tests {
         assert!(words[3].contains(r" \; set-option"));
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
         assert_eq!(shell_quote("plain-1.2"), "plain-1.2");
+    }
+
+    #[test]
+    fn a_host_that_is_an_ssh_option_is_refused() {
+        assert_eq!(ssh_prefix("dev@box").unwrap(), ["ssh", "-t", "dev@box"]);
+        for bad in ["-oProxyCommand=calc", "-p", "a b", "box;calc", ""] {
+            assert!(ssh_prefix(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

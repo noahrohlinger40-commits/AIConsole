@@ -223,7 +223,8 @@ fn encode(text: &str) -> String {
 /// The host of an address, lower case, without port or sign-in part. None when it has none.
 pub fn host_of(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    // WebView2 reads a backslash as a slash, so it ends the authority too.
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
     let authority = authority.rsplit('@').next()?;
     let host = if let Some(end) = authority.find(']') {
         &authority[..=end]
@@ -259,8 +260,12 @@ fn glob(pattern: &str, text: &str) -> bool {
 pub fn rule_matches(rule: &str, url: &str) -> bool {
     let (rule, url) = (rule.to_ascii_lowercase(), url.trim().to_ascii_lowercase());
     if rule.contains("://") || rule.contains('/') {
-        // An address rule matches from its start.
-        return glob(&rule, &url) || glob(&format!("{rule}*"), &url);
+        // An address rule matches from its start, and to the end of a part of the address:
+        // "https://example.com" is not "https://example.com.evil.net" or "...com@evil.com".
+        if glob(&rule, &url) || rule.ends_with('/') {
+            return glob(&format!("{rule}*"), &url);
+        }
+        return ['/', '?', '#', ':'].iter().any(|end| glob(&format!("{rule}{end}*"), &url));
     }
     host_of(&url).is_some_and(|host| glob(&rule, &host))
 }
@@ -620,6 +625,27 @@ mod tests {
             "https://example.com/other"
         ));
         assert!(rule_matches("*://example.com/*", "http://example.com/x"));
+    }
+
+    #[test]
+    fn an_address_rule_ends_at_a_part_of_the_address() {
+        let rule = "https://example.com";
+        for ok in ["https://example.com", "https://example.com/x", "https://example.com:8443/",
+                   "https://example.com?q=1", "https://example.com#top"] {
+            assert!(rule_matches(rule, ok), "{ok}");
+        }
+        for bad in ["https://example.com@evil.com/", "https://example.com.evil.net/x",
+                    "https://example.comevil.net/"] {
+            assert!(!rule_matches(rule, bad), "{bad}");
+        }
+        assert!(!rule_matches("https://example.com/docs", "https://example.com/docs2"));
+    }
+
+    #[test]
+    fn a_backslash_ends_the_host_as_webview2_reads_it() {
+        let url = r"https://evil.com\@example.com/";
+        assert_eq!(host_of(url).as_deref(), Some("evil.com"));
+        assert!(!rule_matches("example.com", url));
     }
 
     #[test]

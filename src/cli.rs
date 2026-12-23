@@ -595,6 +595,92 @@ fn ports_folder(settings: &Path) -> PathBuf {
     settings.join("ports")
 }
 
+/// The current user's SID as an SDDL string ("S-1-5-21-..."), for a rule naming only them.
+fn user_sid_text() -> std::io::Result<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let other = |err: windows::core::Error| std::io::Error::other(err.to_string());
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(other)?;
+        let mut size = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut size);
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let room = Some(buffer.as_mut_ptr().cast());
+        let got = GetTokenInformation(token, TokenUser, room, size, &mut size);
+        let _ = CloseHandle(token);
+        got.map_err(other)?;
+
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        let mut text = windows::core::PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).map_err(other)?;
+        let sid = text.to_string().map_err(|err| std::io::Error::other(err.to_string()));
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        sid
+    }
+}
+
+/// Make `file` readable and writable by the current user alone. A new file inherits its
+/// folder's rules, which on this PC include other accounts such as the Codex sandbox's.
+fn owner_only(file: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    let other = |err: windows::core::Error| std::io::Error::other(err.to_string());
+    let rule = format!("D:P(A;;FA;;;{})", user_sid_text()?);
+    let rule: Vec<u16> = rule.encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            windows::core::PCWSTR(rule.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+        .map_err(other)?;
+
+        let (mut present, mut defaulted) = (windows::core::BOOL(0), windows::core::BOOL(0));
+        let mut acl: *mut ACL = std::ptr::null_mut();
+        let got = GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted);
+        let set = got.map_err(other).and_then(|()| {
+            // Protected: nothing is inherited from the folder.
+            let info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+            let code = SetNamedSecurityInfoW(
+                windows::core::PCWSTR(name.as_ptr()),
+                SE_FILE_OBJECT,
+                info,
+                None,
+                None,
+                Some(acl),
+                None,
+            );
+            code.ok().map_err(other)
+        });
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        set
+    }
+}
+
+/// Write a file that holds a token so that only the current user can read it: it is made
+/// empty, locked, and only then filled.
+pub fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::File::create(file)?;
+    owner_only(file)?;
+    std::fs::write(file, bytes)
+}
+
 /// Record a window's port and token (two lines) and its number (a third) so a CLI run
 /// outside it can find the window. The file is in the person's own settings folder, which
 /// other users can't read.
@@ -607,7 +693,7 @@ pub fn write_port_file(
     let folder = ports_folder(settings);
     std::fs::create_dir_all(&folder)?;
     let file = folder.join(format!("{}-{window}.txt", std::process::id()));
-    std::fs::write(file, format!("{port}\n{token}\n{window}"))
+    write_private(&file, format!("{port}\n{token}\n{window}").as_bytes())
 }
 
 /// Take one window's file away, as it closes.
@@ -2404,6 +2490,59 @@ mod tests {
     use super::*;
     use crate::tests::printed;
     use crate::{fresh_path, listen_for_hooks, start_hidden_terminal};
+
+    /// The SID text of each entry in a file's access list.
+    fn file_entries(file: &Path) -> Vec<String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Security::Authorization::{
+            ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+        };
+        use windows::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, PSECURITY_DESCRIPTOR, PSID,
+        };
+        let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+        let mut entries = Vec::new();
+        unsafe {
+            let mut acl: *mut ACL = std::ptr::null_mut();
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            let code = GetNamedSecurityInfoW(
+                windows::core::PCWSTR(name.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut acl),
+                None,
+                &mut descriptor,
+            );
+            assert!(code.is_ok(), "{code:?}");
+            let mut info = ACL_SIZE_INFORMATION::default();
+            let size = std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32;
+            let room = (&mut info as *mut ACL_SIZE_INFORMATION).cast();
+            GetAclInformation(acl, room, size, AclSizeInformation).unwrap();
+            for at in 0..info.AceCount {
+                let mut ace = std::ptr::null_mut();
+                GetAce(acl, at, &mut ace).unwrap();
+                let sid = PSID((&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast());
+                let mut text = windows::core::PWSTR::null();
+                ConvertSidToStringSidW(sid, &mut text).unwrap();
+                entries.push(text.to_string().unwrap());
+            }
+        }
+        entries
+    }
+
+    #[test]
+    fn a_token_file_is_readable_by_the_current_user_alone() {
+        let settings = std::env::temp_dir().join(format!("aic-private-{}", std::process::id()));
+        write_port_file(&settings, 4000, "secret", 1).unwrap();
+
+        let file = ports_folder(&settings).join(format!("{}-1.txt", std::process::id()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "4000\nsecret\n1");
+        assert_eq!(file_entries(&file), [user_sid_text().unwrap()], "who may open it");
+        let _ = std::fs::remove_dir_all(&settings);
+    }
 
     /// A stand-in for the window's command table: ping works, a chat needs its number.
     fn fake_table(method: &str, params: &Value) -> Result<Value, String> {

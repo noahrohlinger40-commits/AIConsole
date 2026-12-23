@@ -16,9 +16,9 @@
 //    scp has no shared connection on Windows, so it needs a key or an agent, never a
 //    password prompt (BatchMode makes it fail fast instead of hanging).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Keystroke};
@@ -249,6 +249,10 @@ fn copy_files(remote: &Remote, dir: Option<&str>, paths: &[PathBuf]) -> Result<S
 // only, never the commands that type into panes, since any user on the host can reach the
 // tunnel's port.
 
+/// The chats that were given a relay, so a pane that is on a host. The listener trusts the
+/// relay token for these chats only.
+pub type RelayChats = Arc<Mutex<HashSet<u64>>>;
+
 /// The first host port tried; a pane's port is this plus a number below 1000.
 const RELAY_BASE: u16 = 47000;
 
@@ -268,9 +272,10 @@ pub struct Relay {
 
 impl Relay {
     /// A pane's tunnel. `salt` changes the host's port after a drop, because the host may
-    /// still hold the old one until it notices the connection is gone.
-    pub fn new(chat: u64, local_port: u16, token: &str, salt: u32) -> Self {
-        let spread = (chat * 7 + u64::from(salt)) % 1000;
+    /// still hold the old one until it notices the connection is gone. `window` keeps two
+    /// windows' panes with the same chat id off the same port.
+    pub fn new(chat: u64, window: u32, local_port: u16, token: &str, salt: u32) -> Self {
+        let spread = (chat * 7 + u64::from(window) * 131 + u64::from(salt)) % 1000;
         let remote_port = RELAY_BASE + u16::try_from(spread).unwrap_or(0);
         Self { chat, local_port, remote_port, token: token.to_string() }
     }
@@ -432,7 +437,11 @@ pub fn install_script() -> String {
 /// A notice from a host's helper, as the listener reads it: a JSON request with the relay
 /// token that asks for `notify`. It becomes hook news the window reads with `notice_in`.
 /// None for anything else, which goes on to the command channel and its own token check.
-pub fn relayed_notice(line: &str, relay_token: &str) -> Option<(u64, String)> {
+pub fn relayed_notice(
+    line: &str,
+    relay_token: &str,
+    on_host: &dyn Fn(u64) -> bool,
+) -> Option<(u64, String)> {
     let request: Value = serde_json::from_str(line).ok()?;
     if relay_token.is_empty() || request.get("token")?.as_str()? != relay_token {
         return None;
@@ -443,6 +452,9 @@ pub fn relayed_notice(line: &str, relay_token: &str) -> Option<(u64, String)> {
 
     let params = request.get("params")?;
     let chat = params.get("chat")?.as_u64()?;
+    if !on_host(chat) {
+        return None;
+    }
     let text = |name: &str| params.get(name).and_then(Value::as_str).unwrap_or_default();
     let (title, subtitle, body) = (text("title"), text("subtitle"), text("body"));
     let body = if subtitle.is_empty() { body.to_string() } else { format!("{subtitle}: {body}") };
@@ -500,7 +512,13 @@ impl AiConsole {
     /// notifications when the app is listening.
     pub fn ssh_command(&self, remote: &Remote, chat: u64) -> Vec<String> {
         let salt = self.chats.iter().find(|live| live.id == chat).map_or(0, |live| live.ssh.tries);
-        let relay = self.port.map(|port| Relay::new(chat, port, &self.relay_token, salt));
+        let relay =
+            self.port.map(|port| Relay::new(chat, self.number, port, &self.relay_token, salt));
+        if relay.is_some()
+            && let Ok(mut known) = self.relay_chats.lock()
+        {
+            known.insert(chat);
+        }
         remote.ssh_words_with(relay.as_ref())
     }
 
@@ -843,7 +861,7 @@ mod tests {
     #[test]
     fn a_pane_with_a_relay_opens_the_tunnel_and_installs_the_helper() {
         let remote = Remote::parse(&words("me@lab -p 2222")).unwrap();
-        let relay = Relay::new(3, 51234, "ab12", 0);
+        let relay = Relay::new(3, 1, 51234, "ab12", 0);
         let ssh = remote.ssh_words_with(Some(&relay));
 
         // The tunnel, a terminal for the remote command, the host, then the command.
@@ -868,8 +886,10 @@ mod tests {
 
     #[test]
     fn each_pane_and_each_reconnect_gets_its_own_host_port() {
-        let port = |chat, salt| Relay::new(chat, 1, "t", salt).remote_port;
+        let port = |chat, salt| Relay::new(chat, 1, 1, "t", salt).remote_port;
         assert_ne!(port(1, 0), port(2, 0));
+        let other_window = Relay::new(1, 2, 1, "t", 0).remote_port;
+        assert_ne!(port(1, 0), other_window, "two windows, one chat id");
         assert_ne!(port(1, 0), port(1, 1));
         for chat in [0, 1, 999, 123_456] {
             assert!((RELAY_BASE..RELAY_BASE + 1000).contains(&port(chat, 5)));
@@ -892,15 +912,19 @@ mod tests {
             json!({ "id": 1, "token": token, "method": method, "params": params }).to_string()
         };
 
-        let (chat, news) = relayed_notice(&line("relay", "notify"), "relay").unwrap();
+        let (chat, news) = relayed_notice(&line("relay", "notify"), "relay", &|_| true).unwrap();
         assert_eq!(chat, 7);
         assert_eq!(notice_in(&news), Some(("Build".into(), "ci: ok".into())));
 
         // The app's own token, a guess, another method and an empty relay token are all out.
-        assert_eq!(relayed_notice(&line("main", "notify"), "relay"), None);
-        assert_eq!(relayed_notice(&line("relay", "pane.send"), "relay"), None);
-        assert_eq!(relayed_notice(&line("", "notify"), ""), None);
-        assert_eq!(relayed_notice("{broken", "relay"), None);
+        let any = |_| true;
+        assert_eq!(relayed_notice(&line("main", "notify"), "relay", &any), None);
+        assert_eq!(relayed_notice(&line("relay", "pane.send"), "relay", &any), None);
+        assert_eq!(relayed_notice(&line("", "notify"), "", &any), None);
+        assert_eq!(relayed_notice("{broken", "relay", &any), None);
+
+        // A chat that is not on a host is out, whatever the token.
+        assert_eq!(relayed_notice(&line("relay", "notify"), "relay", &|_| false), None);
 
         // Ordinary hook news is not a notice.
         assert_eq!(notice_in(r#"{"hook_event_name":"Stop"}"#), None);
@@ -971,8 +995,9 @@ mod tests {
 
         // The real listener, with a relay token the host is given.
         let (port, news, _calls) =
-            super::super::listen_with_relay("the-main-token", "the-relay-token").unwrap();
-        let mut relay = Relay::new(7, port, "the-relay-token", 0);
+            super::super::listen_with_relay("the-main-token", "the-relay-token", hosts(&[7]))
+                .unwrap();
+        let mut relay = Relay::new(7, 1, port, "the-relay-token", 0);
         relay.remote_port = port;
 
         let remote = Remote::parse(&words("me@lab")).unwrap();
@@ -1017,12 +1042,32 @@ mod tests {
 
     #[test]
     fn the_listener_drops_hook_news_with_a_wrong_token() {
-        let (port, news, _calls) = super::super::listen_with_relay("main", "relay").unwrap();
+        let (port, news, _calls) =
+            super::super::listen_with_relay("main", "relay", hosts(&[7])).unwrap();
         for first in ["7 guess\n", "7 relay\n", "7 main\n"] {
             let mut tell = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             let _ = write!(tell, "{first}{{\"hook_event_name\":\"Stop\"}}");
         }
         // Two of the three arrive; the guess does not.
         assert_eq!(news_arrives(&news, 3).len(), 2);
+    }
+
+    fn hosts(chats: &[u64]) -> RelayChats {
+        std::sync::Arc::new(Mutex::new(chats.iter().copied().collect()))
+    }
+
+    #[test]
+    fn the_relay_token_opens_news_only_for_a_chat_that_has_a_host() {
+        let (port, news, _calls) =
+            super::super::listen_with_relay("main", "relay", hosts(&[7])).unwrap();
+        // Chat 8 is a local pane: the relay token must not speak for it. The app's own
+        // token still does.
+        for first in ["8 relay\n", "7 relay\n", "8 main\n"] {
+            let mut tell = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _ = write!(tell, "{first}{{\"hook_event_name\":\"Stop\"}}");
+        }
+        let heard: Vec<u64> = news_arrives(&news, 3).iter().map(|(chat, _)| *chat).collect();
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        assert!(heard.contains(&7) && heard.contains(&8));
     }
 }

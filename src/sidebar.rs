@@ -674,11 +674,16 @@ impl Workspace {
         self.set_tabs(tabs);
     }
 
-    /// Every tab of `other` becomes a tab of the pane that holds `pane`, in order.
-    pub fn absorb(&mut self, other: &Workspace, pane: u64) {
+    /// Every tab of `other` becomes a tab of the pane that holds `pane`, in order. Says
+    /// whether it did: a host's panes stay with that host (see `ssh::remote_of`).
+    pub fn absorb(&mut self, other: &Workspace, pane: u64) -> bool {
+        if self.remote != other.remote {
+            return false;
+        }
         for tab in other.chats() {
             self.add_tab(pane, tab, usize::MAX);
         }
+        true
     }
 
     /// Swap two panes' places, each named by any of its tabs. Says whether it did.
@@ -738,6 +743,9 @@ impl AiConsole {
         if self.workspaces[to].panes().len() >= MAX_CHATS {
             return Err("that workspace has the most panes".into());
         }
+        if self.workspaces[from].remote != self.workspaces[to].remote {
+            return Err("it is on another host than that workspace".into());
+        }
 
         let (w, h) = self.area;
         let tabs = self.workspaces[from].detach(shown).ok_or("it is not in a pane")?;
@@ -788,7 +796,9 @@ impl AiConsole {
         }
 
         let other = self.workspaces[from].clone();
-        self.workspaces[to].absorb(&other, pane);
+        if !self.workspaces[to].absorb(&other, pane) {
+            return;
+        }
         self.drop_workspace(from);
 
         if let Some(&first) = other.chats().first() {
@@ -806,7 +816,10 @@ impl AiConsole {
     /// "Move pane to workspace X" for each other workspace, as lines of a pane's menu.
     pub fn join_items(&self, pane: u64) -> Vec<Item> {
         let own = self.workspaces.iter().position(|w| w.chats().contains(&pane));
-        let others = self.workspaces.iter().enumerate().filter(|&(at, _)| Some(at) != own);
+        let host = own.map(|at| &self.workspaces[at].remote);
+        let others = self.workspaces.iter().enumerate().filter(|&(at, workspace)| {
+            Some(at) != own && host.is_none_or(|host| *host == workspace.remote)
+        });
         let lines = others.take(8).map(|(_, workspace)| {
             let label = format!("Move pane to workspace {}", workspace.title());
             Item::new(label, Act::JoinPane(pane, workspace.id))
@@ -971,10 +984,22 @@ mod tests {
         let mut target = grid(1, &[10, 11]);
         let source = grid(2, &[20, 21]);
 
-        target.absorb(&source, 11);
+        assert!(target.absorb(&source, 11));
         assert_eq!(target.panes().len(), 2, "no new pane");
         assert_eq!(target.tabs_of(11).len(), 3, "the pane has its own tab and the two");
         assert!(target.chats().contains(&20) && target.chats().contains(&21));
+    }
+
+    #[test]
+    fn a_workspace_on_another_host_is_not_absorbed() {
+        let mut local = grid(1, &[10]);
+        let mut host = grid(2, &[20]);
+        host.remote = crate::ssh::Remote::parse(&["me@lab".to_string()]).ok();
+
+        assert!(!local.absorb(&host, 10), "an ssh pane would turn local");
+        assert_eq!(local.chats(), vec![10]);
+        assert!(!host.absorb(&local, 20), "a local pane would turn ssh");
+        assert_eq!(host.chats(), vec![20]);
     }
 
     #[test]
