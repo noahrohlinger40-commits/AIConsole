@@ -638,7 +638,7 @@ pub fn run(settings: &Path) -> i32 {
 
     let _ = std::fs::create_dir_all(settings);
     let info = json!({ "port": port, "token": host.token, "pid": std::process::id() });
-    if std::fs::write(info_file(settings), info.to_string()).is_err() {
+    if crate::cli::write_private(&info_file(settings), info.to_string().as_bytes()).is_err() {
         eprintln!("aiconsole: could not write host.json");
         return 1;
     }
@@ -677,13 +677,16 @@ pub fn run(settings: &Path) -> i32 {
 // 41.3 The window's side
 
 /// Whether panes keep their sessions in the background host: app.sessionHost in
-/// aiconsole.json, off unless it says true.
+/// aiconsole.json, off unless it says true. A separate copy (see shell::separate) never uses
+/// it: it is window 1 too, so its panes would share the main copy's session keys.
 pub fn enabled() -> bool {
-    enabled_in(&std::fs::read_to_string(crate::settings_file()).unwrap_or_default())
+    let text = std::fs::read_to_string(crate::settings_file()).unwrap_or_default();
+    enabled_in(&text, crate::shell::separate())
 }
 
-fn enabled_in(text: &str) -> bool {
-    config::read_json(text).unwrap_or_default()["app"]["sessionHost"].as_bool() == Some(true)
+fn enabled_in(text: &str, separate: bool) -> bool {
+    let on = config::read_json(text).unwrap_or_default()["app"]["sessionHost"].as_bool();
+    on == Some(true) && !separate
 }
 
 /// The key the next pane to start is known by, set by open_box and taken by the terminal's
@@ -1227,9 +1230,11 @@ mod tests {
 
     #[test]
     fn the_host_stays_off_unless_the_setting_says_true() {
-        assert!(!enabled_in(""));
-        assert!(!enabled_in(r#"{"app": {"sessionHost": false}}"#));
-        assert!(!enabled_in(r#"{"app": {"sessionHost": "yes"}}"#));
-        assert!(enabled_in("{\"app\": {\"sessionHost\": true, // on\n}}"));
+        assert!(!enabled_in("", false));
+        assert!(!enabled_in(r#"{"app": {"sessionHost": false}}"#, false));
+        assert!(!enabled_in(r#"{"app": {"sessionHost": "yes"}}"#, false));
+        assert!(enabled_in("{\"app\": {\"sessionHost\": true, // on\n}}", false));
+        // A separate copy does not share the host, whatever the setting says.
+        assert!(!enabled_in("{\"app\": {\"sessionHost\": true}}", true));
     }
 }
