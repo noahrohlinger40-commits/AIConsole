@@ -37,6 +37,7 @@
 //   18. Links (links.rs)
 //   19. Session restore (session.rs)
 //   20. Browser panes (browser.rs)
+//   20b. Browser settings, history and imports (browsercfg.rs)
 //   21. Other agents and the tmux shim (agents.rs)
 //   22. The window shell: tray, windows, links, updates (shell.rs)
 //   23. Default terminal: consoles handed over by Windows (defterm.rs)
