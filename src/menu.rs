@@ -61,6 +61,11 @@ pub enum Act {
     JoinPane(u64, u64),
     /// A command of the project's own settings file, by its place in it (see 31.8).
     Project(usize),
+    /// Save the layout, start a saved one, or choose a custom sidebar (see 41 and 42).
+    AskLayout,
+    Layout(usize),
+    Sidebar(usize),
+    SidebarDefault,
 }
 
 /// What a menu is about. Its id is a workspace's, a group's or a pane's (by its shown tab).
@@ -317,6 +322,10 @@ impl AiConsole {
             }
             Act::Paste => self.paste_clipboard(false, cx),
             Act::Project(index) => self.run_project(index, cx),
+            Act::AskLayout => self.ask_layout_name(),
+            Act::Layout(index) => self.run_layout(index, cx),
+            Act::Sidebar(index) => self.run_sidebar(Some(index)),
+            Act::SidebarDefault => self.run_sidebar(None),
             Act::SelectAll => {
                 if let Some(chat) = self.focused_chat() {
                     chat.select_all();

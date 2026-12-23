@@ -53,6 +53,9 @@
 //   33. More commands for the command line and the socket (cmds.rs)
 //   34. More agents: hooks and resume (agentkit.rs)
 //   35. Agent commands: messages, sessions, fork, handoff, resume bindings (agentcli.rs)
+//   40. Canvas layout, overview and tidy (freeform.rs)
+//   41. Layout templates (layouts.rs)
+//   42. Custom sidebars (customside.rs)
 //   36. The right sidebar: files, find, sessions, feed, tasks, vault, todo, inbox (dock.rs)
 //   37. Drawing the right sidebar (dockview.rs)
 
@@ -69,11 +72,14 @@ mod cli;
 mod cmds;
 mod comforts;
 mod config;
+mod customside;
 mod defterm;
 mod dock;
 mod dockview;
 mod find;
+mod freeform;
 mod groups;
+mod layouts;
 mod links;
 mod media;
 mod menu;
@@ -1333,6 +1339,12 @@ enum Shortcut {
     FindInFolder,
     UndoSetting,
     ConfigDoctor,
+    /// The canvas layout, its overview, tidy, and layouts as templates (see 40 and 41).
+    Canvas,
+    CanvasOverview,
+    Tidy,
+    SaveLayout,
+    SelectLayout,
     /// Another window, full screen, and quit the whole app (see 22).
     NewWindow,
     FullScreen,
@@ -1460,6 +1472,12 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::FindInFolder, "Find text in this folder", "ctrl-alt-f"),
     (Shortcut::UndoSetting, "Undo the last setting change", ""),
     (Shortcut::ConfigDoctor, "Check the settings file", ""),
+    // The canvas and layout templates (see 40 and 41).
+    (Shortcut::Canvas, "Canvas layout on or off", "ctrl-alt-c"),
+    (Shortcut::CanvasOverview, "Overview of every pane", "ctrl-alt-q"),
+    (Shortcut::Tidy, "Tidy panes into a grid", "ctrl-alt-u"),
+    (Shortcut::SaveLayout, "Save this layout as a template", "ctrl-alt-shift-l"),
+    (Shortcut::SelectLayout, "Start a saved layout", "ctrl-alt-l"),
     // The right sidebar and its panels (see 36).
     (Shortcut::Dock(None), "Show or hide the right sidebar", "ctrl-alt-d"),
     (Shortcut::Dock(Some(dock::Panel::Find)), "Search everywhere", "ctrl-alt-g"),
@@ -1557,6 +1575,11 @@ fn default_shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-alt-shift-v" => Shortcut::PasteOneLine,
         "ctrl-alt-v" => Shortcut::PasteScreenshot,
         "ctrl-alt-f" => Shortcut::FindInFolder,
+        "ctrl-alt-c" => Shortcut::Canvas,
+        "ctrl-alt-q" => Shortcut::CanvasOverview,
+        "ctrl-alt-u" => Shortcut::Tidy,
+        "ctrl-alt-shift-l" => Shortcut::SaveLayout,
+        "ctrl-alt-l" => Shortcut::SelectLayout,
         "ctrl-alt-d" => Shortcut::Dock(None),
         "ctrl-alt-g" => Shortcut::Dock(Some(dock::Panel::Find)),
         "ctrl-alt-y" => Shortcut::Dock(Some(dock::Panel::Tasks)),
@@ -2691,6 +2714,8 @@ struct Workspace {
     look: RowLook,
     /// The sidebar group it is in (see groups.rs).
     group: Option<u64>,
+    /// Its panes as free boxes, while the canvas is on (see freeform.rs).
+    canvas: Option<freeform::Canvas>,
 }
 
 impl Workspace {
@@ -2707,6 +2732,7 @@ impl Workspace {
             remote: None,
             look: RowLook::default(),
             group: None,
+            canvas: None,
         }
     }
 
@@ -2743,8 +2769,18 @@ impl Workspace {
         }
     }
 
-    /// Where every pane goes in an area `w` by `h`, as if none were zoomed.
+    /// Where every pane goes in an area `w` by `h`, as if none were zoomed. With the canvas
+    /// on, the free boxes decide.
     fn places(&self, w: f32, h: f32) -> Vec<(u64, Rect)> {
+        let base = self.base_places(w, h);
+        match &self.canvas {
+            Some(canvas) => canvas.placed(&base),
+            None => base,
+        }
+    }
+
+    /// The places the grid or the splits give, canvas or not.
+    fn base_places(&self, w: f32, h: f32) -> Vec<(u64, Rect)> {
         match &self.layout {
             Layout::Grid(panes) => grid_rects(panes, w, h),
             Layout::Splits(node) => {
@@ -3479,6 +3515,8 @@ struct AiConsole {
     side: sidebar::State,
     /// The settings window, the TextBoxes and the questions that go with them (see 31).
     set: settings_ui::State,
+    /// The overview, the canvas handles, the layout name box and the custom sidebar (see 40).
+    bsurf: freeform::State,
     /// The right sidebar (see 36).
     dock: dock::State,
 }
@@ -3537,6 +3575,7 @@ impl AiConsole {
             prompt: None,
             side: sidebar::State::default(),
             set: settings_ui::State::default(),
+            bsurf: freeform::State::default(),
             dock: dock::State::default(),
         };
         console.hear_deliveries(deliveries, window, cx);
@@ -4166,6 +4205,11 @@ impl AiConsole {
             Shortcut::FindInFolder => self.open_find_folder(),
             Shortcut::UndoSetting => self.undo_setting(),
             Shortcut::ConfigDoctor => self.open_doctor(),
+            Shortcut::Canvas => self.toggle_canvas(),
+            Shortcut::CanvasOverview => self.toggle_overview(),
+            Shortcut::Tidy => self.tidy_panes(),
+            Shortcut::SaveLayout => self.ask_layout_name(),
+            Shortcut::SelectLayout => self.open_layout_list(),
             Shortcut::NewWindow => self.new_window(cx),
             Shortcut::FullScreen => self.toggle_fullscreen(cx),
             Shortcut::Quit => self.quit(cx),
@@ -4409,6 +4453,19 @@ impl AiConsole {
     }
 
     fn key_down(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        // The layout name box takes every key; the overview takes Escape and lets only the
+        // app's own keys through (see 40).
+        if self.bsurf.naming.is_some() {
+            self.naming_key(keystroke, cx);
+            return;
+        }
+        if self.bsurf.overview && (keystroke.key == "escape" || shortcut(keystroke).is_none()) {
+            if keystroke.key == "escape" {
+                self.bsurf.overview = false;
+            }
+            return;
+        }
+
         // An open menu or the SSH host box takes every key (see 26).
         if self.menu.is_some() {
             self.menu_key(keystroke, cx);
@@ -4587,7 +4644,10 @@ impl AiConsole {
             cx.notify();
         }));
 
-        let workspaces = self.sidebar_rows(cx);
+        let workspaces = match self.custom_rows(cx) {
+            Some(rows) => rows,
+            None => self.sidebar_rows(cx),
+        };
         let palette = self.palette_button(cx);
 
         // Minimal mode has no top bar, so its ☰ sits here (see 29).
@@ -4890,6 +4950,7 @@ impl AiConsole {
         // A zoomed pane covers the dividers. A grid has them too, as its splits would.
         let mut dividers = Vec::new();
         if workspace.zoomed.is_none()
+            && workspace.canvas.is_none()
             && let Some(node) = workspace.as_splits()
         {
             node.dividers(room(w, h), &mut Vec::new(), &mut dividers);
@@ -4934,9 +4995,19 @@ impl AiConsole {
             .child(place.absolute().size_full())
             .children(boxes)
             .children(strips)
+            .children(self.canvas_handles(drawn, cx))
             .on_mouse_move(cx.listener(|console, event: &MouseMoveEvent, _, cx| {
                 let held = event.pressed_button == Some(MouseButton::Left);
                 if console.drag_divider(event.position, held) {
+                    cx.notify();
+                }
+                // A box dragged on the canvas redraws only while a handle is held.
+                let from = console.panes_at.get();
+                let at = (
+                    f32::from(event.position.x - from.x),
+                    f32::from(event.position.y - from.y),
+                );
+                if console.drag_canvas(at, held) {
                     cx.notify();
                 }
             }))
@@ -5360,6 +5431,7 @@ impl Render for AiConsole {
         let (w, h) = (f32::from(viewport.width) - sidebar_w, f32::from(viewport.height));
         let h = h - self.top_bar_height();
         self.area = (w, h);
+        self.canvas_frame();
 
         // The chat that has the keys, in a window in front, is being looked at.
         self.look_at_focused();
@@ -5383,6 +5455,8 @@ impl Render for AiConsole {
             || self.prompt.is_some()
             || self.side.ask.is_some()
             || self.set.modal()
+            || self.bsurf.overview
+            || self.bsurf.naming.is_some()
             || self.leaving.is_some();
         let covered = overlays || cx.has_active_drag();
         let shown: Vec<u64> = drawn.iter().map(|&(id, _)| id).filter(|_| !covered).collect();
@@ -5397,6 +5471,7 @@ impl Render for AiConsole {
                 .text_color(rgb(0x8b949e))
                 .child("Click + New chat or + Terminal to start.")
                 .into_any_element(),
+            None if self.bsurf.overview => self.overview_view(cx).into_any_element(),
             None => self.workspace_view(&drawn, cx).into_any_element(),
         };
 
@@ -5442,6 +5517,7 @@ impl Render for AiConsole {
             .children(self.leaving_prompt(cx))
             .children(self.ask_view(cx))
             .children(self.menu_view(cx))
+            .children(self.naming_view(cx))
             .children(self.set_views(cx))
     }
 }
