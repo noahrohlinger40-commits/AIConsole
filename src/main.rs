@@ -43,6 +43,8 @@
 //   24. Agent sleep (sleep.rs)
 //   25. Workspace groups (groups.rs)
 //   26. Menus and the top bar (menu.rs)
+//   27. Pictures in the terminal (media.rs)
+//   28. Preview and diff panes (panel.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -56,8 +58,10 @@ mod defterm;
 mod find;
 mod groups;
 mod links;
+mod media;
 mod menu;
 mod palette;
+mod panel;
 mod session;
 mod settings;
 mod shell;
@@ -785,6 +789,8 @@ struct ScreenReader {
     /// `read_changes` result matches them. Any other read clears the flags without a
     /// screen to keep, so after one the next `read_changes` reads every row.
     synced: bool,
+    /// The pictures in the rows shown (see 27).
+    pics: media::Pictures,
 }
 
 impl ScreenReader {
@@ -795,6 +801,7 @@ impl ScreenReader {
             cells: CellIterator::new().expect("could not start Ghostty's cell reader"),
             cursor_row: None,
             synced: false,
+            pics: media::Pictures::new(),
         }
     }
 
@@ -862,6 +869,7 @@ impl ScreenReader {
             y += 1;
         }
 
+        self.pics.read(&snapshot, terminal);
         snapshot.clean()?;
         Ok(screen)
     }
@@ -1238,6 +1246,9 @@ enum Shortcut {
     /// A browser as a new tab of the focused pane, and a browser pane's own keys (see 20).
     OpenBrowser,
     Browser(browser::PageKey),
+    /// Preview a file (it asks which) and show a folder's git diff, as new tabs (see 28).
+    PreviewFile,
+    OpenDiff,
     /// Mark the pane with the keys unread, or read (cmux's toggle unread).
     ToggleUnread,
     /// Every pane's notices seen; and the panel emptied (cmux's unbound pair).
@@ -1338,6 +1349,8 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::ReloadConfig, "Reload config", "ctrl-<"),
     (Shortcut::OpenSettings, "Open settings file", "ctrl-,"),
     (Shortcut::OpenBrowser, "Open browser (new tab)", "ctrl-shift-l"),
+    (Shortcut::PreviewFile, "Preview a file (new tab)", "ctrl-shift-o"),
+    (Shortcut::OpenDiff, "Show the git diff (new tab)", "ctrl-shift-g"),
     // A browser pane's own keys, caught only while it has the keys (see 20.3).
     (Shortcut::Browser(PageKey::Address), "Browser: address bar", "ctrl-l"),
     (Shortcut::Browser(PageKey::Back), "Browser: back", "ctrl-["),
@@ -1452,6 +1465,8 @@ fn default_shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-," => Shortcut::OpenSettings,
         "ctrl-shift-p" => Shortcut::Palette,
         "ctrl-shift-l" => Shortcut::OpenBrowser,
+        "ctrl-shift-o" => Shortcut::PreviewFile,
+        "ctrl-shift-g" => Shortcut::OpenDiff,
         "ctrl-alt-shift-u" => Shortcut::ToggleUnread,
         "ctrl-shift-j" => Shortcut::LastPrompt,
         "ctrl-shift-up" => Shortcut::Prompt(true),
@@ -1550,6 +1565,8 @@ struct LiveChat {
     asleep: bool,
     /// Counts the programs this pane has run, so a finished one's task stops (see 24).
     generation: u32,
+    /// Turns iTerm2's inline images into kitty ones before Ghostty reads them (see 27).
+    inline_images: media::Rewriter,
 }
 
 impl LiveChat {
@@ -1569,6 +1586,8 @@ impl LiveChat {
         };
         let mut terminal = Terminal::new(size).expect("could not start Ghostty's engine");
         config::apply(&mut terminal, &config::now());
+        media::init();
+        let _ = terminal.set_kitty_image_storage_limit(media::STORE_LIMIT);
 
         let info = RowInfo::new(hidden.pid);
 
@@ -1615,6 +1634,7 @@ impl LiveChat {
             touched: Instant::now(),
             asleep: false,
             generation: 0,
+            inline_images: media::Rewriter::new(),
         }
     }
 
@@ -1623,6 +1643,13 @@ impl LiveChat {
     fn feed(&mut self, bytes: &[u8]) -> Vec<Notice> {
         self.output_count += 1;
         self.touched = Instant::now();
+        let grid = media::Grid {
+            cols: u32::from(self.terminal.cols().unwrap_or(COLS)),
+            rows: u32::from(self.terminal.rows().unwrap_or(ROWS)),
+            cell_w: self.cell_px.0,
+            cell_h: self.cell_px.1,
+        };
+        let bytes = &self.inline_images.rewrite(bytes, grid);
         let notices = self.osc.scan(bytes);
         self.terminal.vt_write(bytes);
         self.take_marks();
@@ -2073,7 +2100,11 @@ impl LiveChat {
             div().whitespace_nowrap().child(text)
         });
 
-        screen.children(rows).children(self.scroll_bar(cx))
+        // Pictures lie over the text, at their cells (see 27).
+        let cell = (media::cell_width(), config::row_height());
+        let pictures = self.reader.pics.views((cfg.pad_x, cfg.pad_y), cell, self.cell_px.0 as f32);
+
+        screen.children(rows).children(pictures).children(self.scroll_bar(cx))
     }
 }
 
@@ -2848,7 +2879,9 @@ impl AiConsole {
     /// Back (false) or forward (true) to a pane that still exists.
     fn walk_trail(&mut self, forward: bool) {
         let alive = |id: u64| {
-            self.chats.iter().any(|chat| chat.id == id) || self.web.get(id).is_some()
+            self.chats.iter().any(|chat| chat.id == id)
+                || self.web.get(id).is_some()
+                || self.panels.get(id).is_some()
         };
         let to = if forward { self.trail.forward(alive) } else { self.trail.back(alive) };
         if let Some(pane) = to {
@@ -3256,6 +3289,8 @@ struct AiConsole {
     opening_tab: Option<u64>,
     /// The browser panes (see 20). They share the chats' ids and the workspaces' layouts.
     web: browser::Browsers,
+    /// The preview and diff panes (see 28). They share the chats' ids too.
+    panels: panel::Panels,
     /// Sounds, the taskbar, close warnings and the last prompt (see 11b).
     alerts: Alerts,
     /// This window's number, 1 for the first. Each window has workspaces of its own, and
@@ -3314,6 +3349,7 @@ impl AiConsole {
             last_save_error: None,
             opening_tab: None,
             web: browser::Browsers::new(window, cx),
+            panels: panel::Panels::default(),
             alerts,
             number,
             handle: window.window_handle().downcast().expect("the window shows an AiConsole"),
@@ -3869,6 +3905,13 @@ impl AiConsole {
                 }
             }
             Shortcut::Browser(key) => self.browser_page_key(key),
+            Shortcut::PreviewFile => self.pick_preview(cx),
+            Shortcut::OpenDiff => {
+                let folder = self.diff_folder();
+                if let Err(problem) = self.open_diff(&folder, self.focused_pane(), cx) {
+                    self.problem = Some(problem.into());
+                }
+            }
             Shortcut::ToggleUnread => {
                 if let Some(pane) = self.focused {
                     self.toggle_unread(pane);
@@ -4108,6 +4151,7 @@ impl AiConsole {
         self.chats.retain(|chat| chat.id != id);
         let mut shown = None;
         self.web.close(id);
+        self.panels.close(id);
         for workspace in &mut self.workspaces {
             shown = shown.or(workspace.remove(id));
         }
@@ -4190,7 +4234,7 @@ impl AiConsole {
         }
 
         // A browser pane takes its own keys (see 20).
-        if self.browser_key(keystroke, cx) {
+        if self.browser_key(keystroke, cx) || self.panel_key(keystroke, cx) {
             return;
         }
 
@@ -4451,7 +4495,11 @@ impl AiConsole {
                     (Some(chat), _) => chat_dot(chat, focused),
                     (None, Some(browser)) if open => self.browser_row(browser, open, cx).ml_3(),
                     (None, Some(browser)) => self.browser_row(browser, open, cx),
-                    (None, None) => return None,
+                    (None, None) => {
+                        let panel = self.panels.get(pane)?;
+                        let row = self.panel_row(panel, open, cx);
+                        if open { row.ml_3() } else { row }
+                    }
                 };
 
                 let row = look.id(("chat", pane as usize)).cursor_pointer();
@@ -4539,6 +4587,9 @@ impl AiConsole {
             .filter_map(|&(id, place)| {
                 if let Some(browser) = self.web.get(id) {
                     return Some(self.browser_box(browser, place, cx));
+                }
+                if let Some(panel) = self.panels.get(id) {
+                    return Some(self.panel_box(panel, place, cx));
                 }
                 let chat = self.chats.iter().find(|chat| chat.id == id)?;
                 Some(self.chat_box(chat, place, cx))
@@ -4967,6 +5018,7 @@ impl Render for AiConsole {
             self.trail.note(id);
         }
         let cell_w = cell_advance(window);
+        media::set_cell_width(cell_w);
         let cell_px = (cell_w.round() as u32, config::row_height() as u32);
 
         // Each group's members sit together in the list (see groups.rs).
@@ -5217,7 +5269,10 @@ impl AiConsole {
     fn tab_label(&self, id: u64) -> SharedString {
         match self.chats.iter().find(|chat| chat.id == id) {
             Some(chat) => chat.label(),
-            None => self.web.get(id).map(browser::Browser::label).unwrap_or_default(),
+            None => match self.panels.get(id) {
+                Some(panel) => panel.label(),
+                None => self.web.get(id).map(browser::Browser::label).unwrap_or_default(),
+            },
         }
     }
 
