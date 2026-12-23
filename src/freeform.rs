@@ -938,4 +938,12 @@ mod tests {
         shifted.reveal(1, AREA);
         assert_eq!(shifted.pan, (-300., 0.));
     }
+
+    #[test]
+    fn a_box_only_just_past_the_bottom_edge_still_moves() {
+        // Its bottom edge is 600, 8 past the gap line at 592.
+        let mut edge = panned(100., 400., 100., 200., (0., 0.));
+        edge.reveal(1, AREA);
+        assert_eq!(edge.pan, (0., -8.));
+    }
 }
