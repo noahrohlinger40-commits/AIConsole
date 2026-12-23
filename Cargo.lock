@@ -51,6 +51,7 @@ dependencies = [
  "async-channel 2.5.0",
  "ghostty-vt",
  "gpui",
+ "image",
  "portable-pty",
  "proptest",
  "raw-window-handle",

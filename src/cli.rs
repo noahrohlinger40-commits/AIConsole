@@ -271,6 +271,25 @@ impl AiConsole {
             // A workspace whose panes run ssh to a host, and a file copied to it (see ssh.rs).
             "workspace.ssh" => self.ssh_call(params, cx),
 
+            // A file's preview or a folder's git diff, as a new tab (see 24).
+            "preview.open" | "diff.open" => self.panel_call(method, params, cx),
+
+            // A picture drawn in a terminal by kitty graphics (see 23).
+            "chat.image" => {
+                let path = text_param(params, "path")?;
+                let side = |name: &str| {
+                    number_param(params, name).ok().map(|n| n.clamp(1, 500) as u32)
+                };
+                let (cols, rows) = (side("cols"), side("rows"));
+                let chat = self.chat_mut(params)?;
+                let (bytes, id) = chat.inline_images.picture(Path::new(path), cols, rows)?;
+                chat.feed(&bytes);
+
+                // The command prints this many lines, so the shell lands below the picture.
+                let lines = chat.reader.pics.rows_of(id).unwrap_or(1);
+                Ok(json!({ "rows": lines }))
+            }
+
             "chat.upload" => {
                 let id = self.known_chat(params)?;
                 let file = text_param(params, "path")?;
@@ -300,7 +319,10 @@ impl AiConsole {
 
     fn known_chat(&self, params: &Value) -> Result<u64, String> {
         let id = number_param(params, "chat")?;
-        if self.chats.iter().any(|chat| chat.id == id) || self.web.get(id).is_some() {
+        let is_pane = self.chats.iter().any(|chat| chat.id == id)
+            || self.web.get(id).is_some()
+            || self.panels.get(id).is_some();
+        if is_pane {
             return Ok(id);
         }
         Err(format!("no chat {id}"))
@@ -318,6 +340,7 @@ impl AiConsole {
     fn chat_list(&self) -> Value {
         let ids = self.chats.iter().map(|chat| chat.id);
         let ids = ids.chain(self.web.list.iter().map(|browser| browser.id));
+        let ids = ids.chain(self.panels.list.iter().map(|panel| panel.id));
         let rows = ids.filter_map(|id| {
             let mut row = self.pane_json(id)?;
             row["workspace"] = json!(self.workspace_of(id).map(|at| self.workspaces[at].id));
@@ -692,6 +715,9 @@ const HELP: &[(&str, &str, &str)] = &[
     ("check-update", "", "ask GitHub whether a newer release is out"),
     ("rename-workspace", "NAME [--workspace N]", "rename a workspace"),
     ("browser", "[surface:N] COMMAND [ARGS]", "drive a browser: open, navigate, click, ..."),
+    ("image", "FILE [--cols N] [--rows N]", "draw a picture in a pane (kitty graphics)"),
+    ("preview", "FILE", "show a text file (line numbers) or a picture in a new tab"),
+    ("diff", "[FOLDER]", "show the git diff of a folder, staged and unstaged, in a new tab"),
     ("completion", "powershell", "print the PowerShell tab-completion script"),
     ("help", "", "print this list"),
 ];
@@ -746,6 +772,17 @@ pub fn completion_script() -> String {
         names.join(", "),
         flags.join(", ")
     )
+}
+
+/// A path as the app should read it: one typed relative to `folder` (where the command ran)
+/// is joined to it, since the app's own folder is somewhere else.
+fn from_folder(folder: &str, typed: &str) -> String {
+    let typed = typed.trim_matches('"');
+    let path = std::path::Path::new(typed);
+    if path.is_absolute() || folder.is_empty() {
+        return typed.to_string();
+    }
+    std::path::Path::new(folder).join(path).display().to_string()
 }
 
 /// Drop the null values of a params object, so a flag left off is simply absent.
@@ -924,6 +961,26 @@ pub fn build_call(
         "new-workspace" => ("workspace.new", json!({})),
         "ssh" => ("workspace.ssh", json!({ "args": words, "name": flag("name") })),
         "upload" => ("chat.upload", json!({ "chat": target()?, "path": said })),
+        "image" => {
+            if words.is_empty() {
+                return Err("which picture? give its path".into());
+            }
+            let params = json!({
+                "chat": target()?, "path": from_folder(folder, &said),
+                "cols": flag("cols"), "rows": flag("rows"),
+            });
+            ("chat.image", params)
+        }
+        "preview" => {
+            if words.is_empty() {
+                return Err("which file? give its path".into());
+            }
+            ("preview.open", json!({ "path": from_folder(folder, &said), "chat": own() }))
+        }
+        "diff" => {
+            let at = if said.is_empty() { folder.to_string() } else { from_folder(folder, &said) };
+            ("diff.open", json!({ "folder": at, "chat": own() }))
+        }
         // `select-workspace 3` or `select-workspace --workspace 3`.
         "select-workspace" => ("workspace.select", json!({ "workspace": workspace()? })),
         "close-workspace" => ("workspace.close", json!({ "workspace": workspace()? })),
@@ -1005,7 +1062,11 @@ pub fn render(method: &str, result: &Value) -> String {
             lines.join("\n")
         }
         "workspace.new" => format!("workspace {}", result["workspace"]),
-        "surface.new" => format!("surface {}", result["surface"]),
+        "chat.image" => {
+            let rows = result["rows"].as_u64().unwrap_or(1) as usize;
+            "\n".repeat(rows.saturating_sub(1))
+        }
+        "surface.new" | "preview.open" | "diff.open" => format!("surface {}", result["surface"]),
         "surface.list" | "pane.surfaces" => {
             let rows = result.as_array().map(Vec::as_slice).unwrap_or_default();
             let lines: Vec<String> = rows
@@ -1373,6 +1434,7 @@ const METHODS: &[&str] = &[
     "sidebar.clear_log", "sidebar.state",
     "workspace.list", "workspace.current", "workspace.new", "workspace.create",
     "workspace.select", "workspace.close", "workspace.rename", "workspace.ssh", "chat.upload",
+    "preview.open", "diff.open", "chat.image",
     "window.info", "window.new", "window.show", "window.fullscreen", "window.url",
 ];
 
@@ -1823,6 +1885,20 @@ impl AiConsole {
                 "unread": 0,
                 "folder": browser.url(),
                 "url": browser.url(),
+            }));
+        }
+
+        if let Some(panel) = self.panels.get(id) {
+            let is_diff = matches!(panel.body, crate::panel::Body::Diff(_));
+            let kind = if is_diff { "diff" } else { "preview" };
+            return Some(json!({
+                "id": id,
+                "kind": kind,
+                "name": panel.label().as_ref(),
+                "status": kind,
+                "focused": focused,
+                "unread": 0,
+                "folder": panel.path().display().to_string(),
             }));
         }
 

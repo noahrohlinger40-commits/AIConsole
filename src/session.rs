@@ -99,6 +99,9 @@ pub enum Kind {
     Codex,
     Shell,
     Browser,
+    /// A file's preview and a folder's diff: the path is in `folder` (see 24).
+    Preview,
+    Diff,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -158,6 +161,8 @@ fn pane_to_json(pane: &PaneSave) -> Value {
         Kind::Codex => "codex",
         Kind::Shell => "shell",
         Kind::Browser => "browser",
+        Kind::Preview => "preview",
+        Kind::Diff => "diff",
     };
     let mut json = json!({
         "kind": kind,
@@ -193,6 +198,8 @@ fn pane_from_json(json: &Value) -> Option<PaneSave> {
         "codex" => Kind::Codex,
         "shell" => Kind::Shell,
         "browser" => Kind::Browser,
+        "preview" => Kind::Preview,
+        "diff" => Kind::Diff,
         _ => return None,
     };
     let agent = json.get("agent").and_then(|agent| {
@@ -696,6 +703,22 @@ impl AiConsole {
                 url: Some(browser.url()),
             });
         }
+        if let Some(panel) = self.panels.get(id) {
+            return Some(PaneSave {
+                kind: match panel.body {
+                    crate::panel::Body::Diff(_) => Kind::Diff,
+                    _ => Kind::Preview,
+                },
+                model: String::new(),
+                folder: panel.path().display().to_string(),
+                name: String::new(),
+                agent: None,
+                scrollback: None,
+                title: None,
+                renamed: None,
+                url: None,
+            });
+        }
         let chat = self.chats.iter().find(|chat| chat.id == id)?;
         let kind = match chat.tool {
             Some(tool) if tool == CLAUDE => Kind::Claude,
@@ -738,6 +761,16 @@ impl AiConsole {
         if pane.kind == Kind::Browser {
             let url = pane.url.as_deref().filter(|url| crate::browser::is_web_address(url));
             return self.open_browser(None, url.unwrap_or_default()).ok();
+        }
+
+        // A preview or a diff opens its file or folder again as a tab, if it is still there.
+        if matches!(pane.kind, Kind::Preview | Kind::Diff) {
+            let at = PathBuf::from(&pane.folder);
+            let tab_of = self.opening_tab.take();
+            return match pane.kind {
+                Kind::Preview => self.open_preview(&at, tab_of).ok(),
+                _ => self.open_diff(&at, tab_of, cx).ok(),
+            };
         }
 
         // A folder that is gone starts in the workspace's folder, or home, never nowhere.
@@ -1376,7 +1409,9 @@ mod props {
 
     fn pane() -> impl Strategy<Value = PaneSave> {
         (
-            prop::sample::select(vec![Kind::Claude, Kind::Codex, Kind::Shell, Kind::Browser]),
+            prop::sample::select(vec![
+                Kind::Claude, Kind::Codex, Kind::Shell, Kind::Browser, Kind::Preview, Kind::Diff,
+            ]),
             (text(), text(), text()),
             prop::option::of((text(), "[a-zA-Z0-9][a-zA-Z0-9_-]{0,19}")),
             prop::option::of("[a-z \n]{0,30}"),
