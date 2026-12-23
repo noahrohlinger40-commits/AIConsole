@@ -1398,7 +1398,8 @@ impl AiConsole {
     }
 }
 
-fn capital(text: &str) -> String {
+/// The text with its first letter in capitals.
+pub(crate) fn capital(text: &str) -> String {
     let mut letters = text.chars();
     letters.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(letters).collect()

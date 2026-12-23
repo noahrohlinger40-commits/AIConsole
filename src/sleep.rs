@@ -85,7 +85,9 @@ impl AiConsole {
                 looks = looks.wrapping_add(1);
 
                 let alive = this.update(cx, |console, cx| {
-                    let mut changed = console.wake_focused(cx);
+                    // The pane that has the keys wakes if it sleeps.
+                    let focused = console.focused;
+                    let mut changed = focused.is_some_and(|id| console.wake_chat(id, cx));
                     if looks.is_multiple_of(LOOKS_PER_SLEEP_CHECK) {
                         changed |= console.sleep_idle();
                     }
@@ -140,14 +142,6 @@ impl AiConsole {
         chat.asleep = true;
         chat.status = Status::Asleep;
         let _ = chat.hidden.killer.kill();
-    }
-
-    /// The pane that has the keys wakes if it sleeps. True when it did.
-    fn wake_focused(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(id) = self.focused else {
-            return false;
-        };
-        self.wake_chat(id, cx)
     }
 
     /// Start a sleeping pane's agent again from its session. True when it started.
