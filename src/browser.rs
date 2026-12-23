@@ -1004,7 +1004,7 @@ impl AiConsole {
             .child(back)
             .child(forward)
             .child(reload)
-            .child(self.address_bar(browser, cx))
+            .child(self.address_bar(browser, place.w, cx))
             .child(self.new_tab_icon(id, cx))
             .child(devtools)
             .child(zoom)
@@ -1012,7 +1012,7 @@ impl AiConsole {
 
         let tabs = self.workspaces[self.active].tabs_of(id).len() > 1;
         let strip = tabs.then(|| {
-            let strip = self.pane_title(id, String::new(), cx);
+            let strip = self.pane_title(id, String::new(), 0., cx);
             let line = div().h(px(HEADER)).flex().items_center().border_b_1();
             line.border_color(rgb(0x30363d)).child(strip)
         });
@@ -1065,12 +1065,19 @@ impl AiConsole {
 
     /// The address: what is typed in a blue frame while typing (the old address faint until
     /// the first key), else the page's address. A click starts typing.
-    fn address_bar(&self, browser: &Browser, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn address_bar(&self, browser: &Browser, pane_w: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = browser.id;
         let url = browser.url();
         let (words, color, frame) = match &browser.typing {
             Some(typed) if typed.is_empty() => (url, 0x484f58, 0x388bfd),
-            Some(typed) => (format!("{typed}▏"), TEXT, 0x388bfd),
+            Some(typed) => {
+                // Seven signs and the box's edges take the rest of the top line; what is typed
+                // shows its end behind a "…" when it is longer than what is left.
+                let room = (pane_w - 16. - 2. - 7. * 22. - 16.).max(40.);
+                let shown = format!("{typed}▏");
+                let fitted = crate::sidebar::tail_fit(&shown, gpui::px(room), crate::MONO, cx);
+                (fitted, TEXT, 0x388bfd)
+            }
             None => (url, TEXT, 0x30363d),
         };
 

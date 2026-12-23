@@ -112,6 +112,7 @@ impl AiConsole {
     /// Ctrl+Shift+, or a changed file: read the config again and give it to every pane.
     pub fn reload_config(&mut self) {
         let problems = settings::reload();
+        crate::sidebar::reload();
         if let Some(first) = problems.first() {
             self.problem = Some(first.clone().into());
         }

@@ -200,7 +200,9 @@ impl AiConsole {
         let typed = if find.query.is_empty() {
             div().w(px(150.)).min_w_0().truncate().text_color(rgb(0x6e7681)).child("Find")
         } else {
-            div().w(px(150.)).min_w_0().truncate().child(format!("{}▏", find.query))
+            let typed = format!("{}▏", find.query);
+            let words = crate::sidebar::tail_fit(&typed, px(146.), crate::MONO, cx);
+            div().w(px(150.)).min_w_0().truncate().child(words)
         };
         let count = div().flex_none().text_color(rgb(0x8b949e)).child(find.count());
 
