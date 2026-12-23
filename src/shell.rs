@@ -1229,7 +1229,7 @@ mod tests {
     #[test]
     fn the_entries_reach_the_registry_and_go_again() {
         // A scratch key of its own, so the real aiconsole:// links are never touched.
-        let root = format!(r"Software\AIConsoleTest{}", std::process::id());
+        let root = format!(r"Software\AIConsoleTest-links-{}", std::process::id());
         write_links(&root, r"C:\x\aiconsole.exe").unwrap();
 
         let open = format!(r"{root}\shell\open\command");

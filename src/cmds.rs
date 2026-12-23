@@ -605,8 +605,10 @@ impl AiConsole {
                     None => 1,
                 };
                 let (index, pane) = self.place_of(pane)?;
+                // Each step moves as far as one press of the resize key does.
+                let step = crate::settings::panes().resize_step_px;
                 for _ in 0..amount {
-                    self.workspaces[index].resize(pane, dir);
+                    self.workspaces[index].resize(pane, dir, step, self.area);
                 }
                 Ok(json!({}))
             }
@@ -2526,7 +2528,7 @@ mod tests {
     /// The registry steps against a scratch key of their own, so the real PATH is never touched.
     #[test]
     fn the_install_step_writes_shims_and_a_path_entry() {
-        let scratch = format!(r"Software\AIConsoleTest{}", std::process::id());
+        let scratch = format!(r"Software\AIConsoleTest-install-{}", std::process::id());
         let key = format!(r"{scratch}\Environment");
         let settings = std::env::temp_dir().join(format!("aic-install-{}", std::process::id()));
 
