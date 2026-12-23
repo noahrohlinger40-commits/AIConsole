@@ -12,7 +12,7 @@
 // workspace; an empty workspace takes it in place. On the command line:
 //   aiconsole save-layout NAME        aiconsole select-layout NAME        aiconsole layouts
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::Context;
 use serde_json::{Value, json};
@@ -135,12 +135,22 @@ fn folder() -> PathBuf {
 }
 
 fn file(name: &str) -> PathBuf {
-    folder().join(format!("{name}.json"))
+    json_file(&folder(), name)
+}
+
+/// The path of `name.json` in a folder.
+pub(crate) fn json_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.json"))
 }
 
 /// The saved layouts' names, in order.
 pub fn names() -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(folder()) else {
+    json_names(&folder())
+}
+
+/// The names of the `.json` files in a folder, sorted without regard to case.
+pub(crate) fn json_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut names: Vec<String> = entries

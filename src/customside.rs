@@ -246,24 +246,12 @@ fn folder() -> PathBuf {
 }
 
 fn file(name: &str) -> PathBuf {
-    folder().join(format!("{name}.json"))
+    crate::layouts::json_file(&folder(), name)
 }
 
 /// The sidebar files' names, in order.
 pub fn names() -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(folder()) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            (path.extension()?.to_str()? == "json")
-                .then(|| path.file_stem()?.to_str().map(String::from))?
-        })
-        .collect();
-    names.sort_by_key(|name| name.to_lowercase());
-    names
+    crate::layouts::json_names(&folder())
 }
 
 /// The chosen sidebar, and its file as last read.
