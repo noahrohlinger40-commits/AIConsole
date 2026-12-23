@@ -71,7 +71,7 @@ use async_channel::{Receiver, Sender};
 use browser::PageKey;
 use ghostty_vt::key::{self, Action, Encoder, Key, Mods};
 use ghostty_vt::{mouse, paste};
-use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
+use ghostty_vt::render::{CellIterator, Dirty, RenderState, RowIteration, RowIterator};
 use ghostty_vt::screen::{CellWide, RowSemanticPrompt};
 use ghostty_vt::style::RgbColor;
 use ghostty_vt::terminal::{Mode, Point as TermPoint, PointCoordinate, ScrollViewport};
@@ -750,6 +750,9 @@ struct ScreenRow {
     starts: Vec<usize>,
     /// The line goes on in the next row (it filled this one and wrapped).
     wrapped: bool,
+    /// What gpui draws for `pieces`, made once when the row is read, so a frame that only
+    /// repaints an unchanged row does not build it again.
+    runs: Vec<TextRun>,
 }
 
 /// Ghostty's tools for walking the screen row by row and cell by cell.
@@ -758,6 +761,13 @@ struct ScreenReader {
     state: RenderState,
     rows: RowIterator,
     cells: CellIterator,
+    /// The row the cursor was drawn on at the last read: the cursor is painted into its row,
+    /// so that row changes when the cursor leaves it, even if Ghostty did not mark it.
+    cursor_row: Option<u16>,
+    /// Ghostty's dirty flags say what changed since the last read, and only the last
+    /// `read_changes` result matches them. Any other read clears the flags without a
+    /// screen to keep, so after one the next `read_changes` reads every row.
+    synced: bool,
 }
 
 impl ScreenReader {
@@ -766,19 +776,40 @@ impl ScreenReader {
             state: RenderState::new().expect("could not start Ghostty's screen reader"),
             rows: RowIterator::new().expect("could not start Ghostty's row reader"),
             cells: CellIterator::new().expect("could not start Ghostty's cell reader"),
+            cursor_row: None,
+            synced: false,
         }
     }
 
     /// Read every row with its colors. A problem shows as one row saying what went wrong.
     fn read(&mut self, terminal: &Terminal) -> Vec<ScreenRow> {
-        self.try_read(terminal).unwrap_or_else(|err| {
+        self.synced = false;
+        self.read_rows(terminal, Vec::new())
+    }
+
+    /// `read` for the screen the chat shows: a row Ghostty says did not change is moved over
+    /// from `previous` (what this call returned last time) instead of being read again.
+    fn read_changes(&mut self, terminal: &Terminal, previous: Vec<ScreenRow>) -> Vec<ScreenRow> {
+        let previous = if self.synced { previous } else { Vec::new() };
+        self.synced = true;
+        self.read_rows(terminal, previous)
+    }
+
+    fn read_rows(&mut self, terminal: &Terminal, previous: Vec<ScreenRow>) -> Vec<ScreenRow> {
+        self.try_read(terminal, previous).unwrap_or_else(|err| {
+            self.synced = false;
             let text: SharedString = format!("Ghostty error: {err:?}").into();
             let pieces = vec![Piece { len: text.len(), look: Look::default() }];
-            vec![ScreenRow { text, pieces, starts: Vec::new(), wrapped: false }]
+            let runs = pieces.iter().map(text_run).collect();
+            vec![ScreenRow { text, pieces, starts: Vec::new(), wrapped: false, runs }]
         })
     }
 
-    fn try_read(&mut self, terminal: &Terminal) -> ghostty_vt::error::Result<Vec<ScreenRow>> {
+    fn try_read(
+        &mut self,
+        terminal: &Terminal,
+        previous: Vec<ScreenRow>,
+    ) -> ghostty_vt::error::Result<Vec<ScreenRow>> {
         let snapshot = self.state.update(terminal)?;
         let cursor = snapshot.cursor()?;
         let cursor_at = cursor
@@ -786,71 +817,97 @@ impl ScreenReader {
             .filter(|_| cursor.visible)
             .map(|at| (at.x, at.y));
 
+        // Rows can be kept only when Ghostty reports a partial change to the same size of
+        // screen, and the view is at the newest lines (a scrolled view is read whole).
+        let same_size = previous.len() == usize::from(snapshot.rows()?);
+        let partial = snapshot.dirty()? != Dirty::Full;
+        let reuse = same_size && partial && terminal.is_viewport_active().unwrap_or(false);
+        let mut previous: Vec<Option<ScreenRow>> = if reuse {
+            previous.into_iter().map(Some).collect()
+        } else {
+            Vec::new()
+        };
+        let cursor_rows = [self.cursor_row, cursor_at.map(|(_, y)| y)];
+        self.cursor_row = cursor_at.map(|(_, y)| y);
+
         let mut screen = Vec::new();
         let mut row_iter = self.rows.update(&snapshot)?;
-        let mut y = 0;
+        let mut y: u16 = 0;
 
         while let Some(row) = row_iter.next() {
-            let mut text = String::new();
-            let mut pieces: Vec<Piece> = Vec::new();
-            let mut starts: Vec<usize> = Vec::new();
-            let mut cell_iter = self.cells.update(row)?;
-            let mut x = 0;
-
-            while let Some(cell) = cell_iter.next() {
-                // A wide letter (emoji, Chinese) takes two cells; the second one is empty.
-                let wide = cell.raw_cell()?.wide()?;
-                if wide == CellWide::SpacerTail {
-                    starts.push(starts.last().copied().unwrap_or(0));
-                    x += 1;
-                    continue;
-                }
-
-                // An empty cell is a space, so backgrounds and columns still line up.
-                let before = text.len();
-                starts.push(before);
-                cell.graphemes_utf8(&mut text)?;
-                if text.len() == before {
-                    text.push(' ');
-                }
-
-                let style = cell.style()?;
-                let mut look = Look {
-                    fg: cell.fg_color()?.map(hex),
-                    bg: cell.bg_color()?.map(hex),
-                    bold: style.bold,
-                    italic: style.italic,
-                    underline: style.underline != ghostty_vt::style::Underline::None,
-                    strike: style.strikethrough,
-                    faint: style.faint,
-                };
-                if style.inverse {
-                    look = look.swapped();
-                }
-                // The cursor on the right half of a wide letter colors the whole letter.
-                let on_right_half = wide == CellWide::Wide && cursor_at == Some((x + 1, y));
-                if cursor_at == Some((x, y)) || on_right_half {
-                    look = cursor_look(look);
-                }
-
-                add_letter(&mut pieces, text.len() - before, look);
-                x += 1;
-            }
-
-            starts.push(text.len());
-            let wrapped = row.raw_row()?.is_wrapped()?;
-            screen.push(ScreenRow {
-                text: text.into(),
-                pieces,
-                starts,
-                wrapped,
+            let unchanged = reuse && !row.dirty()? && !cursor_rows.contains(&Some(y));
+            let kept = if unchanged { previous[usize::from(y)].take() } else { None };
+            screen.push(match kept {
+                Some(kept) => kept,
+                None => read_row(&mut self.cells, row, y, cursor_at)?,
             });
+            row.set_dirty(false)?;
             y += 1;
         }
 
         snapshot.clean()?;
         Ok(screen)
     }
+}
+
+/// One row: its text, and the pieces that color it.
+fn read_row(
+    cells: &mut CellIterator,
+    row: &RowIteration<'_>,
+    y: u16,
+    cursor_at: Option<(u16, u16)>,
+) -> ghostty_vt::error::Result<ScreenRow> {
+    let mut text = String::new();
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut cell_iter = cells.update(row)?;
+    let mut x = 0;
+
+    while let Some(cell) = cell_iter.next() {
+        // A wide letter (emoji, Chinese) takes two cells; the second one is empty.
+        let wide = cell.raw_cell()?.wide()?;
+        if wide == CellWide::SpacerTail {
+            starts.push(starts.last().copied().unwrap_or(0));
+            x += 1;
+            continue;
+        }
+
+        // An empty cell is a space, so backgrounds and columns still line up.
+        let before = text.len();
+        starts.push(before);
+        cell.graphemes_utf8(&mut text)?;
+        if text.len() == before {
+            text.push(' ');
+        }
+
+        let style = cell.style()?;
+        let mut look = Look {
+            fg: cell.fg_color()?.map(hex),
+            bg: cell.bg_color()?.map(hex),
+            bold: style.bold,
+            italic: style.italic,
+            underline: style.underline != ghostty_vt::style::Underline::None,
+            strike: style.strikethrough,
+            faint: style.faint,
+        };
+        if style.inverse {
+            look = look.swapped();
+        }
+        // The cursor on the right half of a wide letter colors the whole letter.
+        let on_right_half = wide == CellWide::Wide && cursor_at == Some((x + 1, y));
+        if cursor_at == Some((x, y)) || on_right_half {
+            look = cursor_look(look);
+        }
+
+        add_letter(&mut pieces, text.len() - before, look);
+        x += 1;
+    }
+
+    starts.push(text.len());
+    let wrapped = row.raw_row()?.is_wrapped()?;
+    let runs = pieces.iter().map(text_run).collect();
+
+    Ok(ScreenRow { text: text.into(), pieces, starts, wrapped, runs })
 }
 
 /// The cell under the cursor: swapped colors for a block, a line under it for the others.
@@ -881,7 +938,7 @@ fn add_letter(pieces: &mut Vec<Piece>, len: usize, look: Look) {
 fn text_run(piece: &Piece) -> TextRun {
     let look = piece.look;
 
-    let mut terminal_font = font(SharedString::from(config::now().family.to_string()));
+    let mut terminal_font = font(SharedString::from(config::now().family.clone()));
     if look.bold {
         terminal_font.weight = FontWeight::BOLD;
     }
@@ -1726,7 +1783,8 @@ impl LiveChat {
     /// Read the screen again, and the matches the find bar shows on it.
     fn refresh_screen(&mut self) {
         self.refresh_find();
-        self.screen = self.reader.read(&self.terminal);
+        let before = std::mem::take(&mut self.screen);
+        self.screen = self.reader.read_changes(&self.terminal, before);
     }
 
     /// Whether the box shows older lines instead of the newest ones.
@@ -1955,13 +2013,19 @@ impl LiveChat {
         let picked = self.picked();
         let top = self.terminal.scrollbar().map_or(0, |bar| bar.offset as usize);
         let rows = self.screen.iter().enumerate().map(|(y, row)| {
-            let mut pieces = self.marked(y, row);
             let range = picked.and_then(|pick| selected_bytes(row, y, pick.from, pick.to));
-            if let Some(range) = range {
-                pieces = highlight(&pieces, range);
-            }
-            let pieces = self.copy_marks(y, top, row, pieces);
-            let runs = pieces.iter().map(text_run).collect();
+
+            // A row nothing paints over keeps the runs it was read with.
+            let runs = if range.is_none() && self.copy.is_none() && self.row_is_plain(y) {
+                row.runs.clone()
+            } else {
+                let mut pieces = self.marked(y, row);
+                if let Some(range) = range {
+                    pieces = highlight(&pieces, range);
+                }
+                let pieces = self.copy_marks(y, top, row, pieces);
+                pieces.iter().map(text_run).collect()
+            };
             let text = StyledText::new(row.text.clone()).with_runs(runs);
             div().whitespace_nowrap().child(text)
         });
@@ -3122,6 +3186,8 @@ struct AiConsole {
     term: termui::TermUi,
     /// The session file's text as last written (see 19).
     saved: String,
+    /// The failure that stopped the last session save, while it keeps failing.
+    last_save_error: Option<String>,
     /// The pane the next new box opens in as a tab (see 9b); None tiles it.
     opening_tab: Option<u64>,
     /// The browser panes (see 20). They share the chats' ids and the workspaces' layouts.
@@ -3174,6 +3240,7 @@ impl AiConsole {
             window_active: window.is_window_active(),
             term: termui::TermUi::default(),
             saved: String::new(),
+            last_save_error: None,
             opening_tab: None,
             web: browser::Browsers::new(window, cx),
             alerts,
@@ -3214,7 +3281,7 @@ impl AiConsole {
         // The hooks' doorbell: news about a chat updates its row. A port file lets
         // `aiconsole list` and the rest find this app from outside.
         if let Some((port, news, calls)) = hooks {
-            let _ = cli::write_port_file(&settings_folder(), port, &console.token, number);
+            record_port(&settings_folder(), port, &console.token, number);
 
             cx.spawn_in(window, async move |this, cx| {
                 while let Ok(call) = calls.recv().await {
@@ -5273,6 +5340,28 @@ fn send_hook(chat: &str, port: u16, token: &str, json: &str) {
 const MAX_LINE: usize = 1 << 20;
 const FIRST_LINE_WAIT: Duration = Duration::from_secs(5);
 
+/// The most connections served at once. A connection past this is closed at once, so a
+/// program that opens thousands cannot starve the PC with one thread each.
+const MAX_CONNECTIONS: usize = 64;
+
+/// One connection being served: counted while it lives, so every way out of its thread
+/// counts it down.
+struct Served(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Served {
+    /// Count one more connection, and say how many are being served now.
+    fn enter(busy: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> (Self, usize) {
+        let now = busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        (Self(busy.clone()), now)
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// One line from a connection, without waiting past `wait` in all (a client that dribbles a
 /// byte at a time runs out of time) or growing past MAX_LINE. None if it did neither.
 pub(crate) fn read_line_within(reader: &mut std::io::BufReader<TcpStream>, wait: Duration) -> Option<String> {
@@ -5313,6 +5402,14 @@ fn hook_chat(first: &str, token: &str) -> Option<u64> {
 /// What the listener hands the window: hook news, and command requests (see 14).
 type Listening = (u16, Receiver<(u64, String)>, Receiver<cli::Call>);
 
+/// Write the port file. Without it every command says "AIConsole is not running" while the
+/// app runs, so a failure goes in session.log.
+fn record_port(settings: &Path, port: u16, token: &str, window: u32) {
+    if let Err(err) = cli::write_port_file(settings, port, token, window) {
+        session::log(settings, &format!("could not record the port: {err}"));
+    }
+}
+
 /// Listen for hooks on a free port on this PC only. Each hook connects once and sends
 /// its chat's id on the first line, then the news. A connection whose first line is JSON
 /// is instead a command channel (see 14), served on its own thread.
@@ -5324,11 +5421,19 @@ fn listen_for_hooks(token: &str) -> Option<Listening> {
     let token = token.to_string();
 
     std::thread::spawn(move || {
+        let busy = std::sync::Arc::default();
         for connection in listener.incoming().flatten() {
+            // Past the limit the connection is dropped, which closes it.
+            let (served, now) = Served::enter(&busy);
+            if now > MAX_CONNECTIONS {
+                continue;
+            }
+
             // Each connection gets its own thread, so one that never finishes sending
             // can't stop the ones after it.
             let (doorbell, commands, token) = (doorbell.clone(), commands.clone(), token.clone());
             std::thread::spawn(move || {
+                let _served = served;
                 let mut reader = std::io::BufReader::new(connection);
                 let Some(first) = read_line_within(&mut reader, FIRST_LINE_WAIT) else {
                     return;
@@ -7268,6 +7373,165 @@ mod tests {
     }
 
     #[test]
+    fn cached_runs_match_text_run() {
+        let screen = small_screen(b"\x1b[1;31mred\x1b[0m plain\r\n");
+
+        for row in &screen {
+            assert_eq!(row.runs.len(), row.pieces.len());
+            for (run, piece) in row.runs.iter().zip(&row.pieces) {
+                let fresh = text_run(piece);
+                assert_eq!((run.len, run.color), (fresh.len, fresh.color));
+                assert_eq!(run.font.weight, fresh.font.weight);
+            }
+        }
+        assert_eq!(screen[0].runs[0].font.weight, FontWeight::BOLD);
+        assert_eq!(screen[0].runs[0].len, 3);
+    }
+
+    #[test]
+    fn a_clean_screen_returns_the_old_rows() {
+        let size = TerminalOptions { cols: 20, rows: 3, max_scrollback: 0 };
+        let mut terminal = Terminal::new(size).unwrap();
+        terminal.vt_write(b"one\r\n\x1b[31mtwo\x1b[0m");
+        let mut reader = ScreenReader::new();
+
+        let first = reader.read_changes(&terminal, Vec::new());
+        let second = reader.read_changes(&terminal, first.clone());
+        assert_eq!(second.len(), 3);
+        assert!(second.iter().zip(&first).all(|(a, b)| a.text == b.text && a.pieces == b.pieces));
+
+        // Another kind of read clears Ghostty's flags without keeping rows, so the next
+        // incremental read must not trust the rows it is given.
+        terminal.vt_write(b"\x1b[1;1Hnew");
+        let _ = reader.read(&terminal);
+        let third = reader.read_changes(&terminal, second);
+        assert_eq!(third[0].text.trim_end(), "new");
+    }
+
+    #[test]
+    fn a_scrolled_view_is_read_whole() {
+        let size = TerminalOptions { cols: 20, rows: 3, max_scrollback: 50 };
+        let mut terminal = Terminal::new(size).unwrap();
+        let mut reader = ScreenReader::new();
+        let mut screen = Vec::new();
+        for line in 0..20 {
+            terminal.vt_write(format!("line {line}\r\n").as_bytes());
+            screen = reader.read_changes(&terminal, screen);
+        }
+
+        terminal.scroll_viewport(ScrollViewport::Row(2));
+        screen = reader.read_changes(&terminal, screen);
+        assert!(screen[0].text.starts_with("line 2"));
+
+        terminal.scroll_viewport(ScrollViewport::Bottom);
+        screen = reader.read_changes(&terminal, screen);
+        assert!(screen[0].text.starts_with("line 18"), "{:?}", screen[0].text);
+    }
+
+    #[test]
+    fn a_resize_is_read_whole() {
+        let size = TerminalOptions { cols: 20, rows: 3, max_scrollback: 0 };
+        let mut terminal = Terminal::new(size).unwrap();
+        terminal.vt_write(b"one two three four five six");
+        let mut reader = ScreenReader::new();
+        let screen = reader.read_changes(&terminal, Vec::new());
+
+        // Narrower, then taller: the rows are laid out again, so none may be kept.
+        terminal.resize(12, 3, 8, 16).unwrap();
+        let narrower = reader.read_changes(&terminal, screen);
+        let fresh = ScreenReader::new().read(&terminal);
+        assert!(narrower.iter().zip(&fresh).all(|(a, b)| a.text == b.text));
+
+        terminal.resize(12, 5, 8, 16).unwrap();
+        let taller = reader.read_changes(&terminal, narrower);
+        assert_eq!(taller.len(), 5);
+        let fresh = ScreenReader::new().read(&terminal);
+        assert!(taller.iter().zip(&fresh).all(|(a, b)| a.text == b.text && a.wrapped == b.wrapped));
+    }
+
+    #[test]
+    fn a_plain_row_uses_no_overlay() {
+        let mut chat = chat_with_mouse(b"");
+        assert!(chat.row_is_plain(0) && chat.row_is_plain(1));
+
+        // A hovered link marks its own row only.
+        chat.link = Some((0, 0..3));
+        assert!(!chat.row_is_plain(0));
+        assert!(chat.row_is_plain(1));
+
+        // So does a find match.
+        chat.link = None;
+        chat.find = find::Find::new(&chat.terminal);
+        chat.find.as_mut().unwrap().hits.push(find::Hit { row: 1, from: 0, to: 2, current: true });
+        assert!(chat.row_is_plain(0));
+        assert!(!chat.row_is_plain(1));
+    }
+
+    /// Time what a frame spends on a full screen's text runs: made again from the pieces,
+    /// and copied from the cache. Run by hand: cargo test a_row_draw_costs -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn a_row_draw_costs_are_measured() {
+        let size = TerminalOptions { cols: 200, rows: 50, max_scrollback: 0 };
+        let mut terminal = Terminal::new(size).unwrap();
+        for line in 0..50 {
+            let color = line % 8;
+            let text = format!("\x1b[3{color}mline {line}\x1b[0m plain \x1b[1mbold\x1b[0m\r\n");
+            terminal.vt_write(text.as_bytes());
+        }
+        let screen = ScreenReader::new().read(&terminal);
+
+        let start = Instant::now();
+        for _ in 0..1000 {
+            for row in &screen {
+                std::hint::black_box(row.pieces.iter().map(text_run).collect::<Vec<_>>());
+            }
+        }
+        eprintln!("rebuilt runs, 1000 screens: {:?}", start.elapsed());
+
+        let start = Instant::now();
+        for _ in 0..1000 {
+            for row in &screen {
+                std::hint::black_box(row.runs.clone());
+            }
+        }
+        eprintln!("cached runs, 1000 screens: {:?}", start.elapsed());
+
+        // A spinner redrawing one line of the 200 by 50 screen, read whole and read by change.
+        let mut reader = ScreenReader::new();
+        let start = Instant::now();
+        for turn in 0..200 {
+            terminal.vt_write(format!("\x1b[25;1Hspinner {turn}").as_bytes());
+            std::hint::black_box(reader.read(&terminal));
+        }
+        eprintln!("whole read, 200 spinner ticks: {:?}", start.elapsed());
+
+        let mut screen = reader.read_changes(&terminal, Vec::new());
+        let start = Instant::now();
+        for turn in 0..200 {
+            terminal.vt_write(format!("\x1b[25;1Hspinner {turn}").as_bytes());
+            screen = reader.read_changes(&terminal, screen);
+        }
+        eprintln!("read by change, 200 spinner ticks: {:?}", start.elapsed());
+        std::hint::black_box(screen);
+    }
+
+    #[test]
+    fn a_failed_port_file_is_logged() {
+        let folder = std::env::temp_dir().join(format!("aic-port-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+
+        // A file where the ports folder should be makes the port file impossible to write.
+        std::fs::write(folder.join("ports"), "in the way").unwrap();
+        record_port(&folder, 1234, "tok", 1);
+
+        let log = std::fs::read_to_string(folder.join("session.log")).unwrap_or_default();
+        assert!(log.contains("could not record the port"), "log: {log:?}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn paste_line_breaks() {
         assert_eq!(paste_bytes("one\r\ntwo", false), b"one\rtwo");
         assert_eq!(paste_bytes("one\ntwo", false), b"one\rtwo");
@@ -9095,7 +9359,42 @@ mod props {
         }
     }
 
+    fn same_rows(left: &[ScreenRow], right: &[ScreenRow]) -> bool {
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(a, b)| {
+                (&a.text, &a.pieces, &a.starts, a.wrapped, a.runs.len())
+                    == (&b.text, &b.pieces, &b.starts, b.wrapped, b.runs.len())
+            })
+    }
+
+    /// Bytes a program might print: letters, colors, wide letters, wrapping, line feeds that
+    /// scroll, cursor jumps, erasing and hiding the cursor.
+    const WRITES: &[&str] = &[
+        "hello", "x", "\r\n", "\r\n\r\n", "\x1b[31m", "\x1b[1;4m", "\x1b[7m", "\x1b[0m",
+        "\u{65e5}\u{672c}", "abcdefghijklmnopqrstuvwxyz0123456789", "\x1b[2J", "\x1b[H",
+        "\x1b[3;7H", "\x1b[5;20H", "\x1b[2A", "\x1b[3B", "\x1b[2K", "\x1b[K", "\x08",
+        "\x1b[?25l", "\x1b[?25h", "\x1b[1L", "\x1b[1M", "\x1b[2S", "\x1b[1T", "\x1b[3P",
+    ];
+
     proptest! {
+        #[test]
+        fn incremental_read_equals_full_read(
+            writes in prop::collection::vec(prop::sample::select(WRITES), 1..200),
+        ) {
+            let size = TerminalOptions { cols: 20, rows: 5, max_scrollback: 50 };
+            let mut terminal = Terminal::new(size).unwrap();
+            let mut reader = ScreenReader::new();
+            let mut screen = reader.read_changes(&terminal, Vec::new());
+
+            for write in writes {
+                terminal.vt_write(write.as_bytes());
+                screen = reader.read_changes(&terminal, screen);
+
+                let fresh = ScreenReader::new().read(&terminal);
+                prop_assert!(same_rows(&screen, &fresh), "after {write:?}");
+            }
+        }
+
         #[test]
         fn grid_shape_fits_every_chat(n in 0usize..100) {
             let (cols, rows) = grid_shape(n);
