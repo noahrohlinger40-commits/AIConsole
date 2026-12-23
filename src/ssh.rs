@@ -117,6 +117,30 @@ impl Remote {
         words
     }
 
+    /// ssh as a SOCKS proxy on this machine's `port` that comes out at the host, for a browser
+    /// pane in this workspace. It asks nothing (BatchMode) and ends if the forward fails.
+    pub fn tunnel_args(&self, port: u16) -> Vec<String> {
+        let forward = format!("127.0.0.1:{port}");
+        let mut args: Vec<String> = ["-N", "-D", &forward].map(String::from).into();
+        let options = [
+            "ExitOnForwardFailure=yes",
+            "BatchMode=yes",
+            "ServerAliveInterval=15",
+            "ServerAliveCountMax=3",
+        ];
+        for option in options {
+            args.extend(["-o".into(), option.into()]);
+        }
+        if let Some(port) = self.port {
+            args.extend(["-p".into(), port.to_string()]);
+        }
+        if let Some(file) = &self.identity {
+            args.extend(["-i".into(), file.clone()]);
+        }
+        args.push(self.target.clone());
+        args
+    }
+
     /// The arguments of one scp that copies `name` (a file in the folder scp starts in) into
     /// `dir` on the host, or the remote home folder when `dir` is None.
     pub fn scp_args(&self, name: &str, dir: Option<&str>) -> Vec<String> {
@@ -689,6 +713,17 @@ mod tests {
         }
         assert!(Remote::parse(&["x\ny".into()]).is_err());
         assert!(Remote::parse(&words("[::1]")).is_ok());
+    }
+
+    #[test]
+    fn the_browser_tunnel_is_a_quiet_socks_proxy_to_the_host() {
+        let remote = Remote::parse(&["me@box".to_string(), "-p".into(), "2222".into()]).unwrap();
+        let args = remote.tunnel_args(5555);
+        assert_eq!(&args[..3], ["-N", "-D", "127.0.0.1:5555"]);
+        assert!(args.windows(2).any(|pair| pair == ["-o", "BatchMode=yes"]));
+        assert!(args.windows(2).any(|pair| pair == ["-o", "ExitOnForwardFailure=yes"]));
+        assert!(args.windows(2).any(|pair| pair == ["-p", "2222"]));
+        assert_eq!(args.last().map(String::as_str), Some("me@box"));
     }
 
     #[test]

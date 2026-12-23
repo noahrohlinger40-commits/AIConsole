@@ -23,7 +23,8 @@ use std::rc::Rc;
 use async_channel::Sender;
 use crate::rgb;
 use gpui::{
-    Bounds, Context, Div, Keystroke, MouseButton, Pixels, SharedString, Stateful, Window, canvas,
+    Bounds, ClipboardItem, Context, Div, Keystroke, MouseButton, Pixels, SharedString, Stateful,
+    Window, canvas,
     div, fill, prelude::*, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -32,7 +33,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    CallDevToolsProtocolMethodCompletedHandler, DocumentTitleChangedEventHandler,
+    CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
+    DocumentTitleChangedEventHandler,
     FocusChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
 };
@@ -41,6 +43,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VIRTUAL
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
+use crate::browsercfg::{self, BrowserSettings, Visit};
+use crate::ssh::Remote;
 use super::{
     AiConsole, CLOSE_HOVER, HEADER, MAX_CHATS, Rect, TEXT, config, icon, row_background,
     settings_folder,
@@ -56,6 +60,29 @@ pub enum News {
     Clicked(u64),
     /// An app shortcut pressed while a page had the keys, like Alt+Right.
     Key(Keystroke),
+    /// Grab mode picked an element: the text for the clipboard.
+    Grabbed(String),
+}
+
+/// The addresses visited, shared by every page and saved in the settings folder.
+pub type History = Rc<RefCell<Vec<Visit>>>;
+
+/// A page's way round, and the ssh behind it if there is one.
+type Routed = Option<(Via, Option<Tunnel>)>;
+
+/// The ssh that carries a remote page's traffic, and the page's own cookie folder.
+pub struct Tunnel {
+    child: std::process::Child,
+    folder: std::path::PathBuf,
+}
+
+/// How a page reaches the web when not directly: a proxy address for the page engine, and
+/// what the pane says.
+pub struct Via {
+    pub server: String,
+    pub label: String,
+    /// Addresses on this machine (localhost) go through it too: they mean the host's own.
+    pub loopback: bool,
 }
 
 /// One browser pane: its page, and the address being typed while the address bar has the keys.
@@ -63,6 +90,10 @@ pub struct Browser {
     pub id: u64,
     page: Rc<RefCell<Page>>,
     pub typing: Option<String>,
+    /// "via user@host" or "via proxy", when its pages go another way.
+    pub via: Option<String>,
+    /// The ssh that carries a remote page's traffic, ended with the pane.
+    tunnel: Option<Tunnel>,
 }
 
 /// The two WebView2 objects a ready page has: the window part and the web part.
@@ -92,18 +123,37 @@ struct Page {
     /// What the page printed with console.log and the errors it threw, oldest first.
     console: Vec<Value>,
     errors: Vec<Value>,
+    /// Why the last address was not opened here (not allowed, or sent to the system browser).
+    notice: Option<String>,
+    /// Focus mode: every key goes to the page. Esc twice ends it.
+    focus_mode: bool,
+    last_esc: Option<std::time::Instant>,
+    /// Design mode and grab mode, which run in the page (see browser_design.js, browser_grab.js).
+    design: bool,
+    grab: bool,
+    last_grab: String,
 }
 
 impl Browser {
     /// Start a page in the window. WebView2 starts in the background, so the pane shows
     /// "Starting" until it is ready; anything asked of it before then waits.
-    fn open(id: u64, window: HWND, url: &str, folder: &Path, news: Sender<News>) -> Self {
+    fn open(
+        id: u64,
+        window: HWND,
+        url: &str,
+        folder: &Path,
+        news: Sender<News>,
+        history: History,
+        via: Routed,
+    ) -> Self {
         let page = Rc::new(RefCell::new(Page::default()));
         page.borrow_mut().url = url.to_string();
-        start_page(&page, id, window, folder, news);
+        let (via, tunnel) = via.map_or((None, None), |(via, tunnel)| (Some(via), tunnel));
+        let label = via.as_ref().map(|via| via.label.clone());
+        start_page(&page, id, window, folder, news, history, via.as_ref());
 
         let typing = url.is_empty().then(String::new);
-        let browser = Self { id, page, typing };
+        let browser = Self { id, page, typing, via: label, tunnel };
         if !url.is_empty() {
             browser.navigate(url);
         }
@@ -193,6 +243,68 @@ impl Browser {
         });
     }
 
+    /// Reload without the cache (Ctrl+F5).
+    pub fn hard_reload(&self) {
+        self.when_ready(|ready| {
+            if let Ok(ready) = ready {
+                cdp(ready, "Page.reload", &json!({ "ignoreCache": true }), |_| {});
+            }
+        });
+    }
+
+    /// Zoom the page: "in", "out" or "reset".
+    pub fn zoom_by(&self, how: &'static str) {
+        self.when_ready(move |ready| {
+            if let Ok(ready) = ready {
+                let _ = zoom(ready, &json!({ "how": how }));
+            }
+        });
+    }
+
+    /// Focus mode on or off (None flips it). Says whether it is on now.
+    pub fn focus_mode(&self, on: Option<bool>) -> bool {
+        let mut page = self.page.borrow_mut();
+        page.focus_mode = on.unwrap_or(!page.focus_mode);
+        page.focus_mode
+    }
+
+    /// Design mode on or off (None flips it), run in the page. Says whether it is on now.
+    pub fn design_mode(&self, on: Option<bool>) -> bool {
+        let now = {
+            let mut page = self.page.borrow_mut();
+            page.design = on.unwrap_or(!page.design);
+            page.design
+        };
+        self.run_mode(DESIGN_SCRIPT, now);
+        now
+    }
+
+    /// Grab mode on or off (None flips it), run in the page. Says whether it is on now.
+    pub fn grab_mode(&self, on: Option<bool>) -> bool {
+        let now = {
+            let mut page = self.page.borrow_mut();
+            page.grab = on.unwrap_or(!page.grab);
+            page.grab
+        };
+        self.run_mode(GRAB_SCRIPT, now);
+        now
+    }
+
+    fn run_mode(&self, script: &'static str, on: bool) {
+        self.when_ready(move |ready| {
+            if let Ok(ready) = ready {
+                evaluate(ready, format!("({script})({on})"), |_| {});
+            }
+        });
+    }
+
+    /// The modes that are on, for the pane's top line.
+    pub fn modes(&self) -> String {
+        let page = self.page.borrow();
+        let on = [(page.focus_mode, "focus"), (page.design, "design"), (page.grab, "grab")];
+        on.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect::<Vec<_>>().join(" ")
+    }
+
     /// Give the page the keys.
     pub fn focus_page(&self) {
         self.when_ready(|ready| {
@@ -210,6 +322,12 @@ impl Drop for Browser {
         let ready = self.page.borrow().ready.clone();
         if let Some(ready) = ready {
             let _ = unsafe { ready.controller.Close() };
+        }
+        if let Some(tunnel) = &mut self.tunnel {
+            let _ = tunnel.child.kill();
+            let _ = tunnel.child.wait();
+            // Its cookies were only ever for this one tunnel.
+            let _ = std::fs::remove_dir_all(&tunnel.folder);
         }
     }
 }
@@ -255,7 +373,15 @@ fn window_handle(window: &Window) -> Option<HWND> {
 
 /// Ask WebView2 for a page in `window`; `ready` or `failed` runs when it answers. Its cookies
 /// and cache live in `folder`, the app's settings folder.
-fn start_page(page: &Rc<RefCell<Page>>, id: u64, window: HWND, folder: &Path, news: Sender<News>) {
+fn start_page(
+    page: &Rc<RefCell<Page>>,
+    id: u64,
+    window: HWND,
+    folder: &Path,
+    news: Sender<News>,
+    history: History,
+    via: Option<&Via>,
+) {
     let (made, news_now) = (page.clone(), news.clone());
     let on_environment = Box::new(move |result: windows::core::Result<()>, environment| {
         let environment: Option<ICoreWebView2Environment> = environment;
@@ -269,7 +395,7 @@ fn start_page(page: &Rc<RefCell<Page>>, id: u64, window: HWND, folder: &Path, ne
         let on_controller = Box::new(move |result: windows::core::Result<()>, controller| {
             let controller: Option<ICoreWebView2Controller> = controller;
             match controller.filter(|_| result.is_ok()) {
-                Some(controller) => ready(&page, id, controller, news_too),
+                Some(controller) => ready(&page, id, controller, news_too, &history),
                 None => failed(&page, &news_too, "the page could not start"),
             }
             Ok(())
@@ -283,9 +409,12 @@ fn start_page(page: &Rc<RefCell<Page>>, id: u64, window: HWND, folder: &Path, ne
 
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(on_environment);
     let folder = HSTRING::from(folder.as_os_str());
-    let none: Option<&ICoreWebView2EnvironmentOptions> = None;
+    let arguments = via.map(|via| engine_arguments(&via.server, via.loopback)).unwrap_or_default();
+    let options: ICoreWebView2EnvironmentOptions = CoreWebView2EnvironmentOptions::default().into();
+    let arguments = HSTRING::from(arguments);
     let asked = unsafe {
-        CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, none, &handler)
+        let _ = options.SetAdditionalBrowserArguments(PCWSTR(arguments.as_ptr()));
+        CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, &options, &handler)
     };
     if asked.is_err() {
         failed(page, &news_now, "WebView2 is missing or could not start");
@@ -311,13 +440,18 @@ fn ready(
     id: u64,
     controller: ICoreWebView2Controller,
     news: Sender<News>,
+    history: &History,
 ) {
     let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
         failed(page, &news, "the page could not start");
         return;
     };
     let _ = unsafe { controller.SetIsVisible(false) };
-    let _ = listen(page, id, &controller, &webview, &news);
+    let _ = listen(page, id, &controller, &webview, &news, history);
+    let zoom = crate::settings::browser().zoom;
+    if (zoom - 1.0).abs() > f64::EPSILON {
+        let _ = unsafe { controller.SetZoomFactor(zoom) };
+    }
 
     let ready = Ready { controller, webview };
     let waiting = {
@@ -339,14 +473,22 @@ fn listen(
     controller: &ICoreWebView2Controller,
     webview: &ICoreWebView2,
     news: &Sender<News>,
+    history: &History,
 ) -> windows::core::Result<()> {
     let mut token = 0i64;
 
     unsafe {
         let (page, news) = (page.clone(), news.clone());
-        let handler = SourceChangedEventHandler::create(Box::new(move |webview, _| {
+        let handler = SourceChangedEventHandler::create(Box::new(move |webview, args| {
             if let Some(webview) = webview {
                 page.borrow_mut().url = read_text(|text| webview.Source(text));
+            }
+            // A new document starts without the modes that run inside the page.
+            let mut new_document = windows::core::BOOL::default();
+            let known = args.is_some_and(|args| args.IsNewDocument(&mut new_document).is_ok());
+            if known && new_document.as_bool() {
+                let mut page = page.borrow_mut();
+                (page.design, page.grab) = (false, false);
             }
             let _ = news.try_send(News::Changed);
             Ok(())
@@ -367,20 +509,54 @@ fn listen(
     }
 
     unsafe {
-        let started = page.clone();
-        let handler = NavigationStartingEventHandler::create(Box::new(move |_, _| {
+        let (started, news_now) = (page.clone(), news.clone());
+        let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
             started.borrow_mut().loading = true;
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let url = read_text(|text| args.Uri(text));
+            let refused = match navigation_rule(&crate::settings::browser(), &url) {
+                Rule::Open => {
+                    started.borrow_mut().notice = None;
+                    return Ok(());
+                }
+                Rule::Blocked(why) => why,
+                Rule::External => {
+                    crate::links::note_link(&url);
+                    crate::links::open_link(&url);
+                    let host = browsercfg::host_of(&url).unwrap_or_default();
+                    format!("Opened in your browser: {host}")
+                }
+            };
+
+            // The page stays where it was; whoever waited for the load is told why not.
+            args.SetCancel(true)?;
+            let waiting = {
+                let mut page = started.borrow_mut();
+                page.loading = false;
+                page.notice = Some(refused.clone());
+                std::mem::take(&mut page.on_load)
+            };
+            for shared in waiting {
+                answer_once(&shared, Err(refused.clone()));
+            }
+            let _ = news_now.try_send(News::Changed);
             Ok(())
         }));
         webview.add_NavigationStarting(&handler, &mut token)?;
 
-        let (page, news) = (page.clone(), news.clone());
+        let (page, news, history) = (page.clone(), news.clone(), history.clone());
         let handler = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
             let (waiting, url, title) = {
                 let mut page = page.borrow_mut();
                 page.loading = false;
                 (std::mem::take(&mut page.on_load), page.url.clone(), page.title.clone())
             };
+            let mut seen = history.borrow_mut();
+            browsercfg::visit(&mut seen, &url, &title, 1);
+            browsercfg::save_history(&history_file(), &seen);
+            drop(seen);
             for shared in waiting {
                 answer_once(&shared, Ok(json!({ "url": url, "title": title })));
             }
@@ -408,10 +584,10 @@ fn listen(
     }
 
     unsafe {
-        let news = news.clone();
+        let (news, page) = (news.clone(), page.clone());
         let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
             if let Some(args) = args {
-                page_key(&args, &news)?;
+                page_key(&args, &page, &news)?;
             }
             Ok(())
         }));
@@ -433,11 +609,14 @@ fn listen(
     }
 
     unsafe {
-        let page = page.clone();
+        let (page, news) = (page.clone(), news.clone());
         let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
             if let Some(args) = args {
                 let text = read_text(|text| args.TryGetWebMessageAsString(text));
-                heard(&mut page.borrow_mut(), &text);
+                let grabbed = heard(&mut page.borrow_mut(), &text);
+                if let Some(grabbed) = grabbed {
+                    let _ = news.try_send(News::Grabbed(grabbed));
+                }
             }
             Ok(())
         }));
@@ -471,6 +650,13 @@ pub enum PageKey {
     Forward,
     Reload,
     DevTools,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    HardReload,
+    FocusMode,
+    Design,
+    Grab,
 }
 
 pub fn page_key_for(keystroke: &Keystroke) -> Option<PageKey> {
@@ -480,6 +666,10 @@ pub fn page_key_for(keystroke: &Keystroke) -> Option<PageKey> {
         "ctrl-]" => Some(PageKey::Forward),
         "ctrl-r" | "f5" => Some(PageKey::Reload),
         "f12" => Some(PageKey::DevTools),
+        "ctrl-f5" => Some(PageKey::HardReload),
+        "ctrl-alt-enter" => Some(PageKey::FocusMode),
+        "ctrl-alt-d" => Some(PageKey::Design),
+        "ctrl-alt-g" => Some(PageKey::Grab),
         _ => None,
     }
 }
@@ -503,6 +693,7 @@ fn keystroke_for(vk: u32, ctrl: bool, alt: bool, shift: bool) -> Option<Keystrok
         0x28 => "down".into(),
         0x0d => "enter".into(),
         0x09 => "tab".into(),
+        0x1b => "escape".into(),
         0x70..=0x7b => format!("f{}", vk - 0x6f),
         _ => return None,
     };
@@ -520,10 +711,22 @@ fn keystroke_for_name(name: &str, ctrl: bool, alt: bool, shift: bool) -> Option<
     Keystroke::parse(&text).ok()
 }
 
+/// Whether this Esc is the second of two close together, which ends focus mode. `last` is when
+/// the one before it came; it is used up by the second.
+fn second_escape(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    let twice = last.is_some_and(|before| now.duration_since(before) < FOCUS_EXIT);
+    *last = if twice { None } else { Some(now) };
+    twice
+}
+
+/// How soon the second Esc must follow the first to end focus mode.
+const FOCUS_EXIT: std::time::Duration = std::time::Duration::from_millis(700);
+
 /// A key pressed while a page has the keys. App shortcuts, and the pane's own Ctrl+L, Ctrl+[
 /// and Ctrl+], go to the app instead of the page. Reload and F12 stay the page's own.
 fn page_key(
     args: &ICoreWebView2AcceleratorKeyPressedEventArgs,
+    page: &Rc<RefCell<Page>>,
     news: &Sender<News>,
 ) -> windows::core::Result<()> {
     let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
@@ -542,9 +745,35 @@ fn page_key(
     else {
         return Ok(());
     };
+    let key = page_key_for(&keystroke);
+
+    // Focus mode: the page takes every key, so a page's own shortcuts work. Only Esc twice and
+    // the focus key itself still reach the app.
+    if page.borrow().focus_mode {
+        if keystroke.key == "escape" {
+            let ended = {
+                let mut page = page.borrow_mut();
+                let twice = second_escape(&mut page.last_esc, std::time::Instant::now());
+                page.focus_mode &= !twice;
+                twice
+            };
+            if ended {
+                let _ = news.try_send(News::Changed);
+            }
+            return Ok(());
+        }
+        if key != Some(PageKey::FocusMode) {
+            return Ok(());
+        }
+    }
+
+    // Reload, hard reload and DevTools stay the page's own; the pane's other keys are the app's.
     let pane_key = matches!(
-        page_key_for(&keystroke),
-        Some(PageKey::Address | PageKey::Back | PageKey::Forward)
+        key,
+        Some(
+            PageKey::Address | PageKey::Back | PageKey::Forward | PageKey::FocusMode
+                | PageKey::Design | PageKey::Grab
+        )
     );
     let apps = super::shortcut(&keystroke).is_some()
         || super::termui::page_key_is_the_apps(&keystroke);
@@ -632,8 +861,7 @@ pub fn address_for(typed: &str) -> Option<String> {
         return Some(format!("{scheme}://{typed}"));
     }
 
-    let words = encode(typed, |_| false).replace("%20", "+");
-    Some(format!("https://www.google.com/search?q={words}"))
+    Some(crate::settings::browser().search_url(typed))
 }
 
 /// Percent-encode everything but letters, digits, `-._~` and what `keep` allows.
@@ -648,6 +876,37 @@ fn encode(text: &str, keep: impl Fn(u8) -> bool) -> String {
         }
     }
     out
+}
+
+/// What the settings say about opening an address in a pane.
+#[derive(PartialEq, Debug)]
+enum Rule {
+    Open,
+    Blocked(String),
+    External,
+}
+
+/// Where an address may open. A page's own scripts and links pass through here too, since it
+/// runs on every navigation. An address the system browser always takes goes there first.
+fn navigation_rule(set: &BrowserSettings, url: &str) -> Rule {
+    if is_web_address(url) && !url.starts_with("about:") && set.is_external(url) {
+        return Rule::External;
+    }
+    if !set.allows(url) {
+        let name = browsercfg::host_of(url).unwrap_or_else(|| url.chars().take(40).collect());
+        return Rule::Blocked(format!("Blocked: {name} is not in urlAllowlist"));
+    }
+    Rule::Open
+}
+
+/// The command line the page engine starts with to reach the web through `server`.
+fn engine_arguments(server: &str, loopback: bool) -> String {
+    let bypass = if loopback { " --proxy-bypass-list=<-loopback>" } else { "" };
+    format!("--proxy-server={server}{bypass}")
+}
+
+fn history_file() -> std::path::PathBuf {
+    settings_folder().join("browser-history.tsv")
 }
 
 // 20.5 Placing pages
@@ -723,6 +982,8 @@ pub struct Browsers {
     holes: Rc<RefCell<Vec<Rect>>>,
     /// The pane with the keys at the last draw, and whether its page wanted them.
     had_keys: Option<(Option<u64>, bool)>,
+    /// The addresses visited, for the address bar's suggestions.
+    pub history: History,
 }
 
 impl Browsers {
@@ -747,6 +1008,7 @@ impl Browsers {
             shown: Vec::new(),
             holes: Rc::default(),
             had_keys: None,
+            history: Rc::new(RefCell::new(browsercfg::load_history(&history_file()))),
         }
     }
 
@@ -838,8 +1100,9 @@ impl AiConsole {
 
         let id = self.next_id;
         self.next_id += 1;
-        let folder = settings_folder().join("webview");
-        let browser = Browser::open(id, window, url, &folder, self.web.news.clone());
+        let (via, folder) = self.route_for(index)?;
+        let news = self.web.news.clone();
+        let browser = Browser::open(id, window, url, &folder, news, self.web.history.clone(), via);
         self.web.list.push(browser);
 
         // `beside` may be a hidden tab: its pane is named by the tab it shows.
@@ -859,6 +1122,32 @@ impl AiConsole {
         Ok(id)
     }
 
+    /// How a new page in workspace `index` reaches the web, and the folder for its cookies.
+    /// In an SSH workspace it goes through that host (an ssh tunnel to it, as cmux does with
+    /// its relay); else through the proxy setting; else directly.
+    fn route_for(&mut self, index: usize) -> Result<(Routed, std::path::PathBuf), String> {
+        let set = crate::settings::browser();
+        let direct = settings_folder().join("webview");
+        let remote = self.workspaces[index].remote.clone().filter(|_| set.via_ssh);
+
+        if let Some(remote) = remote {
+            let (tunnel, port) = start_tunnel(&remote)?;
+            let folder = settings_folder().join(format!("webview-ssh-{port}"));
+            let tunnel = Tunnel { child: tunnel, folder: folder.clone() };
+            let label = format!("via {}", remote.target);
+            let server = format!("socks5://127.0.0.1:{port}");
+            return Ok((Some((Via { server, label, loopback: true }, Some(tunnel))), folder));
+        }
+        if let Some(proxy) = set.proxy {
+            // A page engine takes one proxy per cookie folder, so each proxy has its own.
+            let tag: String = proxy.chars().filter(char::is_ascii_alphanumeric).collect();
+            let folder = settings_folder().join(format!("webview-{tag}"));
+            let via = Via { server: proxy, label: "via proxy".into(), loopback: false };
+            return Ok((Some((via, None)), folder));
+        }
+        Ok((None, direct))
+    }
+
     /// Ctrl+Shift+L, cmux's Open browser: a browser as a new tab of the focused pane. With
     /// no pane on screen it opens one.
     pub(crate) fn open_browser_tab(&mut self, url: &str) -> Result<u64, String> {
@@ -870,6 +1159,11 @@ impl AiConsole {
     /// browser already in that workspace (shown, if its tab was hidden), or in a new one split
     /// beside `from`, which gets the keys.
     pub(crate) fn open_url(&mut self, from: u64, url: &str) -> Result<u64, String> {
+        // The settings can send a link to the system browser: all terminal links, or some.
+        if !crate::settings::browser().link_opens_here(url) {
+            crate::links::open_link(url);
+            return Ok(from);
+        }
         let workspace = self.workspaces.iter().find(|w| w.chats().contains(&from));
         let tabs = workspace.map(super::Workspace::chats).unwrap_or_default();
         let Some(id) = tabs.into_iter().find(|&id| self.web.get(id).is_some()) else {
@@ -897,6 +1191,12 @@ impl AiConsole {
                 }
             }
             News::Key(keystroke) => self.key_down(&keystroke, cx),
+            // The test rig shares the clipboard with the owner's session, so it never writes it.
+            News::Grabbed(text) => {
+                if !crate::links::on_rig() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
         }
     }
 
@@ -905,11 +1205,19 @@ impl AiConsole {
     pub(crate) fn browser_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
         let paste = keystroke.modifiers.control && keystroke.key == "v";
         let paste = paste.then(|| cx.read_from_clipboard().and_then(|item| item.text())).flatten();
+        let history = self.web.history.clone();
         let Some(browser) = self.focused.and_then(|id| self.web.get_mut(id)) else {
             return false;
         };
 
         if let Some(typed) = &mut browser.typing {
+            // Tab takes the address the history suggests for what is typed.
+            if keystroke.key == "tab" {
+                if let Some(address) = browsercfg::suggest(&history.borrow(), typed) {
+                    *typed = address;
+                }
+                return true;
+            }
             match type_address(typed, keystroke, paste) {
                 Typed::Typing => {}
                 Typed::Dropped => browser.typing = None,
@@ -931,7 +1239,11 @@ impl AiConsole {
 
     /// A browser pane's own key, or its palette row: on the focused browser, if one is.
     pub(crate) fn browser_page_key(&mut self, key: PageKey) {
-        let Some(browser) = self.focused.and_then(|id| self.web.get_mut(id)) else {
+        // Grab mode, like cmux's, also finds the one browser when a terminal has the keys.
+        let only = (self.web.list.len() == 1).then(|| self.web.list[0].id);
+        let focused = self.focused.filter(|&id| self.web.get(id).is_some());
+        let target = focused.or(only.filter(|_| key == PageKey::Grab));
+        let Some(browser) = target.and_then(|id| self.web.get_mut(id)) else {
             return;
         };
         match key {
@@ -940,7 +1252,30 @@ impl AiConsole {
             PageKey::Forward => browser.forward(),
             PageKey::Reload => browser.reload(),
             PageKey::DevTools => browser.devtools(),
+            PageKey::ZoomIn => browser.zoom_by("in"),
+            PageKey::ZoomOut => browser.zoom_by("out"),
+            PageKey::ZoomReset => browser.zoom_by("reset"),
+            PageKey::HardReload => browser.hard_reload(),
+            PageKey::FocusMode => {
+                browser.focus_mode(None);
+            }
+            PageKey::Design => {
+                browser.design_mode(None);
+            }
+            PageKey::Grab => {
+                browser.grab_mode(None);
+            }
         }
+    }
+
+    /// The font zoom keys zoom a browser pane's page when one has the keys, as cmux's do.
+    /// Says whether one did.
+    pub(crate) fn browser_zoom(&mut self, key: PageKey) -> bool {
+        let in_browser = self.focused.is_some_and(|id| self.web.get(id).is_some());
+        if in_browser {
+            self.browser_page_key(key);
+        }
+        in_browser
     }
 
     /// A browser pane's box: back (‹), forward (›), reload (⟳), the address, a new tab (+),
@@ -978,6 +1313,8 @@ impl AiConsole {
         let forward = sign("forward", "›", Browser::forward);
         let reload = sign("reload", "⟳", Browser::reload);
         let devtools = sign("devtools", "{ }", Browser::devtools);
+        let modes = Some(browser.modes()).filter(|modes| !modes.is_empty());
+        let via = browser.via.clone();
 
         let zoom = icon(("zoom", id as usize), "⤢", TEXT).on_click(cx.listener(
             move |console, _, window, cx| {
@@ -1010,6 +1347,8 @@ impl AiConsole {
             .child(forward)
             .child(reload)
             .child(self.address_bar(browser, place.w, cx))
+            .children(via.map(|via| div().text_xs().text_color(rgb(0x58a6ff)).child(via)))
+            .children(modes.map(|modes| div().text_xs().text_color(rgb(0xd29922)).child(modes)))
             .child(self.new_tab_icon(id, cx))
             .child(devtools)
             .child(zoom)
@@ -1075,9 +1414,11 @@ impl AiConsole {
     fn address_bar(&self, browser: &Browser, pane_w: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = browser.id;
         let url = browser.url();
+        let mut hint = None;
         let (words, color, frame) = match &browser.typing {
             Some(typed) if typed.is_empty() => (url, 0x484f58, 0x388bfd),
             Some(typed) => {
+                hint = browsercfg::suggest(&self.web.history.borrow(), typed);
                 // Seven signs and the box's edges take the rest of the top line; what is typed
                 // shows its end behind a "…" when it is longer than what is left.
                 let room = (pane_w - 16. - 2. - 7. * 22. - 16.).max(40.);
@@ -1085,11 +1426,18 @@ impl AiConsole {
                 let fitted = crate::sidebar::tail_fit(&shown, gpui::px(room), crate::MONO, cx);
                 (fitted, TEXT, 0x388bfd)
             }
-            None => (url, TEXT, 0x30363d),
+            None => match browser.page.borrow().notice.clone() {
+                Some(notice) => (notice, 0xd29922, 0x30363d),
+                None => (url, TEXT, 0x30363d),
+            },
         };
+        let hint = hint.map(|hint| {
+            div().ml_2().text_color(rgb(0x484f58)).child(format!("Tab: {hint}"))
+        });
 
         div()
             .id(("address", id as usize))
+            .flex()
             .flex_1()
             .mx_1()
             .px_2()
@@ -1100,6 +1448,7 @@ impl AiConsole {
             .text_color(rgb(color))
             .cursor_text()
             .child(words)
+            .children(hint)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |console, _, window, cx| {
@@ -1345,6 +1694,34 @@ impl AiConsole {
                 browser.devtools();
                 return Ok(json!({}));
             }
+            "focus_mode" | "design" | "react_grab" => {
+                if name == "react_grab" && text(params, "how") == Some("last") {
+                    return Ok(json!({ "text": browser.page.borrow().last_grab.clone() }));
+                }
+                let on = match text(params, "how").unwrap_or("toggle") {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    "toggle" => None,
+                    other => return Err(format!("{name} how? on, off or toggle, not {other}")),
+                };
+                let now = match name {
+                    "focus_mode" => browser.focus_mode(on),
+                    "design" => browser.design_mode(on),
+                    _ => browser.grab_mode(on),
+                };
+                return Ok(json!({ "on": now }));
+            }
+            "import" if text(params, "what") == Some("history") => {
+                let file = text(params, "file").ok_or("import from which file?")?;
+                let text = std::fs::read_to_string(file).map_err(|err| format!("{file}: {err}"))?;
+                let found = browsercfg::parse_bookmarks(&text);
+                let mut history = self.web.history.borrow_mut();
+                for (url, title) in &found {
+                    browsercfg::visit(&mut history, url, title, 1);
+                }
+                browsercfg::save_history(&history_file(), &history);
+                return Ok(json!({ "imported": found.len() }));
+            }
             "focus_webview" => {
                 self.focus_chat(id);
                 if let Some(browser) = self.web.get_mut(id) {
@@ -1386,6 +1763,39 @@ impl AiConsole {
             // A page still loading answers when it is done; else the helper checks.
             "wait" if text(params, "load_state").is_some() && browser.page.borrow().loading => {
                 browser.page.borrow_mut().on_load.push(shared);
+            }
+
+            "import" => {
+                let what = text(params, "what").unwrap_or_default();
+                let file = text(params, "file").unwrap_or_default().to_string();
+                if what != "cookies" || file.is_empty() {
+                    refused(&shared, "import what? `import cookies FILE` or `import history FILE`");
+                    return Ok(Value::Null);
+                }
+                let read = std::fs::read_to_string(&file).map_err(|err| format!("{file}: {err}"));
+                browser.when_ready(move |ready| match (ready, read) {
+                    (Ok(ready), Ok(text)) => import_cookies(ready, &text, shared),
+                    (Err(why), _) => refused(&shared, why),
+                    (_, Err(why)) => refused(&shared, &why),
+                });
+            }
+
+            "upload" => {
+                let listed = params["files"].as_array().cloned().unwrap_or_default();
+                let files: Vec<String> =
+                    listed.iter().filter_map(|f| f.as_str().map(String::from)).collect();
+                if let Some(missing) = files.iter().find(|file| !Path::new(file).is_file()) {
+                    refused(&shared, &format!("{missing} is not a file"));
+                    return Ok(Value::Null);
+                }
+                if files.is_empty() {
+                    refused(&shared, "upload which files? `upload SELECTOR FILE...`");
+                    return Ok(Value::Null);
+                }
+                browser.when_ready(move |ready| match ready {
+                    Ok(ready) => upload(ready, &call, files, shared),
+                    Err(why) => refused(&shared, why),
+                });
             }
 
             "zoom" => browser.when_ready(move |ready| {
@@ -1659,6 +2069,75 @@ fn screenshot(ready: &Ready, out: std::path::PathBuf, shared: Shared) {
     });
 }
 
+/// Put files in a file input, as picking them in its dialog would: the input is found by the
+/// page helper, then DevTools sets its files and the page hears the change.
+fn upload(ready: &Ready, call: &Value, files: Vec<String>, shared: Shared) {
+    let mut locate = call.clone();
+    locate["op"] = json!("locate_file_input");
+    let ready_too = ready.clone();
+
+    run_agent(ready, &locate, move |found| {
+        if let Err(why) = found {
+            return answer_once(&shared, Err(why));
+        }
+        let get = json!({ "expression": "window.__aicFileInput", "returnByValue": false });
+        cdp(&ready_too.clone(), "Runtime.evaluate", &get, move |answer| {
+            let object = answer.map(|answer| answer["result"]["objectId"].clone());
+            let Some(object) = object.ok().filter(Value::is_string) else {
+                return answer_once(&shared, Err("could not reach the file input".into()));
+            };
+            let set = json!({ "files": files, "objectId": object });
+            let ready_last = ready_too.clone();
+            cdp(&ready_too, "DOM.setFileInputFiles", &set, move |done| {
+                if let Err(why) = done {
+                    return answer_once(&shared, Err(why));
+                }
+                let announce = json!({ "op": "announce_file_input" });
+                run_agent(&ready_last, &announce, move |count| {
+                    answer_once(&shared, count.map(|count| json!({ "uploaded": count })));
+                });
+            });
+        });
+    });
+}
+
+/// Put cookies from a file into the page's cookie jar (see browsercfg::parse_cookies).
+fn import_cookies(ready: &Ready, text: &str, shared: Shared) {
+    let (cookies, skipped) = browsercfg::parse_cookies(text);
+    if cookies.is_empty() {
+        let why = "no cookies in that file (cookies.txt or a JSON list)";
+        return answer_once(&shared, Err(why.into()));
+    }
+    let list: Vec<Value> = cookies.iter().map(browsercfg::Cookie::to_json).collect();
+    let count = list.len();
+    let params = json!({ "cookies": list });
+    cdp(ready, "Network.setCookies", &params, move |done| {
+        answer_once(&shared, done.map(|_| json!({ "imported": count, "skipped": skipped })));
+    });
+}
+
+/// Start ssh with a SOCKS proxy on a free local port that comes out at `remote`. It runs
+/// without a window and can't ask for a password (BatchMode), so it needs a key or an agent.
+fn start_tunnel(remote: &Remote) -> Result<(std::process::Child, u16), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let free = std::net::TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
+    let port = free.local_addr().map_err(|err| err.to_string())?.port();
+    drop(free);
+
+    let program = std::env::var("AICONSOLE_SSH").unwrap_or_else(|_| "ssh".into());
+    let child = Command::new(program)
+        .args(remote.tunnel_args(port))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|err| format!("could not start ssh for the browser: {err}"))?;
+    Ok((child, port))
+}
+
 /// Standard base64, as DevTools sends pictures. None for anything that isn't.
 pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
     let value = |c: u8| match c {
@@ -1688,12 +2167,16 @@ pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
 /// the last snapshot. With `snapshot_after` the answer carries a fresh snapshot too.
 const AGENT_SCRIPT: &str = include_str!("browser_agent.js");
 
+/// Design mode and grab mode, run in the page with true or false.
+const DESIGN_SCRIPT: &str = include_str!("browser_design.js");
+const GRAB_SCRIPT: &str = include_str!("browser_grab.js");
+
 // 20.8 The command line
 //
 // `aiconsole browser [surface:N | --surface N] <command> [words] [--flags]`, as cmux has it.
 
 /// Every browser command the app answers, as its request method.
-pub const METHODS: [&str; 37] = [
+pub const METHODS: [&str; 42] = [
     "browser.open", "browser.open_split", "browser.identify", "browser.navigate",
     "browser.back", "browser.forward", "browser.reload", "browser.url", "browser.focus_webview",
     "browser.is_webview_focused", "browser.devtools", "browser.zoom", "browser.wait",
@@ -1702,7 +2185,8 @@ pub const METHODS: [&str; 37] = [
     "browser.press", "browser.keydown", "browser.keyup", "browser.select", "browser.scroll",
     "browser.snapshot", "browser.screenshot", "browser.get", "browser.is", "browser.eval",
     "browser.console", "browser.errors", "browser.addinitscript", "browser.addscript",
-    "browser.addstyle",
+    "browser.addstyle", "browser.upload", "browser.import", "browser.focus_mode",
+    "browser.design", "browser.react_grab",
 ];
 
 /// Flags that stand alone; every other `--name` takes the next word as its value.
@@ -1775,6 +2259,12 @@ pub fn build_call(
         "press" | "keydown" | "keyup" => put("key", word(0)),
         "eval" => put("script", from(0)),
         "console" | "errors" => put("action", word(0)),
+        "import" => {
+            put("what", word(0));
+            put("file", from(1));
+        }
+        "upload" => put("selector", word(0)),
+        "focus-mode" | "design" | "react-grab" => put("how", word(0)),
         "screenshot" => put("out", word(0)),
         "addinitscript" | "addscript" | "addstyle" => put("text", from(0)),
         _ => put("selector", from(0)),
@@ -1782,6 +2272,16 @@ pub fn build_call(
 
     // The app runs in another folder, so a file named here goes to it in full.
     let here = Path::new(folder);
+    if command == "upload" {
+        let named = |name: &&str| here.join(name).display().to_string();
+        let files: Vec<String> = rest.iter().skip(1).map(named).collect();
+        params.insert("files".into(), json!(files));
+    }
+    if let Some(file) = params.get_mut("file")
+        && let Some(name) = file.as_str()
+    {
+        *file = json!(here.join(name).display().to_string());
+    }
     if let Some(url) = params.get_mut("url")
         && let Some(file) = url.as_str().map(|name| here.join(name)).filter(|file| file.is_file())
     {
@@ -1823,6 +2323,13 @@ pub fn render(method: &str, result: &Value) -> String {
         "browser.is_webview_focused" => plain(&result["focused"]),
         "browser.snapshot" => plain(&result["text"]),
         "browser.screenshot" => plain(&result["path"]),
+        "browser.upload" => format!("uploaded {}", plain(&result["uploaded"])),
+        "browser.import" => format!("imported {}", plain(&result["imported"])),
+        "browser.focus_mode" | "browser.design" => {
+            if result["on"] == true { "on" } else { "off" }.to_string()
+        }
+        "browser.react_grab" if result.get("text").is_some() => plain(&result["text"]),
+        "browser.react_grab" => if result["on"] == true { "on" } else { "off" }.to_string(),
         _ if result.get("snapshot").is_some() => plain(&result["snapshot"]),
         _ if result.get("title").is_some() => {
             format!("{}  {}", plain(&result["url"]), plain(&result["title"]))
@@ -1856,20 +2363,24 @@ const CONSOLE_SCRIPT: &str = r#"(() => {
 const KEPT: usize = 500;
 
 /// Keep a line the page sent (see CONSOLE_SCRIPT). Anything else a page posts is ignored.
-fn heard(page: &mut Page, text: &str) {
-    let Ok(said) = serde_json::from_str::<Value>(text) else {
-        return;
-    };
+fn heard(page: &mut Page, text: &str) -> Option<String> {
+    let said = serde_json::from_str::<Value>(text).ok()?;
+    if said["aic"] == "grab" {
+        let grabbed = said["text"].as_str()?.to_string();
+        page.last_grab.clone_from(&grabbed);
+        return Some(grabbed);
+    }
     let line = json!({ "level": said["level"], "text": said["text"], "url": page.url });
     let kept = match said["aic"].as_str() {
         Some("console") => &mut page.console,
         Some("error") => &mut page.errors,
-        _ => return,
+        _ => return None,
     };
     if kept.len() >= KEPT {
         kept.remove(0);
     }
     kept.push(line);
+    None
 }
 
 // 20.10 Tests
@@ -1977,6 +2488,87 @@ mod tests {
         assert_eq!(app(0xbb, true, false, false), Some(super::super::Shortcut::ZoomIn));
         assert_eq!(app(0xbc, true, false, true), Some(super::super::Shortcut::ReloadConfig));
         assert_eq!(named(0xdb, true, false, false), "ctrl-[");
+    }
+
+    #[test]
+    fn the_new_pane_keys_are_found() {
+        let key = |text: &str| page_key_for(&Keystroke::parse(text).unwrap());
+        assert_eq!(key("ctrl-f5"), Some(PageKey::HardReload));
+        assert_eq!(key("ctrl-alt-enter"), Some(PageKey::FocusMode));
+        assert_eq!(key("ctrl-alt-d"), Some(PageKey::Design));
+        assert_eq!(key("ctrl-alt-g"), Some(PageKey::Grab));
+        // Escape is named, so focus mode can count it.
+        assert_eq!(keystroke_for(0x1b, false, false, false).unwrap().key, "escape");
+    }
+
+    #[test]
+    fn two_quick_escapes_end_focus_mode() {
+        let start = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut last = None;
+        assert!(!second_escape(&mut last, start));
+        assert!(second_escape(&mut last, start + ms(300)));
+        // The second one used the first up, so the next Esc counts as a first again.
+        assert!(!second_escape(&mut last, start + ms(400)));
+        // Too slow is a first Esc again.
+        assert!(!second_escape(&mut last, start + ms(1500)));
+        assert!(second_escape(&mut last, start + ms(1600)));
+    }
+
+    #[test]
+    fn the_settings_decide_where_an_address_opens() {
+        let set = BrowserSettings {
+            allowlist: vec!["localhost".into(), "*.ok.com".into()],
+            external: vec!["pay.ok.com".into()],
+            ..BrowserSettings::new()
+        };
+        assert_eq!(navigation_rule(&set, "http://localhost:3000/"), Rule::Open);
+        assert_eq!(navigation_rule(&set, "about:blank"), Rule::Open);
+        assert_eq!(navigation_rule(&set, "https://pay.ok.com/x"), Rule::External);
+        let Rule::Blocked(why) = navigation_rule(&set, "https://evil.org/x") else {
+            panic!("not blocked");
+        };
+        assert!(why.contains("evil.org"), "{why}");
+        assert_eq!(navigation_rule(&BrowserSettings::new(), "https://evil.org/"), Rule::Open);
+    }
+
+    #[test]
+    fn a_proxy_goes_to_the_engine_and_keeps_loopback_for_a_tunnel() {
+        let plain = engine_arguments("socks5://127.0.0.1:9", false);
+        assert_eq!(plain, "--proxy-server=socks5://127.0.0.1:9");
+        assert_eq!(
+            engine_arguments("socks5://127.0.0.1:9", true),
+            "--proxy-server=socks5://127.0.0.1:9 --proxy-bypass-list=<-loopback>"
+        );
+    }
+
+    #[test]
+    fn a_grabbed_element_is_kept_and_passed_on() {
+        let mut page = Page::default();
+        let grabbed = heard(&mut page, r##"{"aic":"grab","text":"#go\nhtml: <b>"}"##);
+        assert_eq!(grabbed.as_deref(), Some("#go\nhtml: <b>"));
+        assert_eq!(page.last_grab, "#go\nhtml: <b>");
+        assert_eq!(heard(&mut page, r#"{"aic":"console","level":"log","text":"x"}"#), None);
+    }
+
+    #[test]
+    fn upload_and_import_commands_are_built() {
+        let words = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
+        let upload = words("upload #pick a.txt b.txt");
+        let (method, params, _) = build_call(&upload, Some("3"), r"C:\work").unwrap();
+        assert_eq!(method, "browser.upload");
+        assert_eq!(params["selector"], "#pick");
+        assert_eq!(params["files"].as_array().unwrap().len(), 2);
+        assert!(params["files"][0].as_str().unwrap().ends_with("a.txt"));
+
+        let import = words("import cookies c.txt");
+        let (method, params, _) = build_call(&import, None, r"C:\work").unwrap();
+        assert_eq!((method, &params["what"]), ("browser.import", &json!("cookies")));
+        assert!(params["file"].as_str().unwrap().ends_with("c.txt"));
+
+        let (method, params, _) = build_call(&words("react-grab on"), None, "").unwrap();
+        assert_eq!((method, &params["how"]), ("browser.react_grab", &json!("on")));
+        assert_eq!(build_call(&words("focus-mode"), None, "").unwrap().0, "browser.focus_mode");
     }
 
     #[test]

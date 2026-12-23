@@ -157,6 +157,24 @@ async (a) => {
       return true;
     },
 
+    // DevTools sets a file input's files without telling the page, so say it, as a picked file
+    // would.
+    announce_file_input: () => {
+      const el = window.__aicFileInput;
+      ['input', 'change'].forEach(type => el.dispatchEvent(new Event(type, { bubbles: true })));
+      return el.files.length;
+    },
+
+    // Keeps the element for the upload command, which hands it to DevTools.
+    locate_file_input: () => {
+      const el = find(a.selector);
+      if (el.tagName !== 'INPUT' || el.type !== 'file') {
+        throw new Error(a.selector + ' is not a file input');
+      }
+      window.__aicFileInput = el;
+      return true;
+    },
+
     focus: () => {
       const el = visit(find(a.selector));
       el.focus();
