@@ -24,7 +24,7 @@
 //
 // 44.1 Releases, 44.2 Fetching and installing, 44.3 The pill, 44.4 The command, 44.5 Tests.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -160,7 +160,7 @@ fn agent(seconds: u64) -> ureq::Agent {
         .into()
 }
 
-fn get_text(url: &str) -> Result<String, String> {
+pub(crate) fn get_text(url: &str) -> Result<String, String> {
     let mut answer = agent(10)
         .get(url)
         .header("User-Agent", "AIConsole")
@@ -216,14 +216,8 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let mut body = answer.body_mut().with_config().limit(DOWNLOAD_MAX).reader();
     let mut file = std::fs::File::create(to).map_err(|err| err.to_string())?;
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = body.read(&mut buf).map_err(|err| err.to_string())?;
-        if n == 0 {
-            return file.flush().map_err(|err| err.to_string());
-        }
-        file.write_all(&buf[..n]).map_err(|err| err.to_string())?;
-    }
+    std::io::copy(&mut body, &mut file).map_err(|err| err.to_string())?;
+    file.flush().map_err(|err| err.to_string())
 }
 
 /// Download the release's exe into the updates folder and check it against its hash file.

@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::time::Duration;
 
 use async_channel::Sender;
 use gpui::{App, Context, Div, Window, WindowHandle, div, prelude::*, rgb};
@@ -99,20 +98,16 @@ pub enum Leaving {
 
 /// The question over the window while agents are mid-turn.
 pub fn leave_question(leaving: Leaving, busy: usize) -> String {
-    if busy == 0 {
-        return match leaving {
-            Leaving::Window => "Close this window?".to_string(),
-            Leaving::App => "Quit AIConsole?".to_string(),
-        };
-    }
+    let ask = match leaving {
+        Leaving::Window => "Close this window",
+        Leaving::App => "Quit AIConsole",
+    };
     let who = match busy {
+        0 => return format!("{ask}?"),
         1 => "1 chat is still working".to_string(),
         n => format!("{n} chats are still working"),
     };
-    match leaving {
-        Leaving::Window => format!("{who}. Close this window anyway?"),
-        Leaving::App => format!("{who}. Quit AIConsole anyway?"),
-    }
+    format!("{who}. {ask} anyway?")
 }
 
 /// Whether leaving needs an answer first: agents are mid-turn and the warning is on (the
@@ -974,18 +969,14 @@ pub fn separate() -> bool {
     std::env::var(SEPARATE_WORD).is_ok_and(|value| !value.is_empty() && value != "0")
 }
 
-/// The window of a running app to talk to, found only through the port files in `settings`.
-/// The pane's own AICONSOLE_PORT is not looked at, so a test with a settings folder of its
-/// own can never reach the app a person is using.
-fn running_window(settings: &Path) -> Option<cli::Window> {
-    cli::live_windows(settings).into_iter().next()
-}
-
 /// Ask the app that is already running to follow `url` (aiconsole://open just brings its
 /// newest window forward) and say whether one answered. This run was started by the person,
 /// so Windows lets that app take the front.
 fn hand_over_to(settings: &Path, url: &str) -> bool {
-    let Some(window) = running_window(settings) else {
+    // The window is found only through the port files in `settings`. The pane's own
+    // AICONSOLE_PORT is not looked at, so a test with a settings folder of its own can never
+    // reach the app a person is using.
+    let Some(window) = cli::live_windows(settings).into_iter().next() else {
         return false;
     };
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
@@ -1157,28 +1148,7 @@ pub fn release_of(text: &str) -> Option<(String, String)> {
 /// One request to GitHub. A person starts it, or the window does a few seconds after it
 /// opens (see watch_updates).
 pub fn latest_release() -> Result<(String, String), String> {
-    // Windows' own TLS (schannel): it is the one provider this build has.
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
-        .build();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(8)))
-        .tls_config(tls)
-        .build()
-        .into();
-    let mut answer = agent
-        .get(LATEST)
-        .header("User-Agent", "AIConsole")
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|err| match err {
-            ureq::Error::StatusCode(404) => "no release is published yet".to_string(),
-            other => other.to_string(),
-        })?;
-    let text = answer
-        .body_mut()
-        .read_to_string()
-        .map_err(|err| err.to_string())?;
+    let text = crate::updater::get_text(LATEST)?;
     release_of(&text).ok_or_else(|| "GitHub's answer had no release".to_string())
 }
 
@@ -1274,7 +1244,9 @@ mod tests {
         let (folder, request) = fake_app("hand");
         assert!(hand_over_to(&folder, "aiconsole://open"));
 
-        let line = request.recv_timeout(Duration::from_secs(5)).unwrap();
+        let line = request
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         assert!(line.contains("window.url") && line.contains("aiconsole://open"));
         assert!(line.contains("secret"));
         let _ = std::fs::remove_dir_all(&folder);
