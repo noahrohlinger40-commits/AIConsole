@@ -237,6 +237,16 @@ impl AiConsole {
 }
 
 impl LiveChat {
+    /// Whether no find match and no hovered link touches row `y`.
+    pub fn row_is_plain(&self, y: usize) -> bool {
+        let found = self
+            .find
+            .as_ref()
+            .is_some_and(|find| find.hits.iter().any(|hit| hit.row == y));
+        let linked = self.link.as_ref().is_some_and(|(row, _)| *row == y);
+        !found && !linked
+    }
+
     /// A row's pieces with the find matches and the Ctrl-hovered link drawn on them.
     pub fn marked(&self, y: usize, row: &crate::ScreenRow) -> Vec<crate::Piece> {
         let mut pieces = row.pieces.clone();

@@ -586,12 +586,19 @@ pub(crate) struct Window {
 }
 
 /// Every window that still answers, newest file first. A file left by a crashed app is
-/// deleted when nothing answers on its port.
+/// deleted: when its process is gone (its port may now belong to a stranger, who would
+/// be sent the token) or when nothing answers on its port.
 pub(crate) fn live_windows(settings: &Path) -> Vec<Window> {
     let mut files: Vec<_> = std::fs::read_dir(ports_folder(settings))
         .map(|dir| dir.flatten().collect())
         .unwrap_or_default();
     files.sort_by_key(|file| file.metadata().and_then(|meta| meta.modified()).ok());
+
+    let running: Vec<u32> = if files.is_empty() {
+        Vec::new()
+    } else {
+        crate::process_pairs().into_iter().map(|(pid, _)| pid).collect()
+    };
 
     let mut found = Vec::new();
     for file in files.iter().rev() {
@@ -601,7 +608,12 @@ pub(crate) fn live_windows(settings: &Path) -> Vec<Window> {
         let token = lines.next().unwrap_or_default().trim().to_string();
         let number = lines.next().and_then(|number| number.trim().parse().ok()).unwrap_or(1);
 
-        match port.filter(|&port| connect(port).is_ok()) {
+        // The file is named <process id>-<window>.txt.
+        let name = file.file_name().to_string_lossy().into_owned();
+        let owner = name.split(['-', '.']).next().and_then(|pid| pid.parse::<u32>().ok());
+        let alive = owner.is_some_and(|pid| running.contains(&pid));
+
+        match port.filter(|&port| alive && connect(port).is_ok()) {
             Some(port) => found.push(Window { number, port, token }),
             None => {
                 let _ = std::fs::remove_file(file.path());
@@ -2316,6 +2328,59 @@ mod tests {
 
         remove_port_file(&settings);
         let _ = std::fs::remove_dir_all(&settings);
+    }
+
+    #[test]
+    fn a_port_file_of_a_dead_process_is_deleted() {
+        let settings = std::env::temp_dir().join(format!("aic-dead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&settings);
+        std::fs::create_dir_all(ports_folder(&settings)).unwrap();
+
+        // The port still accepts connections (a stranger may own it now), but no process
+        // has that id, so its file is not trusted with a token.
+        let stranger = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = stranger.local_addr().unwrap().port();
+        let file = ports_folder(&settings).join("4294967295-1.txt");
+        std::fs::write(&file, format!("{port}\ntok\n1")).unwrap();
+
+        assert_eq!(find_port(&settings), Err("AIConsole is not running".to_string()));
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&settings);
+    }
+
+    #[test]
+    fn a_flood_of_connections_cannot_starve_the_listener() {
+        let (port, _news, calls) = listen_for_hooks(TOKEN).unwrap();
+        std::thread::spawn(move || {
+            while let Ok(call) = calls.recv_blocking() {
+                let _ = call.reply.send(answer(&call.line, TOKEN, fake_table));
+            }
+        });
+
+        use std::io::Read;
+
+        // 200 clients connect and say nothing. Past the limit the listener closes them at
+        // once; the others wait for a first line, which they never send.
+        let idle: Vec<TcpStream> = (0..200)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_millis(500));
+
+        let mut closed = 0;
+        for mut stream in &idle {
+            stream.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            let mut byte = [0u8; 1];
+            if stream.read(&mut byte).is_ok_and(|n| n == 0) {
+                closed += 1;
+            }
+        }
+        assert!(closed >= 200 - crate::MAX_CONNECTIONS, "only {closed} were closed");
+
+        // Once the idle ones are gone a client with the token is answered.
+        drop(idle);
+        std::thread::sleep(Duration::from_millis(500));
+        let ping = ask(port, TOKEN, "system.ping", &json!({}));
+        assert_eq!(ping, Ok(json!({ "pong": true })));
     }
 
     #[test]

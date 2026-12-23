@@ -499,12 +499,19 @@ pub fn load_from(file: &Path) -> Option<Session> {
     }
 }
 
+/// The log is moved aside to session.log.old once it grows past this, so a failure that
+/// repeats for days cannot fill the disk.
+const LOG_LIMIT: u64 = 256 * 1024;
+
 /// One line in session.log beside the session file (the release app has no console).
-fn log(folder: &Path, line: &str) {
+pub(crate) fn log(folder: &Path, line: &str) {
     use std::io::Write;
 
     eprintln!("aiconsole: {line}");
     let file = folder.join("session.log");
+    if std::fs::metadata(&file).is_ok_and(|meta| meta.len() > LOG_LIMIT) {
+        let _ = std::fs::rename(&file, folder.join("session.log.old"));
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -512,6 +519,14 @@ fn log(folder: &Path, line: &str) {
     {
         let _ = writeln!(file, "{line}");
     }
+}
+
+/// Whether a save result is worth a log line: a failure that differs from the one last
+/// logged, or success after a failure. `last` holds the failure now standing.
+fn is_news(last: &mut Option<String>, error: Option<&str>) -> bool {
+    let news = last.as_deref() != error;
+    *last = error.map(String::from);
+    news
 }
 
 // 19.3 Agents
@@ -991,12 +1006,20 @@ impl AiConsole {
             return;
         }
 
+        // Saving is tried again every few seconds, so a failure that stays is logged once.
         match save_to(&session_file_for(self.number), &text) {
-            Ok(()) => self.saved = text,
-            Err(err) => log(
-                &settings_folder(),
-                &format!("could not save the session: {err}"),
-            ),
+            Ok(()) => {
+                self.saved = text;
+                if is_news(&mut self.last_save_error, None) {
+                    log(&settings_folder(), "session saving works again");
+                }
+            }
+            Err(err) => {
+                let err = err.to_string();
+                if is_news(&mut self.last_save_error, Some(&err)) {
+                    log(&settings_folder(), &format!("could not save the session: {err}"));
+                }
+            }
         }
     }
 
@@ -1082,6 +1105,29 @@ pub fn saved_window(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_big_log_is_rotated() {
+        let folder = std::env::temp_dir().join(format!("aic-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("session.log"), vec![b'x'; 300 * 1024]).unwrap();
+
+        super::log(&folder, "after");
+
+        assert!(folder.join("session.log.old").exists());
+        let fresh = std::fs::read_to_string(folder.join("session.log")).unwrap();
+        assert_eq!(fresh.trim(), "after");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_repeated_save_error_is_logged_once() {
+        let mut last = None;
+        let answers = [Some("A"), Some("A"), Some("B"), None, None, Some("A")];
+        let news: Vec<bool> = answers.iter().map(|now| super::is_news(&mut last, *now)).collect();
+        assert_eq!(news, [true, false, true, true, false, true]);
+    }
+
     #[test]
     fn a_session_id_cannot_start_like_a_flag() {
         assert!(super::valid_id("abc-123_x"));
