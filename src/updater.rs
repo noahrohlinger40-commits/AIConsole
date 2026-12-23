@@ -243,8 +243,21 @@ pub fn prepare(found: &Found, folder: &Path) -> Result<PathBuf, String> {
 /// Put `new` where `exe` is: the old one becomes aiconsole.old.exe beside it. A failed copy
 /// puts the old one back.
 pub fn swap_in(new: &Path, exe: &Path) -> Result<(), String> {
-    let old = exe.with_file_name("aiconsole.old.exe");
-    let _ = std::fs::remove_file(&old);
+    // winget owns what it installed (it checks the file's hash when it uninstalls).
+    let place = exe.to_string_lossy().to_lowercase().replace('/', "\\");
+    if place.contains(r"\winget\packages\") || place.contains(r"\winget\links\") {
+        return Err("this copy came from winget: run `winget upgrade aiconsole` instead".into());
+    }
+
+    // The session host may still run as the last update's aiconsole.old.exe, which Windows
+    // will not delete, so the next name is tried.
+    let mut old = exe.with_file_name("aiconsole.old.exe");
+    for number in 1..20 {
+        if !old.exists() || std::fs::remove_file(&old).is_ok() {
+            break;
+        }
+        old = exe.with_file_name(format!("aiconsole.old-{number}.exe"));
+    }
     std::fs::rename(exe, &old)
         .map_err(|err| format!("could not move the running exe aside: {err}"))?;
     if let Err(err) = std::fs::copy(new, exe) {
@@ -270,22 +283,22 @@ pub fn install(found: &Found, channel: Channel) -> Result<(), String> {
 }
 
 /// What starts the app again once this one has ended: a short wait, then the exe. The wait
-/// matters because a second start while this one runs only hands over to it.
-pub fn restart_words(exe: &str) -> Vec<String> {
-    let line = format!("ping -n 4 127.0.0.1 >nul & \"{exe}\"");
-    ["cmd", "/d", "/c", &line].map(String::from).to_vec()
+/// matters because a second start while this one runs only hands over to it. The line goes
+/// to cmd as it is (`raw_arg`): Rust's own quoting would put a backslash before each quote,
+/// which cmd does not understand.
+pub fn restart_command(exe: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = Command::new("cmd");
+    command.raw_arg(format!("/d /c ping -n 4 127.0.0.1 >nul & \"{exe}\""));
+    command.creation_flags(0x0800_0000 | 0x0000_0200);
+    command
 }
 
 fn restart() {
-    use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe()
         .map(|exe| exe.display().to_string())
         .unwrap_or_default();
-    let words = restart_words(&exe);
-    let _ = Command::new(&words[0])
-        .args(&words[1..])
-        .creation_flags(0x0800_0000 | 0x0000_0200)
-        .spawn();
+    let _ = restart_command(&exe).spawn();
 }
 
 // 44.3 The pill
@@ -754,10 +767,57 @@ mod tests {
     }
 
     #[test]
-    fn restart_waits_before_it_starts_the_exe() {
-        let words = restart_words(r"C:\a b\aiconsole.exe");
-        assert_eq!(&words[..3], ["cmd", "/d", "/c"]);
-        assert!(words[3].starts_with("ping -n 4 127.0.0.1 >nul & \""));
-        assert!(words[3].ends_with(r#"aiconsole.exe""#));
+    fn restart_really_starts_the_exe_even_with_a_space_in_its_path() {
+        // whoami stands for the app: if cmd runs it, its output comes back.
+        let folder = scratch("restart");
+        let exe = folder.join("who ami.exe");
+        std::fs::copy(r"C:\Windows\System32\whoami.exe", &exe).unwrap();
+
+        let done = restart_command(&exe.display().to_string()).output().unwrap();
+        let (out, err) = (String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+        assert!(out.contains('\\'), "stdout {out:?}, stderr {err:?}");
+        assert!(!err.contains("not recognized"), "{err}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_second_update_works_while_the_first_old_exe_still_runs() {
+        let folder = scratch("second");
+        let exe = folder.join("aiconsole.exe");
+        let new = folder.join("new.exe");
+        std::fs::write(&exe, "second").unwrap();
+        std::fs::write(&new, "third").unwrap();
+        // A running exe cannot be deleted; a file held open without sharing stands for it.
+        let old = folder.join("aiconsole.old.exe");
+        std::fs::write(&old, "first").unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&old)
+            .unwrap();
+
+        swap_in(&new, &exe).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "third");
+        assert_eq!(std::fs::read_to_string(folder.join("aiconsole.old-1.exe")).unwrap(), "second");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_copy_that_winget_installed_is_not_swapped() {
+        let folder = scratch("winget");
+        let links = folder.join("Microsoft").join("WinGet").join("Links");
+        std::fs::create_dir_all(&links).unwrap();
+        let exe = links.join("aiconsole.exe");
+        std::fs::write(&exe, "the running one").unwrap();
+        let new = folder.join("new.exe");
+        std::fs::write(&new, "new").unwrap();
+
+        let error = swap_in(&new, &exe).unwrap_err();
+        assert!(error.contains("winget upgrade"), "{error}");
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the running one");
+        assert!(!links.join("aiconsole.old.exe").exists());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }
