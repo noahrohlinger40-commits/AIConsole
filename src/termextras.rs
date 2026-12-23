@@ -488,9 +488,13 @@ impl LiveChat {
 }
 
 /// The strip that says copy mode is on, and its keys.
-pub fn copy_bar(chat: &LiveChat) -> Option<Div> {
+pub fn copy_bar(chat: &LiveChat, pane_width: f32, cx: &gpui::App) -> Option<Div> {
     chat.copy.as_ref()?;
     let help = "COPY  hjkl move  w b word  0 $ line  g G ends  v pick  y copy  q quit";
+
+    // The bar sits 14 px in from each side of the pane, with its own padding and border.
+    let room = (pane_width - 2. * 14. - 2. * 8. - 2.).max(0.);
+    let help = crate::ellipsized(help, gpui::px(room), crate::MONO, cx);
 
     let bar = div()
         .min_w_0()

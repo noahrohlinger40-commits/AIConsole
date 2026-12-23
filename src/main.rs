@@ -49,7 +49,9 @@ mod browser;
 mod cli;
 mod config;
 mod find;
+mod groups;
 mod links;
+mod menu;
 mod palette;
 mod session;
 mod settings;
@@ -189,6 +191,9 @@ const BADGE_WIDTH: f32 = 34.;
 const PIN_WIDTH: f32 = 20.;
 const SIGN_ROW_WIDTH: f32 = 22.;
 const LANE_WIDTH: f32 = 52.;
+/// Room for a line under a chat's name: the sidebar less its padding, the row's indent and
+/// its padding, and a little to spare.
+const ROW_TEXT_WIDTH: f32 = SIDEBAR_OPEN - 16. - 12. - 16. - 4.;
 const DETAIL_WIDTH: f32 = SIDEBAR_OPEN - 16. - 12. - 8.;
 const TITLE_WIDTH: f32 = SIDEBAR_OPEN - 16. - 16. - 3. * 22. - 4. * 4. - 4.;
 
@@ -220,20 +225,21 @@ fn chat_row(chat: &LiveChat, focused: bool, cx: &App) -> Div {
         .text_color(rgb(0xe6edf3))
         .child(name)
         .child(status)
-        .children(program_line(&chat.programs))
-        .children(row_details(&chat.info))
-        .children(cli::side_view(&chat.side));
+        .children(program_line(&chat.programs, cx))
+        .children(row_details(&chat.info, cx))
+        .children(cli::side_view(&chat.side, cx));
 
     // The last thing Claude said comes from the hooks, two lines at most.
     if chat.last.is_empty() {
         return row;
     }
 
+    let words = clamped(&chat.last, 2, px(ROW_TEXT_WIDTH), (UI.0, 14.), cx);
     let last = div()
         .text_sm()
         .line_clamp(2)
         .text_color(rgb(0x8b949e))
-        .child(chat.last.clone());
+        .child(words);
 
     row.child(last)
 }
@@ -1920,6 +1926,10 @@ impl LiveChat {
                     cx.notify();
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                AiConsole::right_click(menu::Target::Terminal(id), cx),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |console, event: &MouseUpEvent, window, cx| {
@@ -2397,6 +2407,8 @@ struct Workspace {
     remote: Option<ssh::Remote>,
     /// Its color, pin, description and status lane (see 8e).
     look: RowLook,
+    /// The sidebar group it is in (see groups.rs).
+    group: Option<u64>,
 }
 
 impl Workspace {
@@ -2412,6 +2424,7 @@ impl Workspace {
             tabs: Vec::new(),
             remote: None,
             look: RowLook::default(),
+            group: None,
         }
     }
 
@@ -2834,6 +2847,22 @@ fn ellipsized(text: &str, width: Pixels, face: Face, cx: &App) -> String {
     wrapper.truncate_line(text.to_string().into(), width, "…", &mut Vec::new()).to_string()
 }
 
+/// `text` cut to `lines` lines of `width`, the last ending in "…" when there was more. The
+/// `line_clamp` style only clips, so the cut is made before drawing.
+fn clamped(text: &str, lines: usize, width: Pixels, face: Face, cx: &App) -> String {
+    let mut wrapper = cx.text_system().line_wrapper(font(face.0), px(face.1));
+    let fragments = [gpui::LineFragment::text(text)];
+    let breaks: Vec<usize> = wrapper.wrap_line(&fragments, width).map(|b| b.ix).collect();
+    if breaks.len() < lines {
+        return text.to_string();
+    }
+
+    // Everything before the last allowed line stays; that line and the rest become one line.
+    let at = breaks[lines - 2];
+    let (kept, rest) = (text.get(..at).unwrap_or_default(), text.get(at..).unwrap_or(text));
+    format!("{kept}{}", ellipsized(rest, width, face, cx))
+}
+
 /// `base`, or "base 2", "base 3" and so on: the first one no chat in `taken` has. Panes in
 /// one folder share its name, so each gets its number when it opens. The number stays, so a
 /// name never changes under the person when another pane closes.
@@ -3137,6 +3166,11 @@ struct AiConsole {
     leave_ok: bool,
     /// A newer release, when the check found one.
     update: Option<SharedString>,
+    /// The sidebar's workspace groups (see groups.rs).
+    groups: Vec<groups::Group>,
+    /// The open menu, and the SSH host box (see menu.rs).
+    menu: Option<menu::Menu>,
+    prompt: Option<menu::Prompt>,
 }
 
 impl AiConsole {
@@ -3182,6 +3216,9 @@ impl AiConsole {
             leaving: None,
             leave_ok: false,
             update: None,
+            groups: Vec::new(),
+            menu: None,
+            prompt: None,
         };
         console.hear_deliveries(deliveries, window, cx);
 
@@ -3533,6 +3570,11 @@ impl AiConsole {
     fn switch_to(&mut self, index: usize) {
         let (workspaces, active) = (&mut self.workspaces, &mut self.active);
         switch_workspace(workspaces, active, &mut self.focused, index);
+        // A folded group opens to show the workspace that came on screen.
+        let group = self.workspaces[self.active].group;
+        if let Some(found) = self.groups.iter_mut().find(|g| Some(g.id) == group) {
+            found.collapsed = false;
+        }
         self.renaming = None;
         self.describing = None;
         self.picking = None;
@@ -3620,7 +3662,9 @@ impl AiConsole {
                 {
                     workspace.name = Some(name.clone().into());
                 }
-                self.rename_tab(id, &name);
+                if !self.rename_group(id, &name) {
+                    self.rename_tab(id, &name);
+                }
                 self.renaming = None;
             }
             "escape" => self.renaming = None,
@@ -3659,7 +3703,7 @@ impl AiConsole {
         let count = self.workspaces.len();
 
         match action {
-            Shortcut::NewWorkspace => self.new_workspace(cx),
+            Shortcut::NewWorkspace => self.new_workspace_here(cx),
             Shortcut::NewTerminal => self.open_terminal(None, cx),
             Shortcut::SplitRight => self.open_terminal(Some(true), cx),
             Shortcut::SplitDown => self.open_terminal(Some(false), cx),
@@ -3954,6 +3998,16 @@ impl AiConsole {
     }
 
     fn key_down(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        // An open menu or the SSH host box takes every key (see 24).
+        if self.menu.is_some() {
+            self.menu_key(keystroke, cx);
+            return;
+        }
+        if self.prompt.is_some() {
+            self.prompt_key(keystroke, cx);
+            return;
+        }
+
         // While a workspace is renamed, the keys type its name.
         if self.renaming.is_some() {
             self.rename_key(keystroke);
@@ -4085,12 +4139,7 @@ impl AiConsole {
             cx.notify();
         }));
 
-        let workspaces: Vec<_> = self
-            .workspaces
-            .iter()
-            .enumerate()
-            .map(|(index, workspace)| self.workspace_row(index, workspace, cx))
-            .collect();
+        let workspaces = self.sidebar_rows(cx);
         let palette = self.palette_button(cx);
 
         let top = if open {
@@ -4189,6 +4238,10 @@ impl AiConsole {
                 window.focus(&console.focus);
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                Self::right_click(menu::Target::Workspace(workspace_id), cx),
+            )
             // Dragged onto another row, a workspace takes that row's place.
             .on_drag(
                 DraggedWorkspace { id: workspace_id, label: workspace.title() },
@@ -4260,8 +4313,8 @@ impl AiConsole {
                 let look = match (chat, self.web.get(pane)) {
                     (Some(chat), _) if open => chat_row(chat, focused, cx).ml_3(),
                     (Some(chat), _) => chat_dot(chat, focused),
-                    (None, Some(browser)) if open => self.browser_row(browser, open).ml_3(),
-                    (None, Some(browser)) => self.browser_row(browser, open),
+                    (None, Some(browser)) if open => self.browser_row(browser, open, cx).ml_3(),
+                    (None, Some(browser)) => self.browser_row(browser, open, cx),
                     (None, None) => return None,
                 };
 
@@ -4479,6 +4532,7 @@ impl AiConsole {
             .border_b_1()
             .border_color(rgb(0x30363d))
             .text_color(rgb(0x8b949e))
+            .on_mouse_down(MouseButton::Right, Self::right_click(menu::Target::Pane(id), cx))
             .child(title)
             .children(signs)
             .child(self.new_tab_icon(id, cx))
@@ -4506,7 +4560,7 @@ impl AiConsole {
             .child(chat.screen_view(cx))
             .children(dim.then(|| div().absolute().top_0().left_0().size_full().bg(DIM)))
             .children(self.find_bar(chat, cx))
-            .children(termextras::copy_bar(chat))
+            .children(termextras::copy_bar(chat, place.w, cx))
             .children(self.close_prompt(id, cx))
             .children(cx.has_active_drag().then(|| self.drop_zones(id, cx)))
             // Files dropped on an SSH pane are copied to its host. On any other pane their
@@ -4778,9 +4832,13 @@ impl Render for AiConsole {
         let cell_w = cell_advance(window);
         let cell_px = (cell_w.round() as u32, config::row_height() as u32);
 
+        // Each group's members sit together in the list (see groups.rs).
+        self.tidy_groups();
+
         let viewport = window.viewport_size();
         let sidebar_w = if self.sidebar_open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
         let (w, h) = (f32::from(viewport.width) - sidebar_w, f32::from(viewport.height));
+        let h = h - menu::TOP_BAR;
         self.area = (w, h);
 
         // The chat that has the keys, in a window in front, is being looked at.
@@ -4801,6 +4859,8 @@ impl Render for AiConsole {
         let overlays = self.notes_open
             || self.picking.is_some()
             || self.term.palette.is_some()
+            || self.menu.is_some()
+            || self.prompt.is_some()
             || self.leaving.is_some();
         let covered = overlays || cx.has_active_drag();
         let shown: Vec<u64> = drawn.iter().map(|&(id, _)| id).filter(|_| !covered).collect();
@@ -4840,6 +4900,7 @@ impl Render for AiConsole {
                 cx.stop_propagation();
                 cx.notify();
             }))
+            .child(self.top_bar(w, cx))
             .children(problem)
             .children(self.update_line())
             .child(right);
@@ -4854,7 +4915,9 @@ impl Render for AiConsole {
             .child(panel)
             .children(self.notes_open.then(|| self.notes_panel(cx)))
             .children(self.palette_view(cx))
+            .children(self.prompt_view(cx))
             .children(self.leaving_prompt(cx))
+            .children(self.menu_view(cx))
     }
 }
 
@@ -5088,6 +5151,7 @@ impl AiConsole {
 
         look.id(("tab", id as usize))
             .cursor_pointer()
+            .on_mouse_down(MouseButton::Right, Self::right_click(menu::Target::Pane(id), cx))
             .on_click(cx.listener(move |console, event: &gpui::ClickEvent, window, cx| {
                 if event.click_count() == 2 {
                     console.start_tab_rename(id);
@@ -6713,7 +6777,7 @@ fn program_text(programs: &[Program], shown: &Program) -> String {
 }
 
 /// The sidebar row's line for the pane's programs, in the state's color.
-fn program_line(programs: &[Program]) -> Option<Div> {
+fn program_line(programs: &[Program], cx: &App) -> Option<Div> {
     let shown = shown_program(programs)?;
     let color = match shown.state.as_str() {
         "blocked" => Status::NeedsYou.color(),
@@ -6722,14 +6786,8 @@ fn program_line(programs: &[Program]) -> Option<Div> {
         _ => Status::Done.color(),
     };
 
-    let line = div()
-        .text_xs()
-        .text_color(rgb(color))
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_ellipsis()
-        .child(program_text(programs, shown));
-    Some(line)
+    let text = ellipsized(&program_text(programs, shown), px(ROW_TEXT_WIDTH), SMALL, cx);
+    Some(div().text_xs().text_color(rgb(color)).child(text))
 }
 
 impl LiveChat {
@@ -6926,7 +6984,7 @@ impl RowInfo {
 
 /// The compact muted line under a chat's name: "folder  branch*  :3000 :5173".
 /// Long text is cut with an ellipsis. None when there is nothing to show.
-fn row_details(info: &RowInfo) -> Option<Div> {
+fn row_details(info: &RowInfo, cx: &App) -> Option<Div> {
     let mut parts = Vec::new();
 
     if !info.folder.as_os_str().is_empty() {
@@ -6946,14 +7004,8 @@ fn row_details(info: &RowInfo) -> Option<Div> {
         return None;
     }
 
-    let line = div()
-        .text_xs()
-        .text_color(rgb(0x6e7681))
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_ellipsis()
-        .child(parts.join("  "));
-    Some(line)
+    let text = ellipsized(&parts.join("  "), px(ROW_TEXT_WIDTH), SMALL, cx);
+    Some(div().text_xs().text_color(rgb(0x6e7681)).child(text))
 }
 
 // 12c. Pull request status

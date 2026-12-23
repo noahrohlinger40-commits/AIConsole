@@ -49,6 +49,14 @@ pub struct Session {
     /// The workspace on screen, by its place in the list.
     pub active: usize,
     pub workspaces: Vec<WorkspaceSave>,
+    /// The sidebar's workspace groups, in order (see groups.rs).
+    pub groups: Vec<GroupSave>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct GroupSave {
+    pub name: String,
+    pub collapsed: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -74,6 +82,8 @@ pub struct WorkspaceSave {
     pub zoom: f32,
     /// Its color, pin, description and status lane (see 8e).
     pub look: crate::RowLook,
+    /// Its place in `Session.groups`, when it is in a group.
+    pub group: Option<usize>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -302,6 +312,7 @@ fn workspace_to_json(workspace: &WorkspaceSave) -> Value {
         "pinned": workspace.look.pinned,
         "note": workspace.look.note,
         "lane": workspace.look.lane.map(crate::Lane::label),
+        "group": workspace.group,
     })
 }
 
@@ -339,6 +350,7 @@ fn workspace_from_json(json: &Value) -> Option<WorkspaceSave> {
             note: json.get("note").and_then(Value::as_str).unwrap_or_default().to_string(),
             lane: json.get("lane").and_then(Value::as_str).and_then(crate::Lane::from_label),
         },
+        group: index("group"),
     })
 }
 
@@ -350,8 +362,13 @@ impl Session {
             .map(|w| json!({ "x": w.x, "y": w.y, "w": w.w, "h": w.h, "maximized": w.maximized }));
         let workspaces: Vec<Value> = self.workspaces.iter().map(workspace_to_json).collect();
 
+        let groups: Vec<Value> = (self.groups.iter())
+            .map(|group| json!({ "name": group.name, "collapsed": group.collapsed }))
+            .collect();
+
         let session = json!({
             "version": 1,
+            "groups": groups,
             "window": window,
             "sidebar_open": self.sidebar_open,
             "active": self.active,
@@ -378,6 +395,16 @@ impl Session {
             return Err("it has no workspace that can be read".into());
         }
 
+        let groups = json.get("groups").and_then(Value::as_array).map(|list| {
+            let one = |group: &Value| {
+                Some(GroupSave {
+                    name: group.get("name")?.as_str()?.to_string(),
+                    collapsed: group.get("collapsed").and_then(Value::as_bool).unwrap_or(false),
+                })
+            };
+            list.iter().filter_map(one).collect::<Vec<_>>()
+        });
+
         let number = |value: Option<&Value>| value.and_then(Value::as_f64).map(|n| n as f32);
         let window = json.get("window").and_then(|w| {
             Some(WindowSave {
@@ -397,6 +424,7 @@ impl Session {
                 .unwrap_or(true),
             active: json.get("active").and_then(Value::as_u64).unwrap_or(0) as usize,
             workspaces,
+            groups: groups.unwrap_or_default(),
         })
     }
 }
@@ -579,11 +607,19 @@ impl AiConsole {
             maximized,
         });
 
-        let workspaces = self
+        let mut workspaces: Vec<WorkspaceSave> = self
             .workspaces
             .iter()
             .enumerate()
             .map(|(index, workspace)| self.workspace_save(workspace, index == self.active))
+            .collect();
+
+        // A workspace names its group by its place in the saved list of groups.
+        for (saved, workspace) in workspaces.iter_mut().zip(&self.workspaces) {
+            saved.group = self.groups.iter().position(|group| Some(group.id) == workspace.group);
+        }
+        let groups = (self.groups.iter())
+            .map(|group| GroupSave { name: group.name.to_string(), collapsed: group.collapsed })
             .collect();
 
         Session {
@@ -591,6 +627,7 @@ impl AiConsole {
             sidebar_open: self.sidebar_open,
             active: self.active,
             workspaces,
+            groups,
         }
     }
 
@@ -643,6 +680,7 @@ impl AiConsole {
             focused: place(focused),
             zoom: self.term.zooms.get(&workspace.id).copied().unwrap_or(0.),
             look: workspace.look.clone(),
+            group: None,
         }
     }
 
@@ -813,6 +851,7 @@ impl AiConsole {
 
         self.workspaces.clear();
         self.restore_workspaces(&session.workspaces, resume, cx);
+        self.restore_groups(&session);
 
         if self.workspaces.is_empty() {
             self.workspaces
@@ -1094,6 +1133,7 @@ mod tests {
                     focused: Some(1),
                     zoom: 0.,
                     look: Default::default(),
+                    group: None,
                 },
                 WorkspaceSave {
                     name: Some("Docs".into()),
@@ -1109,8 +1149,10 @@ mod tests {
                         note: "Waiting on review".into(),
                         lane: Some(crate::Lane::Doing),
                     },
+                    group: Some(0),
                 },
             ],
+            groups: vec![GroupSave { name: "Work \"2\"".into(), collapsed: true }],
         }
     }
 
@@ -1424,6 +1466,7 @@ mod props {
                     focused: Some(0),
                     zoom: (zoom * 4.).round() / 4.,
                     look: Default::default(),
+                    group: None,
                 }
             },
         )
@@ -1440,6 +1483,7 @@ mod props {
                 sidebar_open,
                 active: 0,
                 workspaces,
+                groups: Vec::new(),
             })
     }
 
