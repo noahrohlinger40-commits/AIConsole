@@ -891,6 +891,7 @@ mod tests {
             assert_eq!(base64_encode(plain.as_bytes()), coded, "{plain}");
         }
         assert_eq!(base64_encode(&[0xfb, 0xff, 0xfe]), "+//+");
+        assert_eq!(base64_decode("+//+"), Some(vec![0xfb, 0xff, 0xfe]));
 
         // And back, including text that is not ASCII.
         for plain in ["", "f", "fo", "foo", "foob", "Build \u{2713} done"] {
