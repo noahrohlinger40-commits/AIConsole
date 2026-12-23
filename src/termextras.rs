@@ -721,6 +721,7 @@ fn pick(mode: &mut CopyMode, shape: Shape) {
 /// Put copy mode's text on the clipboard. On the test rig (AICONSOLE_NO_TOASTS set) the
 /// clipboard is the owner's real one, so the text goes to copied.log in the settings folder.
 pub fn put_on_clipboard(cx: &mut Context<AiConsole>, text: String) {
+    let text = crate::comforts::copy_text(text);
     if std::env::var_os("AICONSOLE_NO_TOASTS").is_none() {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         return;
