@@ -80,30 +80,16 @@ impl Panel {
         }
     }
 
-    pub fn title(self) -> &'static str {
-        match self {
-            Panel::Files => "Files",
-            Panel::Find => "Find",
-            Panel::Sessions => "Sessions",
-            Panel::Feed => "Feed",
-            Panel::Tasks => "Tasks",
-            Panel::Vault => "Vault",
-            Panel::Todo => "Todo",
-            Panel::Inbox => "Inbox",
-        }
+    /// The name on the panel's tab: its id with a capital first letter.
+    pub fn title(self) -> String {
+        let id = self.id();
+        id[..1].to_uppercase() + &id[1..]
     }
 
-    /// A panel by its dock.json name, or by the name cmux gives it.
+    /// A panel by its dock.json name.
     pub fn from_id(name: &str) -> Option<Panel> {
         let name = name.trim().to_lowercase();
-        let found = Panel::ALL.iter().find(|panel| panel.id() == name);
-        found.copied().or(match name.as_str() {
-            "conversations" => Some(Panel::Sessions),
-            "notifications" => Some(Panel::Feed),
-            "task-manager" | "top" => Some(Panel::Tasks),
-            "search" => Some(Panel::Find),
-            _ => None,
-        })
+        Panel::ALL.iter().find(|panel| panel.id() == name).copied()
     }
 
     /// Whether the panel has a box to type in.
@@ -1286,7 +1272,7 @@ mod tests {
     #[test]
     fn dock_json_picks_and_orders_the_panels() {
         let config =
-            parse_config(r#"{ "panels": ["vault", "files", "vault", "top"], "width": 400 }"#);
+            parse_config(r#"{ "panels": ["vault", "files", "vault", "tasks"], "width": 400 }"#);
         assert_eq!(config.panels, [Panel::Vault, Panel::Files, Panel::Tasks]);
         assert_eq!(config.width, 400.);
         assert!(config.problems.is_empty());
