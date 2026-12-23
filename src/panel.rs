@@ -370,6 +370,9 @@ impl Panel {
             return;
         };
         let files = &diff.got.files;
+        if files.is_empty() {
+            return;
+        }
         let here = files.iter().rposition(|file| file.line <= self.top).map_or(0, |at| at as isize);
         let at = if self.top < files.first().map_or(0, |file| file.line) { -1 } else { here };
         let to = (at + step).clamp(0, files.len() as isize - 1);
@@ -1072,6 +1075,16 @@ diff --git a/pic.png b/pic.png\nindex 1..2 100644\nBinary files a/pic.png and b/
         assert_eq!(panel.top, starts[1]);
         panel.jump_file(-1);
         assert_eq!(panel.top, starts[0]);
+    }
+
+    #[test]
+    fn jumping_a_file_with_no_files_listed_does_nothing() {
+        let folder = PathBuf::from(".");
+        let empty = Diff { folder, load: Load::Reading, got: Parsed::default() };
+        let mut panel = Panel::new(1, Body::Diff(empty));
+        panel.jump_file(1);
+        panel.jump_file(-1);
+        assert_eq!(panel.top, 0);
     }
 
     #[test]
