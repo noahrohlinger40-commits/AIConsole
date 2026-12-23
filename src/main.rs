@@ -7168,7 +7168,7 @@ impl OscScan {
         // e=1 says the text is base64, so it may hold any letters.
         let decoded;
         let text = if key("e") == Some("1") {
-            decoded = ssh::unbase64(text)?;
+            decoded = String::from_utf8(browser::base64_decode(text)?).ok()?;
             decoded.as_str()
         } else {
             text
@@ -8231,28 +8231,7 @@ fn read_report(report: &str) -> Option<Program> {
 
 /// Standard base64 (padding optional) holding UTF-8 text with no control characters.
 fn base64_text(text: &str) -> Option<String> {
-    let mut bytes = Vec::new();
-    let (mut bits, mut count) = (0u32, 0);
-
-    for c in text.trim_end_matches('=').bytes() {
-        let value = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        bits = bits << 6 | u32::from(value);
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            bytes.push((bits >> count) as u8);
-            bits &= (1 << count) - 1;
-        }
-    }
-
-    let text = String::from_utf8(bytes).ok()?;
+    let text = String::from_utf8(browser::base64_decode(text)?).ok()?;
     (!text.chars().any(char::is_control)).then_some(text)
 }
 

@@ -20,6 +20,7 @@ use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::browser::{base64_decode, base64_encode};
 use ghostty_vt::alloc::{Allocator, Bytes};
 use ghostty_vt::kitty::graphics::{DecodePng, DecodedImage, ImageFormat, set_png_decoder};
 use ghostty_vt::render::{ImageIterator, ImagePlacement, KittyPlacementKind, Snapshot};
@@ -95,26 +96,6 @@ fn decode(data: &[u8]) -> Option<DynamicImage> {
     let wide = (f64::from(picture.width()) * scale) as u32;
     let high = (f64::from(picture.height()) * scale) as u32;
     Some(picture.thumbnail(wide.max(1), high.max(1)))
-}
-
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64_encode(data: &[u8]) -> String {
-    let mut text = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let mut bits = 0u32;
-        for (i, &b) in chunk.iter().enumerate() {
-            bits |= u32::from(b) << (16 - 8 * i);
-        }
-        for i in 0..4 {
-            if i <= chunk.len() {
-                text.push(BASE64[(bits >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                text.push('=');
-            }
-        }
-    }
-    text
 }
 
 // 27.2 iTerm2 inline images
@@ -358,7 +339,7 @@ fn convert(body: &[u8], grid: Grid, id: u32) -> Option<Vec<u8>> {
         return None;
     }
 
-    let bytes = crate::browser::base64_decode(data)?;
+    let bytes = base64_decode(data)?;
     let rgba = decode(&bytes)?.to_rgba8();
     let (cols, rows) = cells_for(width, height, keep_shape, rgba.dimensions(), grid);
     Some(kitty_sequence(&rgba, cols, rows, id, false))
@@ -677,7 +658,7 @@ mod tests {
     fn base64_goes_there_and_back() {
         for data in [&b""[..], b"a", b"ab", b"abc", b"abcd", b"\x00\xff\x10"] {
             let text = base64_encode(data);
-            assert_eq!(crate::browser::base64_decode(&text).unwrap(), data);
+            assert_eq!(base64_decode(&text).unwrap(), data);
         }
     }
 

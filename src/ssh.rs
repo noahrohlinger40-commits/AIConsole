@@ -25,6 +25,7 @@ use gpui::{Context, Keystroke};
 use serde_json::{Value, json};
 
 use super::{AiConsole, Hidden, PtySize, Status, Workspace, home_folder};
+use crate::browser::base64_encode;
 
 /// ssh ends with this code when it could not connect or lost the connection.
 const LOST: u32 = 255;
@@ -311,7 +312,7 @@ impl Relay {
     /// What the host runs instead of a bare login shell. Nothing in it needs quotes: the
     /// helper travels as base64, and the values are digits and hex.
     pub fn remote_command(&self) -> String {
-        let script = base64(install_script().as_bytes());
+        let script = base64_encode(install_script().as_bytes());
         format!(
             "echo {script} | base64 -d 2>/dev/null | sh 2>/dev/null; \
              export AICONSOLE_CHAT={} AICONSOLE_REMOTE_PORT={} AICONSOLE_TOKEN={} \
@@ -319,43 +320,6 @@ impl Relay {
             self.chat, self.remote_port, self.token
         )
     }
-}
-
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// Standard base64, which every host's `base64 -d` reads.
-pub fn base64(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-/// What `base64` made of it. None when the text is not base64 or not text.
-pub fn unbase64(text: &str) -> Option<String> {
-    let (mut bits, mut have, mut out) = (0u32, 0, Vec::new());
-    for letter in text.bytes().filter(|&letter| letter != b'=') {
-        let value = ALPHABET.iter().position(|&known| known == letter)?;
-        bits = (bits << 6) | value as u32;
-        have += 6;
-        if have >= 8 {
-            have -= 8;
-            out.push((bits >> have) as u8);
-            bits &= (1 << have) - 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 /// The helper that runs on the host as `aiconsole`. It does nothing outside a pane that
@@ -770,6 +734,7 @@ mod tests {
 
     use super::super::Ring;
     use super::*;
+    use crate::browser::base64_decode;
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(String::from).collect()
@@ -923,15 +888,16 @@ mod tests {
             ("foo", "Zm9v"),
             ("foob", "Zm9vYg=="),
         ] {
-            assert_eq!(base64(plain.as_bytes()), coded, "{plain}");
+            assert_eq!(base64_encode(plain.as_bytes()), coded, "{plain}");
         }
-        assert_eq!(base64(&[0xfb, 0xff, 0xfe]), "+//+");
+        assert_eq!(base64_encode(&[0xfb, 0xff, 0xfe]), "+//+");
 
         // And back, including text that is not ASCII.
         for plain in ["", "f", "fo", "foo", "foob", "Build \u{2713} done"] {
-            assert_eq!(unbase64(&base64(plain.as_bytes())).as_deref(), Some(plain));
+            let coded = base64_encode(plain.as_bytes());
+            assert_eq!(base64_decode(&coded), Some(plain.as_bytes().to_vec()));
         }
-        assert_eq!(unbase64("not base64!"), None);
+        assert_eq!(base64_decode("not base64!"), None);
     }
 
     #[test]

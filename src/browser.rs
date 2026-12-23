@@ -2323,7 +2323,29 @@ fn start_tunnel(remote: &Remote) -> Result<(std::process::Child, u16), String> {
     Ok((child, port))
 }
 
-/// Standard base64, as DevTools sends pictures. None for anything that isn't.
+/// Standard base64 with padding, which every host's `base64 -d` reads.
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let mut text = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let bits = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |bits, (i, &b)| bits | (u32::from(b) << (16 - 8 * i)));
+
+        for i in 0..4 {
+            if i <= chunk.len() {
+                text.push(LETTERS[((bits >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                text.push('=');
+            }
+        }
+    }
+    text
+}
+
+/// Standard base64 (padding optional). None for anything that isn't.
 pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
     let value = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
