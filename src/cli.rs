@@ -690,6 +690,7 @@ const HELP: &[(&str, &str, &str)] = &[
     ("install", "", "register the aiconsole:// links for this user"),
     ("uninstall", "", "take the aiconsole:// links away"),
     ("check-update", "", "ask GitHub whether a newer release is out"),
+    ("default-terminal", "on|off|status", "make AIConsole the default terminal, or put it back"),
     ("rename-workspace", "NAME [--workspace N]", "rename a workspace"),
     ("browser", "[surface:N] COMMAND [ARGS]", "drive a browser: open, navigate, click, ..."),
     ("completion", "powershell", "print the PowerShell tab-completion script"),
@@ -2468,7 +2469,14 @@ mod tests {
             let text = format!("{name} {words}");
             let args: Vec<String> = text.split(' ').map(String::from).collect();
             // These run on this side, with no app to ask (see 22).
-            let local = ["list-windows", "focus-window", "install", "uninstall", "check-update"];
+            let local = [
+                "list-windows",
+                "focus-window",
+                "install",
+                "uninstall",
+                "check-update",
+                "default-terminal",
+            ];
             if matches!(*name, "help" | "completion") || local.contains(name) {
                 continue;
             }

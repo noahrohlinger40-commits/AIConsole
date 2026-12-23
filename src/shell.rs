@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_channel::Sender;
@@ -23,9 +23,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HWND_MESSAGE,
+    DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW,
     IDI_APPLICATION, IsIconic, IsWindowVisible, LoadIconW, MF_STRING, MSG, PostMessageW,
-    RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+    ShowWindow,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
     WNDCLASSW,
@@ -33,7 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 use super::{
-    AiConsole, BACKGROUND, TEXT, button, cli, config, mid_turn, note_settings, settings_folder,
+    AiConsole, BACKGROUND, TEXT, button, cli, config, defterm, mid_turn, note_settings,
+    settings_folder,
     window_hwnd,
 };
 
@@ -49,7 +51,43 @@ pub fn on_rig() -> bool {
 static OPENED: AtomicU32 = AtomicU32::new(0);
 
 pub fn next_window_number() -> u32 {
-    OPENED.fetch_add(1, Ordering::Relaxed) + 1
+    let number = OPENED.fetch_add(1, Ordering::Relaxed) + 1;
+    FIRST.compare_exchange(0, number, Ordering::Relaxed, Ordering::Relaxed).ok();
+    number
+}
+
+/// Take the number a saved window had, so it keeps it and the next new window comes after.
+pub fn claim_window_number(number: u32) {
+    OPENED.fetch_max(number, Ordering::Relaxed);
+    FIRST.compare_exchange(0, number, Ordering::Relaxed, Ordering::Relaxed).ok();
+}
+
+/// The number of the first window this run opened.
+static FIRST: AtomicU32 = AtomicU32::new(0);
+
+pub fn is_first_window(number: u32) -> bool {
+    FIRST.load(Ordering::Relaxed) == number
+}
+
+/// How many windows are open now, and whether the whole app is going away.
+static LIVE: AtomicU32 = AtomicU32::new(0);
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// A window is up. Says whether it is the first of the run.
+pub fn note_opened(number: u32) -> bool {
+    LIVE.fetch_add(1, Ordering::Relaxed);
+    is_first_window(number)
+}
+
+pub fn note_quitting() {
+    QUITTING.store(true, Ordering::Relaxed);
+}
+
+/// A window is gone. True when it was closed on purpose with others still open, so its saved
+/// session should go too: closing the last window, or quitting, keeps every session.
+pub fn note_closed() -> bool {
+    let left = LIVE.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
+    left > 0 && !QUITTING.load(Ordering::Relaxed)
 }
 
 /// What closing a window or the app waits to hear.
@@ -92,7 +130,7 @@ pub fn bring_front(window: &Window) {
 }
 
 /// Every open window of this app.
-fn consoles(cx: &App) -> Vec<WindowHandle<AiConsole>> {
+pub fn consoles(cx: &App) -> Vec<WindowHandle<AiConsole>> {
     cx.windows().into_iter().filter_map(|window| window.downcast::<AiConsole>()).collect()
 }
 
@@ -144,6 +182,7 @@ pub fn quit_app(cx: &mut App) {
     for handle in consoles(cx) {
         let _ = handle.update(cx, |console, window, _| console.save_session(window));
     }
+    note_quitting();
     cx.quit();
 }
 
@@ -382,6 +421,9 @@ impl Drop for AiConsole {
     /// A closed window leaves the list of windows the command line can reach.
     fn drop(&mut self) {
         cli::remove_window_port_file(&settings_folder(), self.number);
+        if note_closed() && !separate() {
+            let _ = std::fs::remove_file(super::session::session_file_for(self.number));
+        }
     }
 }
 
@@ -457,6 +499,30 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
+/// The number Windows gives the "TaskbarCreated" message. Explorer sends it to every top
+/// level window each time it starts, and a restarted Explorer has lost every icon.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+/// Put the icon in the tray. Done at start and again whenever Explorer restarts.
+unsafe fn add_icon(window: HWND) {
+    unsafe {
+        let mut icon = icon_data(window);
+        icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        icon.uCallbackMessage = TRAY_MESSAGE;
+        icon.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        let tip = format!("AIConsole ({HIDE_ALL_KEY} hides all)");
+        let tip: Vec<u16> = tip.encode_utf16().collect();
+        icon.szTip[..tip.len()].copy_from_slice(&tip);
+        let _ = Shell_NotifyIconW(NIM_ADD, &icon);
+    }
+}
+
+/// Whether `message` is the one Explorer sends when it starts. Before the number is known
+/// (it is 0) nothing is.
+fn is_taskbar_created(message: u32, registered: u32) -> bool {
+    registered != 0 && message == registered
+}
+
 /// The tray window's own message loop.
 unsafe fn tray_loop() {
     unsafe {
@@ -478,7 +544,9 @@ unsafe fn tray_loop() {
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            // A top level window that is never shown, not a message-only one: Explorer
+            // tells only top level windows that it has restarted (see add_icon).
+            None,
             None,
             None,
             None,
@@ -488,14 +556,8 @@ unsafe fn tray_loop() {
         };
         TRAY.store(window.0 as isize, Ordering::Relaxed);
 
-        let mut icon = icon_data(window);
-        icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        icon.uCallbackMessage = TRAY_MESSAGE;
-        icon.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
-        let tip = format!("AIConsole ({HIDE_ALL_KEY} hides all)");
-        let tip: Vec<u16> = tip.encode_utf16().collect();
-        icon.szTip[..tip.len()].copy_from_slice(&tip);
-        let _ = Shell_NotifyIconW(NIM_ADD, &icon);
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        add_icon(window);
 
         // Another program may already own the key; then the icon still works.
         let mods = MOD_WIN | MOD_ALT | MOD_NOREPEAT;
@@ -515,6 +577,10 @@ unsafe extern "system" fn tray_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if is_taskbar_created(message, TASKBAR_CREATED.load(Ordering::Relaxed)) {
+        unsafe { add_icon(window) };
+        return LRESULT(0);
+    }
     match message {
         WM_HOTKEY => send(Event::ToggleAll),
         TRAY_MESSAGE => match lparam.0 as u32 & 0xffff {
@@ -586,7 +652,15 @@ pub fn handle(event: Event, cx: &mut App) {
 
 /// The words that run on this side, with no single window to ask.
 pub fn is_local(word: &str) -> bool {
-    matches!(word, "list-windows" | "focus-window" | "install" | "uninstall" | "check-update")
+    matches!(
+        word,
+        "list-windows"
+            | "focus-window"
+            | "install"
+            | "uninstall"
+            | "check-update"
+            | "default-terminal"
+    )
 }
 
 pub fn command(args: &[String]) -> i32 {
@@ -599,6 +673,9 @@ pub fn command(args: &[String]) -> i32 {
         }),
         "uninstall" => uninstall(on_rig()).map(|()| "aiconsole:// links removed".to_string()),
         "check-update" => check_update_text(),
+        "default-terminal" => {
+            defterm::command(on_rig(), &exe_path(), args.get(1).map(String::as_str))
+        }
         other => Err(format!("unknown command: {other}")),
     };
 
@@ -759,21 +836,55 @@ pub fn take_start_url() -> Option<String> {
 /// Hand a link to the app that is running. False means none is: the link is kept and the
 /// caller starts the app, which then follows it.
 pub fn send_url(url: &str) -> bool {
-    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    match cli::find_port(&settings_folder()) {
-        Ok((port, token)) => {
-            if let Err(message) = cli::ask(port, &token, "window.url", &json!({ "url": url })) {
-                eprintln!("aiconsole: {message}");
-            }
-            true
-        }
-        Err(_) => {
-            if let Ok(mut slot) = START_URL.lock() {
-                *slot = Some(url.to_string());
-            }
-            false
-        }
+    if hand_over(url) {
+        return true;
     }
+    if let Ok(mut slot) = START_URL.lock() {
+        *slot = Some(url.to_string());
+    }
+    false
+}
+
+// 22.3b One running copy
+
+/// The word that makes a run a copy of its own, set as AICONSOLE_SEPARATE=1: it never hands
+/// its start to a running app, and it neither reads nor writes the saved session.
+pub const SEPARATE_WORD: &str = "AICONSOLE_SEPARATE";
+
+pub fn separate() -> bool {
+    std::env::var(SEPARATE_WORD).is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+/// The window of a running app to talk to, found only through the port files in `settings`.
+/// The pane's own AICONSOLE_PORT is not looked at, so a test with a settings folder of its
+/// own can never reach the app a person is using.
+fn running_window(settings: &Path) -> Option<cli::Window> {
+    cli::live_windows(settings).into_iter().next()
+}
+
+/// Ask the app that is already running to follow `url` (aiconsole://open just brings its
+/// newest window forward) and say whether one answered. This run was started by the person,
+/// so Windows lets that app take the front.
+fn hand_over_to(settings: &Path, url: &str) -> bool {
+    let Some(window) = running_window(settings) else {
+        return false;
+    };
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    let asked = cli::ask(window.port, &window.token, "window.url", &json!({ "url": url }));
+    if let Err(message) = asked {
+        eprintln!("aiconsole: {message}");
+    }
+    true
+}
+
+pub fn hand_over(url: &str) -> bool {
+    hand_over_to(&settings_folder(), url)
+}
+
+/// A plain start of the app: when one is running, it comes forward and this run ends. A
+/// copy started with AICONSOLE_SEPARATE=1 does not.
+pub fn hand_over_start() -> bool {
+    !separate() && hand_over("aiconsole://open")
 }
 
 // 22.5 The installer's registry entries
@@ -919,6 +1030,87 @@ mod tests {
         assert_eq!(menu_event(4), Some(Event::Quit));
         // 0 is what the menu answers when nothing was picked.
         assert_eq!(menu_event(0), None);
+    }
+
+    /// A folder of its own with one port file in it, and a stand-in for the app listening on
+    /// that port: it keeps the first request line it hears and answers "ok".
+    fn fake_app(name: &str) -> (PathBuf, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let folder = std::env::temp_dir().join(format!("aic-single-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        cli::write_port_file(&folder, port, "secret", 2).unwrap();
+
+        let (heard, request) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream);
+                if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let _ = writeln!(reader.get_mut(), r#"{{"ok":true,"result":{{}}}}"#);
+                    let _ = heard.send(line);
+                }
+            }
+        });
+        (folder, request)
+    }
+
+    #[test]
+    fn a_second_start_hands_over_to_the_running_app() {
+        let (folder, request) = fake_app("hand");
+        assert!(hand_over_to(&folder, "aiconsole://open"));
+
+        let line = request.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(line.contains("window.url") && line.contains("aiconsole://open"));
+        assert!(line.contains("secret"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn with_no_app_running_nothing_is_handed_over() {
+        let empty = std::env::temp_dir().join(format!("aic-single-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty);
+        assert!(!hand_over_to(&empty, "aiconsole://open"));
+    }
+
+    #[test]
+    fn a_separate_copy_is_asked_for_by_name() {
+        // SAFETY: the only test that touches this name.
+        unsafe {
+            std::env::set_var(SEPARATE_WORD, "1");
+            assert!(separate());
+            std::env::set_var(SEPARATE_WORD, "0");
+            assert!(!separate());
+            std::env::remove_var(SEPARATE_WORD);
+        }
+        assert!(!separate());
+    }
+
+    #[test]
+    fn only_the_registered_message_means_explorer_restarted() {
+        assert!(is_taskbar_created(0xC123, 0xC123));
+        assert!(!is_taskbar_created(0xC124, 0xC123));
+        // Before the number is known, message 0 must not count.
+        assert!(!is_taskbar_created(0, 0));
+    }
+
+    #[test]
+    fn a_closed_window_loses_its_session_unless_it_was_the_last_or_the_app_quits() {
+        // The only test that opens or closes windows, so the counts are its own.
+        let before = LIVE.load(Ordering::Relaxed);
+        note_opened(7);
+        note_opened(8);
+        assert!(note_closed(), "one of two windows closed: its session goes");
+        assert!(!note_closed() || before > 0, "the last window closed: sessions stay");
+
+        note_opened(9);
+        note_opened(10);
+        note_quitting();
+        assert!(!note_closed(), "while quitting every session stays");
+        QUITTING.store(false, Ordering::Relaxed);
+        note_closed();
     }
 
     #[test]
