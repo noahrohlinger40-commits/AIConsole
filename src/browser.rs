@@ -1942,7 +1942,9 @@ impl AiConsole {
 
             "zoom" => browser.when_ready(move |ready| {
                 let how = call["how"].as_str().unwrap_or("reset");
-                let zoomed = ready.map_err(str::to_string).and_then(|ready| zoom(ready, how));
+                let zoomed = ready
+                    .map_err(str::to_string)
+                    .and_then(|ready| zoom(ready, how));
                 answer_once(&shared, zoomed);
             }),
 
