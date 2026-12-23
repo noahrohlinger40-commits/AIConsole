@@ -170,22 +170,16 @@ impl NodeSave {
 
 // 19.2 The file
 
-/// Each pane kind and the word the file writes for it.
-const KIND_NAMES: [(Kind, &str); 6] = [
-    (Kind::Claude, "claude"),
-    (Kind::Codex, "codex"),
-    (Kind::Shell, "shell"),
-    (Kind::Browser, "browser"),
-    (Kind::Preview, "preview"),
-    (Kind::Diff, "diff"),
-];
-
 /// The pane's whole description in the file.
 fn pane_to_json(pane: &PaneSave) -> Value {
-    let kind = KIND_NAMES
-        .iter()
-        .find(|(kind, _)| *kind == pane.kind)
-        .map_or("shell", |(_, name)| name);
+    let kind = match pane.kind {
+        Kind::Claude => "claude",
+        Kind::Codex => "codex",
+        Kind::Shell => "shell",
+        Kind::Browser => "browser",
+        Kind::Preview => "preview",
+        Kind::Diff => "diff",
+    };
     let mut json = json!({
         "kind": kind,
         "model": pane.model,
@@ -218,9 +212,15 @@ fn pane_to_json(pane: &PaneSave) -> Value {
 fn pane_from_json(json: &Value) -> Option<PaneSave> {
     let text = |name: &str| json.get(name).and_then(Value::as_str).map(String::from);
 
-    let word = json.get("kind")?.as_str()?;
-    let (kind, _) = KIND_NAMES.iter().find(|(_, name)| *name == word)?;
-    let kind = *kind;
+    let kind = match json.get("kind")?.as_str()? {
+        "claude" => Kind::Claude,
+        "codex" => Kind::Codex,
+        "shell" => Kind::Shell,
+        "browser" => Kind::Browser,
+        "preview" => Kind::Preview,
+        "diff" => Kind::Diff,
+        _ => return None,
+    };
     let agent = json.get("agent").and_then(|agent| {
         let tool = agent.get("tool")?.as_str()?;
         let id = agent.get("id")?.as_str()?;
