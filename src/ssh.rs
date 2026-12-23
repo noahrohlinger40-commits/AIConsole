@@ -514,10 +514,10 @@ impl AiConsole {
         let salt = self.chats.iter().find(|live| live.id == chat).map_or(0, |live| live.ssh.tries);
         let relay =
             self.port.map(|port| Relay::new(chat, self.number, port, &self.relay_token, salt));
-        if relay.is_some() {
-            if let Ok(mut known) = self.relay_chats.lock() {
-                known.insert(chat);
-            }
+        if relay.is_some()
+            && let Ok(mut known) = self.relay_chats.lock()
+        {
+            known.insert(chat);
         }
         remote.ssh_words_with(relay.as_ref())
     }

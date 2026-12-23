@@ -178,7 +178,7 @@ impl Rewriter {
                     let stray = if *esc {
                         byte != b'\\'
                     } else {
-                        byte != 0x07 && byte != 0x1b && (byte < 0x20 || byte >= 0x7f)
+                        byte != 0x07 && byte != 0x1b && !(0x20..0x7f).contains(&byte)
                     };
                     if stray {
                         if !*too_big {
