@@ -85,7 +85,10 @@ pub fn size_payload(rows: u16, cols: u16) -> [u8; 4] {
 
 fn size_of_payload(bytes: &[u8]) -> Option<(u16, u16)> {
     let bytes: [u8; 4] = bytes.try_into().ok()?;
-    Some((u16::from_le_bytes([bytes[0], bytes[1]]), u16::from_le_bytes([bytes[2], bytes[3]])))
+    Some((
+        u16::from_le_bytes([bytes[0], bytes[1]]),
+        u16::from_le_bytes([bytes[2], bytes[3]]),
+    ))
 }
 
 /// What the host wrote to say where it listens.
@@ -138,7 +141,9 @@ impl Link {
     /// Start `words` and talk to it through its input and output: `aiconsole relay`, alone or
     /// behind `ssh host`.
     pub fn command(words: &[String]) -> Result<Link, String> {
-        let (program, args) = words.split_first().ok_or("no command to reach the host with")?;
+        let (program, args) = words
+            .split_first()
+            .ok_or("no command to reach the host with")?;
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -163,25 +168,37 @@ impl Link {
         }
         let mut line = request.to_string();
         line.push('\n');
-        self.writer.write_all(line.as_bytes()).map_err(|err| err.to_string())?;
+        self.writer
+            .write_all(line.as_bytes())
+            .map_err(|err| err.to_string())?;
         self.writer.flush().map_err(|err| err.to_string())?;
 
         let mut answer = String::new();
-        let n = self.reader.read_line(&mut answer).map_err(|err| err.to_string())?;
+        let n = self
+            .reader
+            .read_line(&mut answer)
+            .map_err(|err| err.to_string())?;
         if n == 0 {
             return Err("the host closed the connection".into());
         }
         let answer: Value = serde_json::from_str(&answer).map_err(|err| err.to_string())?;
         match answer["ok"].as_bool() {
             Some(true) => Ok(answer),
-            _ => Err(answer["error"].as_str().unwrap_or("the host refused").to_string()),
+            _ => Err(answer["error"]
+                .as_str()
+                .unwrap_or("the host refused")
+                .to_string()),
         }
     }
 
     /// After an attach: the way in and the way out of the session's frames.
     pub fn into_parts(
         mut self,
-    ) -> (Box<dyn Read + Send>, Box<dyn Write + Send>, Option<std::process::Child>) {
+    ) -> (
+        Box<dyn Read + Send>,
+        Box<dyn Write + Send>,
+        Option<std::process::Child>,
+    ) {
         let none: Box<dyn Read + Send> = Box::new(std::io::empty());
         let reader = std::mem::replace(&mut self.reader, BufReader::new(none));
         let writer = std::mem::replace(&mut self.writer, Box::new(std::io::sink()));
@@ -225,7 +242,10 @@ struct Session {
 
 impl Session {
     fn alive(&self) -> bool {
-        self.state.lock().map(|state| state.exit.is_none()).unwrap_or(false)
+        self.state
+            .lock()
+            .map(|state| state.exit.is_none())
+            .unwrap_or(false)
     }
 }
 
@@ -235,7 +255,11 @@ pub fn trim_ring(ring: &mut Vec<u8>, cap: usize) {
         return;
     }
     let mut cut = ring.len() - cap;
-    if let Some(at) = ring[cut..].iter().take(4096).position(|&byte| byte == b'\n') {
+    if let Some(at) = ring[cut..]
+        .iter()
+        .take(4096)
+        .position(|&byte| byte == b'\n')
+    {
         cut += at + 1;
     }
     ring.drain(..cut);
@@ -257,7 +281,11 @@ impl Host {
     fn spawn(&self, request: &Value) -> Result<Arc<Session>, String> {
         let words: Vec<String> = request["words"]
             .as_array()
-            .map(|list| list.iter().filter_map(|w| w.as_str().map(String::from)).collect())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|w| w.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
         let folder = PathBuf::from(request["folder"].as_str().ok_or("no folder")?);
         if !folder.is_dir() {
@@ -271,13 +299,23 @@ impl Host {
                     .collect()
             })
             .unwrap_or_default();
-        let env_refs: Vec<(&str, String)> =
-            env.iter().map(|(name, value)| (name.as_str(), value.clone())).collect();
-        let rows = request["rows"].as_u64().map_or(ROWS, |n| n.clamp(2, 500) as u16);
-        let cols = request["cols"].as_u64().map_or(COLS, |n| n.clamp(2, 500) as u16);
+        let env_refs: Vec<(&str, String)> = env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.clone()))
+            .collect();
+        let rows = request["rows"]
+            .as_u64()
+            .map_or(ROWS, |n| n.clamp(2, 500) as u16);
+        let cols = request["cols"]
+            .as_u64()
+            .map_or(COLS, |n| n.clamp(2, 500) as u16);
 
         let pair = native_pty_system()
-            .openpty(PtySize { rows, cols, ..Default::default() })
+            .openpty(PtySize {
+                rows,
+                cols,
+                ..Default::default()
+            })
             .map_err(|err| format!("could not open a terminal: {err}"))?;
         let (command, name) = crate::pty_command(&words, &folder, &env_refs)?;
         let mut program = pair
@@ -287,7 +325,10 @@ impl Host {
         drop(pair.slave);
         let killer = program.clone_killer();
         let pid = program.process_id().unwrap_or(0);
-        let mut reader = pair.master.try_clone_reader().map_err(|err| err.to_string())?;
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| err.to_string())?;
         let writer = pair.master.take_writer().map_err(|err| err.to_string())?;
 
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -295,7 +336,12 @@ impl Host {
             id,
             key: request["key"].as_str().unwrap_or_default().to_string(),
             pid,
-            state: Mutex::new(State { ring: Vec::new(), subs: Vec::new(), exit: None, ended: None }),
+            state: Mutex::new(State {
+                ring: Vec::new(),
+                subs: Vec::new(),
+                exit: None,
+                ended: None,
+            }),
             writer: Mutex::new(writer),
             master: Mutex::new(pair.master),
             killer: Mutex::new(killer),
@@ -308,10 +354,14 @@ impl Host {
                 if n == 0 {
                     break;
                 }
-                let Ok(mut state) = from.state.lock() else { break };
+                let Ok(mut state) = from.state.lock() else {
+                    break;
+                };
                 state.ring.extend_from_slice(&buf[..n]);
                 trim_ring(&mut state.ring, RING_CAP);
-                state.subs.retain(|sub| sub.send(Msg::Out(buf[..n].to_vec())).is_ok());
+                state
+                    .subs
+                    .retain(|sub| sub.send(Msg::Out(buf[..n].to_vec())).is_ok());
             }
         });
         let from = Arc::clone(&session);
@@ -326,12 +376,19 @@ impl Host {
             }
         });
 
-        self.sessions.lock().map_err(|_| "host state broken")?.insert(id, Arc::clone(&session));
+        self.sessions
+            .lock()
+            .map_err(|_| "host state broken")?
+            .insert(id, Arc::clone(&session));
         Ok(session)
     }
 
     fn remove(&self, id: u64) {
-        let gone = self.sessions.lock().ok().and_then(|mut all| all.remove(&id));
+        let gone = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut all| all.remove(&id));
         if let Some(session) = gone
             && let Ok(mut killer) = session.killer.lock()
         {
@@ -340,7 +397,11 @@ impl Host {
     }
 
     fn list(&self) -> Vec<Value> {
-        let all = self.sessions.lock().map(|all| all.values().cloned().collect()).unwrap_or_default();
+        let all = self
+            .sessions
+            .lock()
+            .map(|all| all.values().cloned().collect())
+            .unwrap_or_default();
         let mut all: Vec<Arc<Session>> = all;
         all.sort_by_key(|session| session.id);
         all.iter()
@@ -350,7 +411,9 @@ impl Host {
 
     /// Drop sessions that ended long ago, and say whether anything keeps the host up.
     fn sweep(&self) -> bool {
-        let Ok(mut all) = self.sessions.lock() else { return true };
+        let Ok(mut all) = self.sessions.lock() else {
+            return true;
+        };
         all.retain(|_, s| {
             let ended = s.state.lock().ok().and_then(|state| state.ended);
             ended.is_none_or(|at| at.elapsed() < DEAD_KEPT)
@@ -378,7 +441,9 @@ fn serve(host: &Host, reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + 
         }
 
         let answer = match request["op"].as_str().unwrap_or_default() {
-            "ping" => Ok(json!({ "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") })),
+            "ping" => {
+                Ok(json!({ "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") }))
+            }
             "list" => Ok(json!({ "sessions": host.list() })),
             "spawn" => host
                 .spawn(&request)
@@ -388,7 +453,11 @@ fn serve(host: &Host, reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + 
                 Ok(json!({}))
             }
             "shutdown" => {
-                let ids: Vec<u64> = host.sessions.lock().map(|a| a.keys().copied().collect()).unwrap_or_default();
+                let ids: Vec<u64> = host
+                    .sessions
+                    .lock()
+                    .map(|a| a.keys().copied().collect())
+                    .unwrap_or_default();
                 ids.into_iter().for_each(|id| host.remove(id));
                 host.stop.store(true, Ordering::Relaxed);
                 Ok(json!({}))
@@ -412,7 +481,10 @@ fn serve(host: &Host, reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + 
             }
             Err(error) => json!({ "ok": false, "error": error }).to_string(),
         };
-        if writeln!(writer, "{text}").and_then(|()| writer.flush()).is_err() {
+        if writeln!(writer, "{text}")
+            .and_then(|()| writer.flush())
+            .is_err()
+        {
             return;
         }
     }
@@ -432,7 +504,9 @@ fn attach_session(
 
     let (tx, rx) = mpsc::channel();
     {
-        let Ok(mut state) = session.state.lock() else { return };
+        let Ok(mut state) = session.state.lock() else {
+            return;
+        };
         if !state.ring.is_empty() {
             let _ = tx.send(Msg::Out(state.ring.clone()));
         }
@@ -445,7 +519,10 @@ fn attach_session(
     }
 
     let hello = json!({ "ok": true, "pid": session.pid, "alive": session.alive() });
-    if writeln!(writer, "{hello}").and_then(|()| writer.flush()).is_err() {
+    if writeln!(writer, "{hello}")
+        .and_then(|()| writer.flush())
+        .is_err()
+    {
         return;
     }
 
@@ -482,7 +559,11 @@ fn attach_session(
 
 fn resize(session: &Session, rows: u16, cols: u16) {
     if let Ok(master) = session.master.lock() {
-        let _ = master.resize(PtySize { rows: rows.max(2), cols: cols.max(2), ..Default::default() });
+        let _ = master.resize(PtySize {
+            rows: rows.max(2),
+            cols: cols.max(2),
+            ..Default::default()
+        });
     }
 }
 
@@ -493,7 +574,11 @@ fn new_token() -> String {
     for round in 0..2u32 {
         let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
         hasher.write_u32(round ^ std::process::id());
-        hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
         text.push_str(&format!("{:016x}", hasher.finish()));
     }
     text
@@ -503,7 +588,9 @@ fn new_token() -> String {
 /// exit code.
 pub fn run(settings: &Path) -> i32 {
     if let Some(info) = read_info(settings)
-        && Link::tcp(&info).and_then(|mut link| link.request(json!({ "op": "ping" }))).is_ok()
+        && Link::tcp(&info)
+            .and_then(|mut link| link.request(json!({ "op": "ping" })))
+            .is_ok()
     {
         eprintln!("aiconsole: a host is already running (pid {})", info.pid);
         return 1;
@@ -670,7 +757,9 @@ pub fn start(
     let found = link.request(json!({ "op": "list" }))?["sessions"]
         .as_array()
         .and_then(|all| {
-            all.iter().find(|s| s["key"] == key && s["alive"] == true).and_then(|s| s["id"].as_u64())
+            all.iter()
+                .find(|s| s["key"] == key && s["alive"] == true)
+                .and_then(|s| s["id"].as_u64())
         });
 
     ATTACHED.store(found.is_some(), Ordering::Relaxed);
@@ -694,20 +783,28 @@ pub fn start(
     attach_hidden(link, id, ROWS, COLS)
 }
 
+/// What an attach gives: output, input and the session's process id.
+type Attached = (Box<dyn Read + Send>, Box<dyn Write + Send>, u32);
+
 /// Attach `link` to session `id` and wrap it as the pieces of a hidden terminal.
 fn attach_pieces(
     mut link: Link,
     id: u64,
     rows: u16,
     cols: u16,
-) -> Result<(Box<dyn Read + Send>, Box<dyn Write + Send>, u32), String> {
+) -> Result<Attached, String> {
     let reply = link.request(json!({ "op": "attach", "id": id, "rows": rows, "cols": cols }))?;
     let pid = reply["pid"].as_u64().unwrap_or(0) as u32;
     let (reader, writer, _child) = link.into_parts();
     Ok((reader, writer, pid))
 }
 
-pub fn attach_hidden(link: Link, id: u64, rows: u16, cols: u16) -> Result<(Hidden, Receiver<Ring>), String> {
+pub fn attach_hidden(
+    link: Link,
+    id: u64,
+    rows: u16,
+    cols: u16,
+) -> Result<(Hidden, Receiver<Ring>), String> {
     let (mut reader, writer, pid) = attach_pieces(link, id, rows, cols)?;
     let shared: Shared = Arc::new(Mutex::new(writer));
     let (doorbell, output) = async_channel::unbounded();
@@ -721,8 +818,11 @@ pub fn attach_hidden(link: Link, id: u64, rows: u16, cols: u16) -> Result<(Hidde
                     }
                 }
                 Ok((EXIT, code)) => {
-                    let code: Option<u32> =
-                        code.try_into().ok().map(u32::from_le_bytes).filter(|&n| n != u32::MAX);
+                    let code: Option<u32> = code
+                        .try_into()
+                        .ok()
+                        .map(u32::from_le_bytes)
+                        .filter(|&n| n != u32::MAX);
                     let _ = doorbell.send_blocking(Ring::Ended(code));
                     return;
                 }
@@ -737,7 +837,10 @@ pub fn attach_hidden(link: Link, id: u64, rows: u16, cols: u16) -> Result<(Hidde
     });
 
     let hidden = Hidden {
-        pty: Box::new(HostPty { out: Arc::clone(&shared), size: Mutex::new((rows, cols)) }),
+        pty: Box::new(HostPty {
+            out: Arc::clone(&shared),
+            size: Mutex::new((rows, cols)),
+        }),
         writer: Box::new(HostWriter(Arc::clone(&shared))),
         killer: Box::new(HostKiller { id }),
         pid: Some(pid),
@@ -757,14 +860,21 @@ impl MasterPty for HostPty {
         if let Ok(mut known) = self.size.lock() {
             *known = (size.rows, size.cols);
         }
-        let mut out = self.out.lock().map_err(|_| anyhow::anyhow!("host link broken"))?;
+        let mut out = self
+            .out
+            .lock()
+            .map_err(|_| anyhow::anyhow!("host link broken"))?;
         write_frame(&mut *out, SIZE, &size_payload(size.rows, size.cols))?;
         Ok(())
     }
 
     fn get_size(&self) -> Result<PtySize, anyhow::Error> {
         let (rows, cols) = self.size.lock().map(|size| *size).unwrap_or((ROWS, COLS));
-        Ok(PtySize { rows, cols, ..Default::default() })
+        Ok(PtySize {
+            rows,
+            cols,
+            ..Default::default()
+        })
     }
 
     fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, anyhow::Error> {
@@ -780,7 +890,10 @@ struct HostWriter(Shared);
 
 impl Write for HostWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let mut out = self.0.lock().map_err(|_| std::io::Error::other("host link broken"))?;
+        let mut out = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("host link broken"))?;
         write_frame(&mut *out, DATA, bytes)?;
         Ok(bytes.len())
     }
@@ -803,7 +916,9 @@ impl ChildKiller for HostKiller {
             return Ok(());
         }
         let mut link = connect(&crate::settings_folder(), false).map_err(std::io::Error::other)?;
-        link.request(json!({ "op": "kill", "id": self.id })).map(|_| ()).map_err(std::io::Error::other)
+        link.request(json!({ "op": "kill", "id": self.id }))
+            .map(|_| ())
+            .map_err(std::io::Error::other)
     }
 
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -833,10 +948,18 @@ pub fn command(args: &[String]) -> i32 {
         }
     };
     let result = match what {
-        "status" => link.request(json!({ "op": "ping" })).map(|r| format!("session host pid {} version {}", r["pid"], r["version"])),
-        "list" => link.request(json!({ "op": "list" })).map(|r| session_lines(&r)),
-        "stop" => link.request(json!({ "op": "shutdown" })).map(|_| "session host stopped".to_string()),
-        other => Err(format!("unknown host command: {other} (run, status, list, stop)")),
+        "status" => link
+            .request(json!({ "op": "ping" }))
+            .map(|r| format!("session host pid {} version {}", r["pid"], r["version"])),
+        "list" => link
+            .request(json!({ "op": "list" }))
+            .map(|r| session_lines(&r)),
+        "stop" => link
+            .request(json!({ "op": "shutdown" }))
+            .map(|_| "session host stopped".to_string()),
+        other => Err(format!(
+            "unknown host command: {other} (run, status, list, stop)"
+        )),
     };
     match result {
         Ok(text) => {
@@ -858,8 +981,17 @@ fn session_lines(list: &Value) -> String {
     let lines: Vec<String> = all
         .iter()
         .map(|s| {
-            let state = if s["alive"] == true { "running" } else { "ended" };
-            format!("session {}  pid {}  {state}  {}", s["id"], s["pid"], s["key"].as_str().unwrap_or(""))
+            let state = if s["alive"] == true {
+                "running"
+            } else {
+                "ended"
+            };
+            format!(
+                "session {}  pid {}  {state}  {}",
+                s["id"],
+                s["pid"],
+                s["key"].as_str().unwrap_or("")
+            )
         })
         .collect();
     lines.join("\n")
@@ -923,7 +1055,14 @@ mod tests {
                 });
             }
         });
-        (host, Info { port, token: "secret".into(), pid: 0 })
+        (
+            host,
+            Info {
+                port,
+                token: "secret".into(),
+                pid: 0,
+            },
+        )
     }
 
     /// Read output frames until `word` shows or the time is up. Windows' terminal host asks
@@ -969,7 +1108,9 @@ mod tests {
         // The first window sees the output, then goes away.
         let (mut reader, mut writer, attached_pid) = attach_pieces(link, id, 30, 100).unwrap();
         assert_eq!(attached_pid as u64, pid);
-        assert!(read_until(&mut reader, &mut writer, "hello-from-host").contains("hello-from-host"));
+        assert!(
+            read_until(&mut reader, &mut writer, "hello-from-host").contains("hello-from-host")
+        );
         drop((reader, writer));
 
         // The program is still running, with the same process id.
@@ -981,7 +1122,9 @@ mod tests {
         // The next window gets the scrollback replayed, and can still type to it.
         let (mut reader, mut writer, same_pid) = attach_pieces(again, id, 30, 100).unwrap();
         assert_eq!(same_pid as u64, pid);
-        assert!(read_until(&mut reader, &mut writer, "hello-from-host").contains("hello-from-host"));
+        assert!(
+            read_until(&mut reader, &mut writer, "hello-from-host").contains("hello-from-host")
+        );
         write_frame(&mut writer, DATA, b"echo second-word\r").unwrap();
         assert!(read_until(&mut reader, &mut writer, "second-word").contains("second-word"));
 

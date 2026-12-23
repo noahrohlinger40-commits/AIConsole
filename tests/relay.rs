@@ -31,7 +31,11 @@ impl Relay {
             .unwrap();
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        Relay { child, input, output }
+        Relay {
+            child,
+            input,
+            output,
+        }
     }
 
     fn ask(&mut self, request: Value) -> Value {
@@ -112,7 +116,8 @@ fn two_relays_reach_the_same_running_session() {
     // A fake tmux answers the relay's own mux.list.
     let fake = appdata.join("faketmux.cmd");
     std::fs::write(&fake, "@echo off\r\necho work\t0\teditor\t1\r\n").unwrap();
-    let muxed = second.ask(json!({ "op": "mux.list", "tool": "tmux", "program": fake.display().to_string() }));
+    let muxed = second
+        .ask(json!({ "op": "mux.list", "tool": "tmux", "program": fake.display().to_string() }));
     assert_eq!(muxed["sessions"][0]["name"], "work", "{muxed}");
 
     let again = second.ask(json!({ "op": "attach", "id": id, "rows": 30, "cols": 100 }));
@@ -129,9 +134,15 @@ fn two_relays_reach_the_same_running_session() {
 
     let info = std::fs::read_to_string(appdata.join("AIConsole").join("host.json")).ok();
     let until = Instant::now() + Duration::from_secs(10);
-    while info.is_some() && appdata.join("AIConsole").join("host.json").exists() && Instant::now() < until {
+    while info.is_some()
+        && appdata.join("AIConsole").join("host.json").exists()
+        && Instant::now() < until
+    {
         std::thread::sleep(Duration::from_millis(200));
     }
-    assert!(!appdata.join("AIConsole").join("host.json").exists(), "the host should have stopped");
+    assert!(
+        !appdata.join("AIConsole").join("host.json").exists(),
+        "the host should have stopped"
+    );
     let _ = std::fs::remove_dir_all(&appdata);
 }

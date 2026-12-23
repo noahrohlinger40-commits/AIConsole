@@ -82,11 +82,15 @@ pub fn release_found(text: &str) -> Option<Found> {
             wanted(&name).then(|| asset["browser_download_url"].as_str().map(String::from))?
         })
     };
-    let is_exe = |name: &str| name.ends_with(".exe") && name.contains("aiconsole") && !name.contains(".old");
+    let is_exe =
+        |name: &str| name.ends_with(".exe") && name.contains("aiconsole") && !name.contains(".old");
     Some(Found {
         tag: release["tag_name"].as_str()?.to_string(),
         page: release["html_url"].as_str()?.to_string(),
-        published: release["published_at"].as_str().unwrap_or_default().to_string(),
+        published: release["published_at"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
         exe_url: url_of(&is_exe)?,
         sha_url: url_of(&|name| name.ends_with(".exe.sha256") && name.contains("aiconsole")),
     })
@@ -134,7 +138,9 @@ fn installed_stamp() -> String {
 
 fn agent(seconds: u64) -> ureq::Agent {
     // Windows' own TLS, the one provider this build has.
-    let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build();
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .build();
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(seconds)))
         .tls_config(tls)
@@ -152,7 +158,10 @@ fn get_text(url: &str) -> Result<String, String> {
             ureq::Error::StatusCode(404) => "no such release is published".to_string(),
             other => other.to_string(),
         })?;
-    answer.body_mut().read_to_string().map_err(|err| err.to_string())
+    answer
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| err.to_string())
 }
 
 /// The release the channel points at, if it can be installed from.
@@ -183,7 +192,8 @@ pub fn sha256_of(file: &Path) -> Result<String, String> {
         .creation_flags(0x0800_0000)
         .output()
         .map_err(|err| format!("could not run certutil: {err}"))?;
-    hash_in(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| "certutil gave no hash".to_string())
+    hash_in(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| "certutil gave no hash".to_string())
 }
 
 fn download(url: &str, to: &Path) -> Result<(), String> {
@@ -207,17 +217,25 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
 /// Download the release's exe into the updates folder and check it against its hash file.
 /// Gives the checked file, or says why it is not to be installed.
 pub fn prepare(found: &Found, folder: &Path) -> Result<PathBuf, String> {
-    let sha_url = found.sha_url.as_deref().ok_or("the release has no .sha256 file, so it is not installed")?;
+    let sha_url = found
+        .sha_url
+        .as_deref()
+        .ok_or("the release has no .sha256 file, so it is not installed")?;
     let wanted = hash_in(&get_text(sha_url)?).ok_or("the .sha256 file holds no hash")?;
 
     std::fs::create_dir_all(folder).map_err(|err| err.to_string())?;
-    let file = folder.join(format!("aiconsole-{}.exe", found.tag.trim_start_matches('v')));
+    let file = folder.join(format!(
+        "aiconsole-{}.exe",
+        found.tag.trim_start_matches('v')
+    ));
     download(&found.exe_url, &file)?;
 
     let got = sha256_of(&file)?;
     if got != wanted {
         let _ = std::fs::remove_file(&file);
-        return Err(format!("the download's hash {got} is not the release's {wanted}"));
+        return Err(format!(
+            "the download's hash {got} is not the release's {wanted}"
+        ));
     }
     Ok(file)
 }
@@ -227,7 +245,8 @@ pub fn prepare(found: &Found, folder: &Path) -> Result<PathBuf, String> {
 pub fn swap_in(new: &Path, exe: &Path) -> Result<(), String> {
     let old = exe.with_file_name("aiconsole.old.exe");
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(exe, &old).map_err(|err| format!("could not move the running exe aside: {err}"))?;
+    std::fs::rename(exe, &old)
+        .map_err(|err| format!("could not move the running exe aside: {err}"))?;
     if let Err(err) = std::fs::copy(new, exe) {
         let _ = std::fs::rename(&old, exe);
         return Err(format!("could not put the new exe in place: {err}"));
@@ -242,7 +261,10 @@ pub fn install(found: &Found, channel: Channel) -> Result<(), String> {
     swap_in(&file, &exe)?;
     let _ = std::fs::remove_file(&file);
     if channel == Channel::Nightly {
-        let _ = std::fs::write(updates_folder().join("installed-nightly.txt"), &found.published);
+        let _ = std::fs::write(
+            updates_folder().join("installed-nightly.txt"),
+            &found.published,
+        );
     }
     Ok(())
 }
@@ -256,7 +278,9 @@ pub fn restart_words(exe: &str) -> Vec<String> {
 
 fn restart() {
     use std::os::windows::process::CommandExt;
-    let exe = std::env::current_exe().map(|exe| exe.display().to_string()).unwrap_or_default();
+    let exe = std::env::current_exe()
+        .map(|exe| exe.display().to_string())
+        .unwrap_or_default();
     let words = restart_words(&exe);
     let _ = Command::new(&words[0])
         .args(&words[1..])
@@ -306,11 +330,19 @@ impl AiConsole {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(8)).await;
             let channel = channel();
-            let found = cx.background_executor().spawn(async move { fetch(&base(), channel) }).await;
+            let found = cx
+                .background_executor()
+                .spawn(async move { fetch(&base(), channel) })
+                .await;
 
             let _ = this.update(cx, |_, cx| {
                 if let Ok(found) = found
-                    && is_offer(channel, &found, env!("CARGO_PKG_VERSION"), &installed_stamp())
+                    && is_offer(
+                        channel,
+                        &found,
+                        env!("CARGO_PKG_VERSION"),
+                        &installed_stamp(),
+                    )
                 {
                     set(Pill::Offer(found));
                     cx.notify();
@@ -325,7 +357,13 @@ impl AiConsole {
         // The menu's own check shows as plain words, as before the pill.
         let Some(words) = pill_words(&pill()) else {
             let words = self.update.clone()?;
-            return Some(div().px_4().pt_2().text_color(rgb(crate::RING)).child(words));
+            return Some(
+                div()
+                    .px_4()
+                    .pt_2()
+                    .text_color(rgb(crate::RING))
+                    .child(words),
+            );
         };
         let busy = matches!(pill(), Pill::Working(_));
         let mut sign = div()
@@ -398,20 +436,33 @@ pub fn command_text(args: &[String]) -> Result<String, String> {
                     _ => return Err("--channel is stable or nightly".into()),
                 };
             }
-            other => return Err(format!("unknown option: {other} (check, install, --channel)")),
+            other => {
+                return Err(format!(
+                    "unknown option: {other} (check, install, --channel)"
+                ));
+            }
         }
     }
 
     let found = fetch(&base(), chosen)?;
     let current = env!("CARGO_PKG_VERSION");
     if !is_offer(chosen, &found, current, &installed_stamp()) {
-        return Ok(format!("AIConsole {current} is up to date on the {chosen:?} channel ({})", found.tag));
+        return Ok(format!(
+            "AIConsole {current} is up to date on the {chosen:?} channel ({})",
+            found.tag
+        ));
     }
     if what == "check" {
-        return Ok(format!("AIConsole {} is out (this is {current}): {}", found.tag, found.page));
+        return Ok(format!(
+            "AIConsole {} is out (this is {current}): {}",
+            found.tag, found.page
+        ));
     }
     install(&found, chosen)?;
-    Ok(format!("AIConsole {} is installed. Start it again to use it.", found.tag))
+    Ok(format!(
+        "AIConsole {} is installed. Start it again to use it.",
+        found.tag
+    ))
 }
 
 // 47.5 Tests
@@ -460,8 +511,13 @@ mod tests {
                 let mut stream = stream;
                 match files.iter().find(|(name, _)| *name == path) {
                     Some((_, body)) => {
-                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                        let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream
+                            .write_all(head.as_bytes())
+                            .and_then(|()| stream.write_all(body));
                     }
                     None => {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -482,14 +538,24 @@ mod tests {
     #[test]
     fn the_channel_is_stable_unless_the_file_says_nightly() {
         assert_eq!(channel_in(""), Channel::Stable);
-        assert_eq!(channel_in(r#"{"app":{"updateChannel":"nightly"}}"#), Channel::Nightly);
-        assert_eq!(channel_in(r#"{"app":{"updateChannel":"Nightly"}}"#), Channel::Nightly);
-        assert_eq!(channel_in(r#"{"app":{"updateChannel":"beta"}}"#), Channel::Stable);
+        assert_eq!(
+            channel_in(r#"{"app":{"updateChannel":"nightly"}}"#),
+            Channel::Nightly
+        );
+        assert_eq!(
+            channel_in(r#"{"app":{"updateChannel":"Nightly"}}"#),
+            Channel::Nightly
+        );
+        assert_eq!(
+            channel_in(r#"{"app":{"updateChannel":"beta"}}"#),
+            Channel::Stable
+        );
     }
 
     #[test]
     fn a_release_gives_its_exe_and_hash_files() {
-        let found = release_found(&release_json("v0.3.0", "2026-12-01T00:00:00Z", 1, true)).unwrap();
+        let found =
+            release_found(&release_json("v0.3.0", "2026-12-01T00:00:00Z", 1, true)).unwrap();
         assert_eq!(found.tag, "v0.3.0");
         assert!(found.exe_url.ends_with("/aiconsole.exe"));
         assert!(found.sha_url.unwrap().ends_with("/aiconsole.exe.sha256"));
@@ -501,27 +567,50 @@ mod tests {
 
     #[test]
     fn stable_wants_a_newer_version_and_nightly_a_later_time() {
-        let found = release_found(&release_json("v0.3.0", "2026-12-20T10:00:00Z", 1, true)).unwrap();
+        let found =
+            release_found(&release_json("v0.3.0", "2026-12-20T10:00:00Z", 1, true)).unwrap();
         assert!(is_offer(Channel::Stable, &found, "0.1.0", ""));
         assert!(!is_offer(Channel::Stable, &found, "0.3.0", ""));
-        assert!(is_offer(Channel::Nightly, &found, "9.9.9", "2026-12-19T00:00:00Z"));
+        assert!(is_offer(
+            Channel::Nightly,
+            &found,
+            "9.9.9",
+            "2026-12-19T00:00:00Z"
+        ));
         assert!(is_offer(Channel::Nightly, &found, "9.9.9", ""));
-        assert!(!is_offer(Channel::Nightly, &found, "0.1.0", "2026-12-20T10:00:00Z"));
+        assert!(!is_offer(
+            Channel::Nightly,
+            &found,
+            "0.1.0",
+            "2026-12-20T10:00:00Z"
+        ));
     }
 
     #[test]
     fn only_a_server_on_this_pc_can_replace_github() {
-        assert_eq!(base_for(Some("http://127.0.0.1:8080/repo/")), "http://127.0.0.1:8080/repo");
+        assert_eq!(
+            base_for(Some("http://127.0.0.1:8080/repo/")),
+            "http://127.0.0.1:8080/repo"
+        );
         assert_eq!(base_for(Some("https://evil.example/x")), BASE);
-        assert_eq!(base_for(Some("http://127.0.0.1.evil.example")), "http://127.0.0.1.evil.example");
+        assert_eq!(
+            base_for(Some("http://127.0.0.1.evil.example")),
+            "http://127.0.0.1.evil.example"
+        );
         assert_eq!(base_for(None), BASE);
     }
 
     #[test]
     fn a_hash_file_gives_its_hash_either_way_it_is_written() {
         let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        assert_eq!(hash_in(&format!("SHA256 hash of x:\r\n{hash}\r\nCertUtil: done")).as_deref(), Some(hash));
-        assert_eq!(hash_in(&format!("{} *aiconsole.exe", hash.to_uppercase())).as_deref(), Some(hash));
+        assert_eq!(
+            hash_in(&format!("SHA256 hash of x:\r\n{hash}\r\nCertUtil: done")).as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            hash_in(&format!("{} *aiconsole.exe", hash.to_uppercase())).as_deref(),
+            Some(hash)
+        );
         assert!(hash_in("not a hash").is_none());
     }
 
@@ -542,7 +631,10 @@ mod tests {
         let body = body.to_vec();
         serve(move |port| {
             let mut files = vec![
-                ("/releases/latest", release_json(tag, "2026-12-23T00:00:00Z", port, with_hash).into_bytes()),
+                (
+                    "/releases/latest",
+                    release_json(tag, "2026-12-23T00:00:00Z", port, with_hash).into_bytes(),
+                ),
                 ("/aiconsole.exe", body),
             ];
             if with_hash {
@@ -579,7 +671,10 @@ mod tests {
         std::fs::write(&exe, "the running one").unwrap();
         swap_in(&file, &exe).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), body);
-        assert_eq!(std::fs::read_to_string(folder.join("aiconsole.old.exe")).unwrap(), "the running one");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("aiconsole.old.exe")).unwrap(),
+            "the running one"
+        );
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -592,7 +687,10 @@ mod tests {
         let folder = scratch("bad");
         let error = prepare(&found, &folder).unwrap_err();
         assert!(error.contains("is not the release's"), "{error}");
-        assert!(std::fs::read_dir(&folder).unwrap().next().is_none(), "the bad file is deleted");
+        assert!(
+            std::fs::read_dir(&folder).unwrap().next().is_none(),
+            "the bad file is deleted"
+        );
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -618,11 +716,19 @@ mod tests {
     #[test]
     fn the_nightly_channel_reads_the_nightly_tag() {
         let port = serve(|port| {
-            vec![("/releases/tags/nightly", release_json("nightly", "2026-12-23T03:00:00Z", port, true).into_bytes())]
+            vec![(
+                "/releases/tags/nightly",
+                release_json("nightly", "2026-12-23T03:00:00Z", port, true).into_bytes(),
+            )]
         });
         let found = fetch(&format!("http://127.0.0.1:{port}"), Channel::Nightly).unwrap();
         assert_eq!(found.tag, "nightly");
-        assert!(is_offer(Channel::Nightly, &found, "0.1.0", "2026-12-22T03:00:00Z"));
+        assert!(is_offer(
+            Channel::Nightly,
+            &found,
+            "0.1.0",
+            "2026-12-22T03:00:00Z"
+        ));
         assert!(fetch(&format!("http://127.0.0.1:{port}"), Channel::Stable).is_err());
     }
 
@@ -630,9 +736,21 @@ mod tests {
     fn the_pill_says_what_a_click_will_do() {
         let found = release_found(&release_json("v0.3.0", "", 1, true)).unwrap();
         assert_eq!(pill_words(&Pill::None), None);
-        assert!(pill_words(&Pill::Offer(found.clone())).unwrap().ends_with("Update"));
-        assert!(pill_words(&Pill::Done("v0.3.0".into())).unwrap().ends_with("Restart"));
-        assert!(pill_words(&Pill::Failed("no".into(), found)).unwrap().contains("Try again"));
+        assert!(
+            pill_words(&Pill::Offer(found.clone()))
+                .unwrap()
+                .ends_with("Update")
+        );
+        assert!(
+            pill_words(&Pill::Done("v0.3.0".into()))
+                .unwrap()
+                .ends_with("Restart")
+        );
+        assert!(
+            pill_words(&Pill::Failed("no".into(), found))
+                .unwrap()
+                .contains("Try again")
+        );
     }
 
     #[test]

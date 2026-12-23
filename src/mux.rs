@@ -56,7 +56,11 @@ pub fn parse_tmux(text: &str) -> Vec<MuxSession> {
             continue;
         };
         let active = part.next() == Some("1");
-        let win = Win { index, name: name.to_string(), active };
+        let win = Win {
+            index,
+            name: name.to_string(),
+            active,
+        };
 
         match all.iter_mut().find(|s| s.name == session) {
             Some(found) => found.windows.push(win),
@@ -78,7 +82,11 @@ pub fn parse_zellij(text: &str) -> Vec<MuxSession> {
         .map(|name| MuxSession {
             tool: "zellij".into(),
             name: name.into(),
-            windows: vec![Win { index: 0, name: name.into(), active: true }],
+            windows: vec![Win {
+                index: 0,
+                name: name.into(),
+                active: true,
+            }],
         })
         .collect()
 }
@@ -115,12 +123,19 @@ pub fn list(tool: &str, program: Option<&str>) -> Result<Vec<MuxSession>, String
     if !ran.status.success() {
         // "no server running" and "No active zellij sessions" are how they say nothing is open.
         let said = format!("{out}{err}").to_lowercase();
-        if said.contains("no server running") || said.contains("no active") || said.contains("no sessions") {
+        if said.contains("no server running")
+            || said.contains("no active")
+            || said.contains("no sessions")
+        {
             return Ok(Vec::new());
         }
         return Err(format!("{name} said: {}", err.trim()));
     }
-    Ok(if tool == "tmux" { parse_tmux(&out) } else { parse_zellij(&out) })
+    Ok(if tool == "tmux" {
+        parse_tmux(&out)
+    } else {
+        parse_zellij(&out)
+    })
 }
 
 pub fn to_json(all: &[MuxSession]) -> Value {
@@ -179,8 +194,18 @@ pub fn attach_words(
         let mirror = format!("aic-{session}-{}", window.index);
         words.extend(
             [
-                "new-session", "-t", session, "-s", &mirror, ";", "set-option",
-                "destroy-unattached", "on", ";", "select-window", "-t",
+                "new-session",
+                "-t",
+                session,
+                "-s",
+                &mirror,
+                ";",
+                "set-option",
+                "destroy-unattached",
+                "on",
+                ";",
+                "select-window",
+                "-t",
             ]
             .map(String::from),
         );
@@ -195,7 +220,13 @@ pub fn attach_words(
     // ssh gives the remote shell one line, so each word is quoted for it, and tmux's `;`
     // is escaped so the shell does not take it for its own.
     let mut all = front.to_vec();
-    all.push(words.iter().map(|word| shell_quote(word)).collect::<Vec<_>>().join(" "));
+    all.push(
+        words
+            .iter()
+            .map(|word| shell_quote(word))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     all
 }
 
@@ -230,9 +261,11 @@ pub fn command(args: &[String]) -> i32 {
 fn run(args: &[String]) -> Result<String, String> {
     let what = args.get(1).map(String::as_str).unwrap_or_default();
     if !matches!(what, "list" | "open") {
-        return Err("usage: aiconsole mux list|open [--tool tmux|zellij] [--host H] [--via CMD] \
+        return Err(
+            "usage: aiconsole mux list|open [--tool tmux|zellij] [--host H] [--via CMD] \
                     [--program P] [--session S]"
-            .into());
+                .into(),
+        );
     }
     let (mut tool, mut host, mut via, mut program, mut only) =
         ("tmux".to_string(), None, None, None, None);
@@ -252,21 +285,26 @@ fn run(args: &[String]) -> Result<String, String> {
     // The listing: through a relay when there is one, else straight on this PC.
     let relay = match (&host, &via) {
         (_, Some(via)) => Some(split_words(via)),
-        (Some(host), None) => {
-            Some(["ssh", host, "aiconsole", "relay"].map(String::from).to_vec())
-        }
+        (Some(host), None) => Some(
+            ["ssh", host, "aiconsole", "relay"]
+                .map(String::from)
+                .to_vec(),
+        ),
         _ => None,
     };
     let sessions = match relay {
         Some(words) => {
             let mut link = crate::host::Link::command(&words)?;
-            let answer = link.request(json!({ "op": "mux.list", "tool": tool, "program": program }))?;
+            let answer =
+                link.request(json!({ "op": "mux.list", "tool": tool, "program": program }))?;
             from_json(&answer["sessions"])
         }
         None => list(&tool, program.as_deref())?,
     };
-    let sessions: Vec<MuxSession> =
-        sessions.into_iter().filter(|s| only.as_ref().is_none_or(|name| *name == s.name)).collect();
+    let sessions: Vec<MuxSession> = sessions
+        .into_iter()
+        .filter(|s| only.as_ref().is_none_or(|name| *name == s.name))
+        .collect();
 
     if what == "list" {
         return Ok(describe(&sessions));
@@ -296,7 +334,11 @@ fn describe(all: &[MuxSession]) -> String {
     let lines: Vec<String> = all
         .iter()
         .map(|s| {
-            let names: Vec<String> = s.windows.iter().map(|w| format!("{}:{}", w.index, w.name)).collect();
+            let names: Vec<String> = s
+                .windows
+                .iter()
+                .map(|w| format!("{}:{}", w.index, w.name))
+                .collect();
             format!("{} {}  [{}]", s.tool, s.name, names.join(" "))
         })
         .collect();
@@ -345,7 +387,14 @@ impl AiConsole {
                 let words = attach_words(&session.tool, &session.name, window, &program, &front);
                 self.opening_tab = first;
                 let started = self
-                    .open_box(&words, &home_folder(), window.name.clone().into(), "tmux", None, cx)
+                    .open_box(
+                        &words,
+                        &home_folder(),
+                        window.name.clone().into(),
+                        "tmux",
+                        None,
+                        cx,
+                    )
                     .map(|chat| {
                         chat.shown = true;
                         chat.id
@@ -372,20 +421,34 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].name, "work");
         assert_eq!(all[0].windows.len(), 2);
-        assert_eq!(all[0].windows[1], Win { index: 1, name: "build".into(), active: false });
+        assert_eq!(
+            all[0].windows[1],
+            Win {
+                index: 1,
+                name: "build".into(),
+                active: false
+            }
+        );
         assert!(all[1].windows[0].active);
     }
 
     #[test]
     fn zellij_names_become_one_tab_each() {
         let all = parse_zellij("dev\nops\n\nNo active zellij sessions found.\n");
-        assert_eq!(all.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["dev", "ops"]);
+        assert_eq!(
+            all.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["dev", "ops"]
+        );
         assert_eq!(all[0].windows.len(), 1);
     }
 
     #[test]
     fn a_tmux_tab_is_a_grouped_session_on_its_own_window() {
-        let win = Win { index: 2, name: "logs".into(), active: false };
+        let win = Win {
+            index: 2,
+            name: "logs".into(),
+            active: false,
+        };
         let words = attach_words("tmux", "work", &win, &["tmux".into()], &[]);
         let line = words.join(" ");
         assert!(line.starts_with("tmux new-session -t work -s aic-work-2 ;"));
@@ -395,15 +458,29 @@ mod tests {
 
     #[test]
     fn a_zellij_tab_attaches_and_wsl_comes_first() {
-        let win = Win { index: 0, name: "dev".into(), active: true };
+        let win = Win {
+            index: 0,
+            name: "dev".into(),
+            active: true,
+        };
         let words = attach_words("zellij", "dev", &win, &["wsl".into(), "zellij".into()], &[]);
         assert_eq!(words, ["wsl", "zellij", "attach", "dev"]);
     }
 
     #[test]
     fn a_host_tab_is_one_quoted_line_for_the_far_shell() {
-        let win = Win { index: 1, name: "x".into(), active: false };
-        let words = attach_words("tmux", "my work", &win, &["tmux".into()], &ssh_prefix("dev@box"));
+        let win = Win {
+            index: 1,
+            name: "x".into(),
+            active: false,
+        };
+        let words = attach_words(
+            "tmux",
+            "my work",
+            &win,
+            &["tmux".into()],
+            &ssh_prefix("dev@box"),
+        );
         assert_eq!(&words[..3], ["ssh", "-t", "dev@box"]);
         assert_eq!(words.len(), 4);
         // The space is quoted and each `;` is escaped, so the far shell sees tmux's own.
@@ -457,7 +534,11 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("aic-mux-none-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let program = folder.join("quiet.cmd");
-        std::fs::write(&program, "@echo off\r\necho no server running on x 1>&2\r\nexit /b 1\r\n").unwrap();
+        std::fs::write(
+            &program,
+            "@echo off\r\necho no server running on x 1>&2\r\nexit /b 1\r\n",
+        )
+        .unwrap();
 
         let all = list("tmux", Some(&format!("\"{}\"", program.display()))).unwrap();
         assert!(all.is_empty());

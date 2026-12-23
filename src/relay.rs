@@ -36,7 +36,11 @@ pub fn relay_command() -> i32 {
 }
 
 /// Serve one caller until its input ends. Returns the exit code.
-pub fn serve(mut input: impl BufRead, mut output: impl Write + Send + 'static, settings: &Path) -> i32 {
+pub fn serve(
+    mut input: impl BufRead,
+    mut output: impl Write + Send + 'static,
+    settings: &Path,
+) -> i32 {
     // Reaching the host starts it when needed; the relay then talks to it directly.
     if let Err(error) = host::connect(settings, true) {
         let _ = writeln!(output, "{}", json!({ "ok": false, "error": error }));
@@ -87,7 +91,9 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write + Send + 'static, s
         if from_host.read_line(&mut answer).unwrap_or(0) == 0 {
             return 1;
         }
-        let _ = output.write_all(answer.as_bytes()).and_then(|()| output.flush());
+        let _ = output
+            .write_all(answer.as_bytes())
+            .and_then(|()| output.flush());
 
         // After a good attach the two sides just pass frames.
         let attached = op == "attach"
@@ -97,7 +103,12 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write + Send + 'static, s
                 // Stdout holds back a line at a time; frames have no lines, so flush each read.
                 let mut buf = [0u8; 8192];
                 while let Ok(n) = from_host.read(&mut buf) {
-                    if n == 0 || output.write_all(&buf[..n]).and_then(|()| output.flush()).is_err() {
+                    if n == 0
+                        || output
+                            .write_all(&buf[..n])
+                            .and_then(|()| output.flush())
+                            .is_err()
+                    {
                         break;
                     }
                 }
@@ -175,7 +186,11 @@ fn run_attach(args: &[String]) -> Result<i32, String> {
             "--" => {
                 rest = words.by_ref().cloned().collect();
             }
-            other => return Err(format!("unknown option: {other} (see `aiconsole help attach`)")),
+            other => {
+                return Err(format!(
+                    "unknown option: {other} (see `aiconsole help attach`)"
+                ));
+            }
         }
     }
 
@@ -199,7 +214,11 @@ fn run_attach(args: &[String]) -> Result<i32, String> {
     let id = match found {
         Some(id) => id,
         None => {
-            let program = if rest.is_empty() { crate::shell_command().0 } else { rest };
+            let program = if rest.is_empty() {
+                crate::shell_command().0
+            } else {
+                rest
+            };
             let folder = std::env::current_dir().map_err(|err| err.to_string())?;
             let made = link.request(json!({
                 "op": "spawn", "words": program, "folder": folder.display().to_string(),
@@ -316,7 +335,8 @@ fn raw_console() -> Modes {
         GetConsoleMode(input, &mut was_in).ok()?;
         GetConsoleMode(output, &mut was_out).ok()?;
 
-        let raw_in = (was_in.0 & !(ENABLE_LINE_INPUT.0 | ENABLE_ECHO_INPUT.0 | ENABLE_PROCESSED_INPUT.0))
+        let raw_in = (was_in.0
+            & !(ENABLE_LINE_INPUT.0 | ENABLE_ECHO_INPUT.0 | ENABLE_PROCESSED_INPUT.0))
             | ENABLE_VIRTUAL_TERMINAL_INPUT.0;
         let raw_out = was_out.0 | ENABLE_PROCESSED_OUTPUT.0 | ENABLE_VIRTUAL_TERMINAL_PROCESSING.0;
         SetConsoleMode(input, CONSOLE_MODE(raw_in)).ok()?;
@@ -350,7 +370,10 @@ mod tests {
 
     #[test]
     fn words_split_on_spaces_and_keep_quoted_pieces() {
-        assert_eq!(split_words("ssh host aiconsole relay"), ["ssh", "host", "aiconsole", "relay"]);
+        assert_eq!(
+            split_words("ssh host aiconsole relay"),
+            ["ssh", "host", "aiconsole", "relay"]
+        );
         assert_eq!(
             split_words(r#""C:\Program Files\x\aiconsole.exe" relay"#),
             [r"C:\Program Files\x\aiconsole.exe", "relay"]
