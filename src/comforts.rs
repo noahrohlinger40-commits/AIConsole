@@ -997,4 +997,24 @@ mod tests {
         }
         assert!(keymap_preset("default").is_empty());
     }
+
+    // Second mutation pass.
+
+    #[test]
+    fn the_text_box_submit_key_reads_both_ways() {
+        let (set, problems) = read(json!({"textBox": {"submit": "enter"}}));
+        assert!(set.box_enter_sends && problems.is_empty());
+        let (set, problems) = read(json!({"textBox": {"submit": "ctrl-enter"}}));
+        assert!(!set.box_enter_sends && problems.is_empty());
+        let (set, problems) = read(json!({"textBox": {"submit": "shift-enter"}}));
+        assert!(set.box_enter_sends, "a wrong word keeps the default");
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn the_integration_files_sit_in_the_settings_folder() {
+        let path = integration_path();
+        assert!(path.starts_with(crate::settings_folder()), "{path:?}");
+        assert!(path.extension().is_some(), "{path:?}");
+    }
 }

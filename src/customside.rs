@@ -562,4 +562,48 @@ mod tests {
             assert!(parse(text).is_ok(), "template {name}");
         }
     }
+
+    // Second mutation pass.
+
+    #[test]
+    fn every_button_word_runs_its_own_action() {
+        for (word, run) in [
+            ("new-terminal", Run::NewTerminal),
+            ("new-workspace", Run::NewWorkspace),
+            ("palette", Run::Palette),
+            ("canvas", Run::Canvas),
+            ("overview", Run::Overview),
+            ("tidy", Run::Tidy),
+        ] {
+            let text = format!(r#"{{"items": [{{"button": "B", "run": "{word}"}}]}}"#);
+            let (_, items) = parse(&text).unwrap();
+            assert_eq!(items, vec![Item::Button("B".into(), run)], "{word}");
+        }
+        assert!(Run::named("quit").is_none());
+    }
+
+    #[test]
+    fn the_first_unknown_field_is_named_wherever_it_sits() {
+        let known = ["name", "status"];
+        assert_eq!(unknown_field("{name} {status}", &known), None);
+        assert_eq!(unknown_field("{oops}", &known).as_deref(), Some("oops"));
+        assert_eq!(unknown_field("{name}{oops}", &known).as_deref(), Some("oops"));
+        assert_eq!(unknown_field("x {name} y {bad} z {worse}", &known).as_deref(), Some("bad"));
+        assert_eq!(unknown_field("{name} and {status} and {bad}", &known).as_deref(), Some("bad"));
+        assert_eq!(unknown_field("no braces {open", &known), None);
+    }
+
+    #[test]
+    fn a_row_with_an_unknown_field_is_an_error_that_names_it() {
+        let text = r#"{"items": [{"text": "a"}, {"each": "chats", "row": "{name} {nope}"}]}"#;
+        let err = parse(text).unwrap_err();
+        assert!(err.contains("item 2") && err.contains("{nope}"), "{err}");
+    }
+
+    #[test]
+    fn the_sidebar_files_sit_in_the_sidebars_folder() {
+        assert_eq!(file("board").file_name().unwrap(), "board.json");
+        assert_eq!(file("board").parent().unwrap(), folder());
+        assert_eq!(folder().file_name().unwrap(), "sidebars");
+    }
 }

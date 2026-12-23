@@ -807,4 +807,123 @@ mod tests {
         assert_eq!(last_lines(rows.into_iter(), 2), vec!["two", "three"]);
         assert!(last_lines(["", ""].into_iter(), 3).is_empty());
     }
+
+    // Second mutation pass: the pan, the stacking and the scroll-into-view maths.
+
+    const AREA: (f32, f32) = (1000., 600.);
+
+    fn panned(x: f32, y: f32, w: f32, h: f32, pan: (f32, f32)) -> Canvas {
+        Canvas { rects: vec![(1, at(x, y, w, h))], pan }
+    }
+
+    fn shown(canvas: &Canvas) -> Rect {
+        canvas.placed(&[(1, at(0., 0., 1., 1.))])[0].1
+    }
+
+    #[test]
+    fn the_pan_moves_every_box_in_both_directions() {
+        let canvas = Canvas { rects: two(), pan: (30., -12.) };
+        let placed = canvas.placed(&two());
+        assert_eq!(placed[0].1, at(38., -4., 400., 300.));
+        assert_eq!(placed[1].1, at(446., -4., 400., 300.));
+    }
+
+    #[test]
+    fn a_pane_with_no_box_keeps_the_layout_place_and_a_box_with_no_pane_is_not_drawn() {
+        let canvas = Canvas { rects: vec![(1, at(8., 8., 400., 300.)), (9, at(0., 0., 5., 5.))], pan: (0., 0.) };
+        let base = vec![(1, at(1., 1., 1., 1.)), (2, at(416., 8., 400., 300.))];
+        let placed = canvas.placed(&base);
+        let ids: Vec<u64> = placed.iter().map(|p| p.0).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(placed[0].1, at(8., 8., 400., 300.), "own box wins over the layout");
+        assert_eq!(placed[1].1, at(416., 8., 400., 300.));
+    }
+
+    #[test]
+    fn a_pane_added_while_panned_appears_where_the_layout_put_it() {
+        let mut canvas = Canvas { rects: two(), pan: (50., 20.) };
+        let mut base = two();
+        base.push((3, at(8., 316., 300., 200.)));
+        canvas.sync(&base);
+        assert_eq!(canvas.rect_of(3), Some(at(-42., 296., 300., 200.)));
+        assert_eq!(canvas.placed(&base)[2].1, at(8., 316., 300., 200.));
+    }
+
+    #[test]
+    fn raising_a_box_puts_it_on_top_and_changes_nothing_else() {
+        let mut canvas = Canvas::from_places(vec![
+            (1, at(0., 0., 300., 200.)),
+            (2, at(10., 0., 300., 200.)),
+            (3, at(20., 0., 300., 200.)),
+        ]);
+        let order = |c: &Canvas| c.rects.iter().map(|r| r.0).collect::<Vec<_>>();
+        canvas.raise(1);
+        assert_eq!(order(&canvas), vec![2, 3, 1]);
+        canvas.raise(1);
+        assert_eq!(order(&canvas), vec![2, 3, 1]);
+        canvas.raise(3);
+        assert_eq!(order(&canvas), vec![2, 1, 3]);
+        canvas.raise(99);
+        assert_eq!(order(&canvas), vec![2, 1, 3]);
+    }
+
+    #[test]
+    fn a_box_past_the_right_or_bottom_edge_is_pulled_in_with_a_gap() {
+        let mut right = panned(900., 100., 300., 200., (0., 0.));
+        right.reveal(1, AREA);
+        assert_eq!(right.pan, (-208., 0.));
+        assert_eq!(shown(&right), at(692., 100., 300., 200.));
+
+        let mut bottom = panned(100., 500., 200., 200., (0., 0.));
+        bottom.reveal(1, AREA);
+        assert_eq!(bottom.pan, (0., -108.));
+    }
+
+    #[test]
+    fn a_box_past_the_left_or_top_edge_is_pulled_in_with_a_gap() {
+        let mut left = panned(-50., 100., 200., 100., (0., 0.));
+        left.reveal(1, AREA);
+        assert_eq!(left.pan, (58., 0.));
+
+        let mut top = panned(100., -30., 200., 100., (0., 0.));
+        top.reveal(1, AREA);
+        assert_eq!(top.pan, (0., 38.));
+    }
+
+    #[test]
+    fn the_pan_already_there_counts() {
+        // Panned far left: the box is off the left edge on screen, not in its own place.
+        let mut canvas = panned(100., 100., 300., 200., (-500., 0.));
+        canvas.reveal(1, AREA);
+        assert_eq!(canvas.pan, (-92., 0.));
+
+        // Panned down past the bottom edge.
+        let mut canvas = panned(100., 100., 300., 200., (0., 450.));
+        canvas.reveal(1, AREA);
+        assert_eq!(canvas.pan, (0., 292.));
+    }
+
+    #[test]
+    fn a_box_in_view_does_not_move_the_canvas_and_a_big_one_keeps_its_top_left() {
+        let mut inside = panned(100., 100., 300., 200., (7., 9.));
+        inside.reveal(1, AREA);
+        assert_eq!(inside.pan, (7., 9.));
+        inside.reveal(42, AREA);
+        assert_eq!(inside.pan, (7., 9.));
+
+        let mut big = panned(0., 100., 1500., 900., (0., 0.));
+        big.reveal(1, AREA);
+        assert_eq!(big.pan, (8., -92.));
+        assert_eq!(shown(&big).x, 8.);
+    }
+
+    #[test]
+    fn tidy_resets_the_pan_and_follows_the_given_order() {
+        let mut canvas = Canvas { rects: two(), pan: (30., 30.) };
+        canvas.tidy(&[2, 1], AREA);
+        assert_eq!(canvas.pan, (0., 0.));
+        let ids: Vec<u64> = canvas.rects.iter().map(|r| r.0).collect();
+        assert_eq!(ids, vec![2, 1]);
+        assert!(canvas.rect_of(2).unwrap().x < canvas.rect_of(1).unwrap().x);
+    }
 }

@@ -389,4 +389,32 @@ mod tests {
         assert!(clean_name(&"x".repeat(41)).is_err());
         assert!(read("..\\..\\x").is_err());
     }
+
+    // Second mutation pass: the name rules at their edges.
+
+    #[test]
+    fn a_name_may_be_forty_letters_and_not_forty_one() {
+        assert_eq!(clean_name(&"a".repeat(40)).unwrap().len(), 40);
+        assert!(clean_name(&"a".repeat(41)).is_err());
+        // Letters, not bytes: forty accented letters are fine.
+        assert!(clean_name(&"\u{e9}".repeat(40)).is_ok());
+    }
+
+    #[test]
+    fn only_the_real_windows_device_names_are_refused() {
+        for bad in ["con", "CON", "Prn", "aux", "NUL", "com1", "COM9", "lpt1", "Lpt5", " com3 "] {
+            assert!(clean_name(bad).is_err(), "{bad} should be refused");
+        }
+        for fine in ["com0", "lpt0", "com10", "lpt12", "comma", "console", "com", "lpt", "my con"] {
+            assert!(clean_name(fine).is_ok(), "{fine} should be accepted");
+        }
+    }
+
+    #[test]
+    fn the_layout_files_sit_in_the_layouts_folder() {
+        let one = file("Work");
+        assert_eq!(one.file_name().unwrap(), "Work.json");
+        assert_eq!(one.parent().unwrap(), folder());
+        assert_eq!(folder().file_name().unwrap(), "layouts");
+    }
 }
