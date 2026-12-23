@@ -206,69 +206,72 @@ impl Browser {
         }
     }
 
+    /// `when_ready`, for work that has nothing to say when the page is gone.
+    fn when_ok(&self, work: impl FnOnce(&Ready) + 'static) {
+        self.when_ready(|ready| {
+            if let Ok(ready) = ready {
+                work(ready);
+            }
+        });
+    }
+
+    /// `when_ready` for a request: a gone page answers it with the reason.
+    fn when_page(&self, shared: Shared, work: impl FnOnce(&Ready, Shared) + 'static) {
+        self.when_ready(move |ready| match ready {
+            Ok(ready) => work(ready, shared),
+            Err(why) => answer_once(&shared, Err(why.to_string())),
+        });
+    }
+
     pub fn navigate(&self, url: &str) {
         self.page.borrow_mut().loading = true;
         let url = HSTRING::from(url);
-        self.when_ready(move |ready| {
-            if let Ok(ready) = ready {
-                let _ = unsafe { ready.webview.Navigate(&url) };
-            }
+        self.when_ok(move |ready| {
+            let _ = unsafe { ready.webview.Navigate(&url) };
         });
     }
 
     pub fn back(&self) {
-        self.when_ready(|ready| {
-            if let Ok(ready) = ready {
-                let _ = unsafe { ready.webview.GoBack() };
-            }
+        self.when_ok(|ready| {
+            let _ = unsafe { ready.webview.GoBack() };
         });
     }
 
     pub fn forward(&self) {
-        self.when_ready(|ready| {
-            if let Ok(ready) = ready {
-                let _ = unsafe { ready.webview.GoForward() };
-            }
+        self.when_ok(|ready| {
+            let _ = unsafe { ready.webview.GoForward() };
         });
     }
 
     pub fn reload(&self) {
-        self.when_ready(|ready| {
-            if let Ok(ready) = ready {
-                let _ = unsafe { ready.webview.Reload() };
-            }
+        self.when_ok(|ready| {
+            let _ = unsafe { ready.webview.Reload() };
         });
     }
 
     /// DevTools open in their own window, as in Edge.
     pub fn devtools(&self) {
-        self.when_ready(|ready| {
-            if let Ok(ready) = ready {
-                let _ = unsafe { ready.webview.OpenDevToolsWindow() };
-            }
+        self.when_ok(|ready| {
+            let _ = unsafe { ready.webview.OpenDevToolsWindow() };
         });
     }
 
     /// Reload without the cache (Ctrl+F5).
     pub fn hard_reload(&self) {
-        self.when_ready(|ready| {
-            if let Ok(ready) = ready {
-                cdp(
-                    ready,
-                    "Page.reload",
-                    &json!({ "ignoreCache": true }),
-                    |_| {},
-                );
-            }
+        self.when_ok(|ready| {
+            cdp(
+                ready,
+                "Page.reload",
+                &json!({ "ignoreCache": true }),
+                |_| {},
+            );
         });
     }
 
     /// Zoom the page: "in", "out" or "reset".
     pub fn zoom_by(&self, how: &'static str) {
-        self.when_ready(move |ready| {
-            if let Ok(ready) = ready {
-                let _ = zoom(ready, &json!({ "how": how }));
-            }
+        self.when_ok(move |ready| {
+            let _ = zoom(ready, how);
         });
     }
 
@@ -302,10 +305,8 @@ impl Browser {
     }
 
     fn run_mode(&self, script: &'static str, on: bool) {
-        self.when_ready(move |ready| {
-            if let Ok(ready) = ready {
-                evaluate(ready, format!("({script})({on})"), |_| {});
-            }
+        self.when_ok(move |ready| {
+            evaluate(ready, format!("({script})({on})"), |_| {});
         });
     }
 
@@ -326,11 +327,9 @@ impl Browser {
 
     /// Give the page the keys.
     pub fn focus_page(&self) {
-        self.when_ready(|ready| {
-            if let Ok(ready) = ready {
-                let reason = COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
-                let _ = unsafe { ready.controller.MoveFocus(reason) };
-            }
+        self.when_ok(|ready| {
+            let reason = COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+            let _ = unsafe { ready.controller.MoveFocus(reason) };
         });
     }
 }
@@ -1936,24 +1935,21 @@ impl AiConsole {
                     refused(&shared, "upload which files? `upload SELECTOR FILE...`");
                     return Ok(Value::Null);
                 }
-                browser.when_ready(move |ready| match ready {
-                    Ok(ready) => upload(ready, &call, files, shared),
-                    Err(why) => refused(&shared, why),
+                browser.when_page(shared, move |ready, shared| {
+                    upload(ready, &call, files, shared);
                 });
             }
 
             "zoom" => browser.when_ready(move |ready| {
-                let zoomed = ready
-                    .map_err(str::to_string)
-                    .and_then(|ready| zoom(ready, &call));
+                let how = call["how"].as_str().unwrap_or("reset");
+                let zoomed = ready.map_err(str::to_string).and_then(|ready| zoom(ready, how));
                 answer_once(&shared, zoomed);
             }),
 
             "eval" => {
                 let script = text(params, "script").unwrap_or_default().to_string();
-                browser.when_ready(move |ready| match ready {
-                    Ok(ready) => evaluate(ready, script, move |value| answer_once(&shared, value)),
-                    Err(why) => refused(&shared, why),
+                browser.when_page(shared, move |ready, shared| {
+                    evaluate(ready, script, move |value| answer_once(&shared, value));
                 });
             }
 
@@ -1970,30 +1966,24 @@ impl AiConsole {
                 });
             }
 
-            "press" | "keydown" | "keyup" => browser.when_ready(move |ready| match ready {
-                Ok(ready) => press(ready, &call, shared),
-                Err(why) => refused(&shared, why),
-            }),
+            "press" | "keydown" | "keyup" => {
+                browser.when_page(shared, move |ready, shared| press(ready, &call, shared));
+            }
 
-            "type" => browser.when_ready(move |ready| match ready {
-                Ok(ready) => type_text(ready, call, shared),
-                Err(why) => refused(&shared, why),
-            }),
+            "type" => {
+                browser.when_page(shared, move |ready, shared| type_text(ready, call, shared));
+            }
 
             "screenshot" => {
                 let folder = std::env::temp_dir();
                 let out = text(params, "out").map(std::path::PathBuf::from);
                 let out = out.unwrap_or_else(|| folder.join(format!("aiconsole-{id}.png")));
-                browser.when_ready(move |ready| match ready {
-                    Ok(ready) => screenshot(ready, out, shared),
-                    Err(why) => refused(&shared, why),
-                });
+                browser.when_page(shared, move |ready, shared| screenshot(ready, out, shared));
             }
 
             // The rest are the page helper's own (see AGENT_SCRIPT).
-            _ => browser.when_ready(move |ready| match ready {
-                Ok(ready) => run_agent(ready, &call, move |value| answer_once(&shared, value)),
-                Err(why) => refused(&shared, why),
+            _ => browser.when_page(shared, move |ready, shared| {
+                run_agent(ready, &call, move |value| answer_once(&shared, value));
             }),
         }
         Ok(Value::Null)
@@ -2051,11 +2041,11 @@ fn go(ready: &Ready, name: &str, url: Option<&str>) -> Result<(), String> {
 }
 
 /// `zoom in`, `zoom out` or `zoom reset`: the page's size, as Ctrl and + do in Edge.
-fn zoom(ready: &Ready, call: &Value) -> Result<Value, String> {
+fn zoom(ready: &Ready, how: &str) -> Result<Value, String> {
     let mut factor = 1.0;
     unsafe { ready.controller.ZoomFactor(&mut factor) }.map_err(|err| err.message())?;
 
-    let factor = match call["how"].as_str().unwrap_or("reset") {
+    let factor = match how {
         "in" => (factor * 1.1).min(5.),
         "out" => (factor / 1.1).max(0.25),
         "reset" => 1.,
@@ -2546,11 +2536,10 @@ pub fn render(method: &str, result: &Value) -> String {
         "browser.screenshot" => plain(&result["path"]),
         "browser.upload" => format!("uploaded {}", plain(&result["uploaded"])),
         "browser.import" => format!("imported {}", plain(&result["imported"])),
-        "browser.focus_mode" | "browser.design" => {
+        "browser.react_grab" if result.get("text").is_some() => plain(&result["text"]),
+        "browser.focus_mode" | "browser.design" | "browser.react_grab" => {
             if result["on"] == true { "on" } else { "off" }.to_string()
         }
-        "browser.react_grab" if result.get("text").is_some() => plain(&result["text"]),
-        "browser.react_grab" => if result["on"] == true { "on" } else { "off" }.to_string(),
         _ if result.get("snapshot").is_some() => plain(&result["snapshot"]),
         _ if result.get("title").is_some() => {
             format!("{}  {}", plain(&result["url"]), plain(&result["title"]))
