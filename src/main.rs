@@ -5462,7 +5462,7 @@ impl Render for AiConsole {
         let sidebar_w = if self.sidebar_open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
         let sidebar_w = sidebar_w + self.dock.width();
         let (w, h) = (f32::from(viewport.width) - sidebar_w, f32::from(viewport.height));
-        let h = h - self.top_bar_height();
+        let h = h - self.top_bar_height() - self.update_room();
         self.area = (w, h);
         self.canvas_frame();
 

@@ -30,7 +30,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use gpui::{Context, Div, div, prelude::*};
+use gpui::{Context, Div, div, prelude::*, px};
 use serde_json::Value;
 
 use crate::{AiConsole, config, rgb, settings_file, settings_folder, shell};
@@ -337,6 +337,15 @@ pub fn pill() -> Pill {
     PILL.lock().map(|now| now.clone()).unwrap_or(Pill::None)
 }
 
+/// The height the pill's row takes from the panes below it: 8 above and a pill 28 high. The
+/// row has exactly this height, so the pane area can give it up.
+const PILL_ROOM: f32 = 36.;
+
+/// How much of the window's height the update pill takes, when it shows.
+pub fn room_for(showing: bool) -> f32 {
+    if showing { PILL_ROOM } else { 0. }
+}
+
 /// The words on the pill.
 pub fn pill_words(pill: &Pill) -> Option<String> {
     match pill {
@@ -349,6 +358,11 @@ pub fn pill_words(pill: &Pill) -> Option<String> {
 }
 
 impl AiConsole {
+    /// The height the pill's row takes from the pane area, none while there is no pill.
+    pub fn update_room(&self) -> f32 {
+        room_for(pill_words(&pill()).is_some() || self.update.is_some())
+    }
+
     /// The look of the check at start: ask once, a few seconds after the window opens, and
     /// show the pill when there is something to install.
     pub fn check_for_update(&mut self, cx: &mut Context<Self>) {
@@ -386,6 +400,9 @@ impl AiConsole {
                 div()
                     .px_4()
                     .pt_2()
+                    .h(px(PILL_ROOM))
+                    .flex_none()
+                    .overflow_hidden()
                     .text_color(rgb(crate::RING))
                     .child(words),
             );
@@ -394,7 +411,9 @@ impl AiConsole {
         let mut sign = div()
             .id("update-pill")
             .px_3()
-            .py_1()
+            .h(px(PILL_ROOM - 8.))
+            .flex()
+            .items_center()
             .rounded_full()
             .bg(rgb(0x1f6feb))
             .text_color(rgb(0xffffff))
@@ -410,7 +429,7 @@ impl AiConsole {
                     cx.notify();
                 }));
         }
-        Some(div().px_4().pt_2().flex().child(sign))
+        Some(div().px_4().pt_2().h(px(PILL_ROOM)).flex_none().flex().child(sign))
     }
 
     /// A click on the pill: install an offer, try a failure again, restart after an install.
@@ -744,6 +763,12 @@ mod tests {
         assert!(swap_in(&folder.join("missing.exe"), &exe).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the running one");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_pill_takes_room_from_the_panes_only_while_it_shows() {
+        assert_eq!(room_for(false), 0.);
+        assert_eq!(room_for(true), PILL_ROOM);
     }
 
     #[test]
