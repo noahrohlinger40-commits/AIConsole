@@ -913,20 +913,6 @@ pub fn parse_url(url: &str) -> Result<UrlAction, String> {
     }
 }
 
-/// %-encode a path for a link: letters, digits and - _ . ~ stay, every other byte is %XX.
-fn percent_encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
 /// What a path on the command line means, as the link that says it: a folder opens a terminal
 /// there, a file opens its preview. Explorer's menu entries start the app this way. Only a
 /// full path counts (it has a drive or a slash), so a mistyped command is still an error.
@@ -953,7 +939,7 @@ pub fn path_url(word: &str) -> Option<String> {
     } else {
         word
     };
-    let encoded = percent_encode(whole);
+    let encoded = crate::browser::encode(whole, |_| false);
     Some(match path.is_dir() {
         true => format!("aiconsole://terminal?folder={encoded}"),
         false => format!("aiconsole://preview?file={encoded}"),

@@ -915,7 +915,7 @@ pub fn address_for(typed: &str) -> Option<String> {
 }
 
 /// Percent-encode everything but letters, digits, `-._~` and what `keep` allows.
-fn encode(text: &str, keep: impl Fn(u8) -> bool) -> String {
+pub(crate) fn encode(text: &str, keep: impl Fn(u8) -> bool) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
         let plain = byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) || keep(byte);

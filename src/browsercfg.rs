@@ -207,15 +207,12 @@ fn proxy_is_fine(proxy: &str) -> bool {
 
 /// Percent-encode words for an address, a space as a plus.
 fn encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.trim().bytes() {
-        match byte {
-            b' ' => out.push('+'),
-            b if b.is_ascii_alphanumeric() || b"-._~".contains(&b) => out.push(b as char),
-            b => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    let words: Vec<String> = text
+        .trim()
+        .split(' ')
+        .map(|word| crate::browser::encode(word, |_| false))
+        .collect();
+    words.join("+")
 }
 
 // 20b.1 Which addresses a rule means
