@@ -62,7 +62,7 @@ const fn def(
 
 use Kind::{Bool, Choice, Color, Num, Text};
 
-pub const DEFS: &[Def] = &[
+pub static DEFS: &[Def] = &[
     def("Appearance", "appearance", "mode", "Light or dark (system follows Windows)", Choice(&["system", "light", "dark"], "dark")),
     def("Appearance", "appearance", "accent", "Accent color", Color("#388bfd")),
     def("Appearance", "appearance", "fontScale", "Terminal font magnification", Num { min: 0.5, max: 3., step: 0.1, default: 1. }),
@@ -130,6 +130,11 @@ fn groups() -> Vec<&'static str> {
         }
     }
     found
+}
+
+/// Where a row's setting sits in the table.
+fn place_of(def: &Def) -> usize {
+    DEFS.iter().position(|d| std::ptr::eq(d, def)).unwrap_or(0)
 }
 
 fn rows_of(group: usize) -> Vec<&'static Def> {
@@ -424,7 +429,7 @@ impl AiConsole {
         let Some(&def) = rows_of(group).get(row) else {
             return;
         };
-        let at = DEFS.iter().position(|d| std::ptr::eq(d, def)).unwrap_or(0);
+        let at = place_of(def);
         let now = value_of(def, &self.read_file());
 
         if let Kind::Text(_) = def.kind {
@@ -446,7 +451,7 @@ impl AiConsole {
         if let Kind::Text(_) = def.kind {
             return;
         }
-        let at = DEFS.iter().position(|d| std::ptr::eq(d, def)).unwrap_or(0);
+        let at = place_of(def);
         let now = value_of(def, &self.read_file());
         self.change(at, step_value(def, &now, dir, false));
     }
@@ -467,7 +472,7 @@ impl AiConsole {
                     let value = json!(typed.trim());
                     win.editing = None;
                     if let Some(&def) = rows_of(group).get(row) {
-                        let at = DEFS.iter().position(|d| std::ptr::eq(d, def)).unwrap_or(0);
+                        let at = place_of(def);
                         self.change(at, value);
                     }
                 }
@@ -1064,6 +1069,16 @@ mod tests {
 
     fn def_named(section: &str, key: &str) -> &'static Def {
         DEFS.iter().find(|d| d.section == section && d.key == key).unwrap()
+    }
+
+    #[test]
+    fn every_row_is_found_at_its_own_place_in_the_table() {
+        for group in 0..groups().len() {
+            for def in rows_of(group) {
+                let found = &DEFS[place_of(def)];
+                assert_eq!((found.section, found.key), (def.section, def.key));
+            }
+        }
     }
 
     #[test]
