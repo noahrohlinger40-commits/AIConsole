@@ -391,13 +391,6 @@ pub static DEFS: &[Def] = &[
         Choice(&["enter", "ctrl-enter"], "enter"),
     ),
     def(
-        "Terminal",
-        "textBox",
-        "openWithPane",
-        "TextBox: open with every new pane",
-        Bool(false),
-    ),
-    def(
         "Notifications",
         "notifications",
         "sound",
@@ -1701,19 +1694,19 @@ mod tests {
             "ports",
             "appearance",
         ];
-        let my_app = [
-            "baseKeymap",
-            "warnBeforeClosingWorkspace",
-            "warnBeforeClosingWindow",
-        ];
+        let my_app = ["warnBeforeClosingWorkspace", "warnBeforeClosingWindow"];
 
         for def in DEFS {
             let all = json!({ def.section: { def.key: stepped(def) } });
             let text = all.to_string();
             let (section, key) = (def.section, def.key);
 
-            let changed = if mine.contains(&section) || (section == "app" && my_app.contains(&key))
-            {
+            let changed = if (section, key) == ("appearance", "accent") {
+                // The theme reads the accent from the file's own text.
+                crate::settings::Loaded::from_text(&text).theme != crate::settings::Theme::default()
+            } else if (section, key) == ("app", "baseKeymap") {
+                crate::settings::Loaded::from_text(&text).keys != crate::settings::Keymap::default()
+            } else if mine.contains(&section) || (section == "app" && my_app.contains(&key)) {
                 comforts::Comforts::parse(&all, &mut Vec::new()) != comforts::Comforts::default()
             } else if section == "panes" {
                 crate::panes::parse(&all, &mut Vec::new()) != crate::panes::PaneSettings::DEFAULT

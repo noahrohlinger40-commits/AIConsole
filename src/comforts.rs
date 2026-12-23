@@ -7,7 +7,7 @@
 //   "paste":      {"oneLine": false, "confirmUnsafe": true}
 //   "copy":       {"reflow": false}
 //   "input":      {"predictiveEcho": "off" | "ssh" | "always", "passwordIndicator": true}
-//   "textBox":    {"maxLines": 6, "submit": "enter" | "ctrl-enter", "openWithPane": false}
+//   "textBox":    {"maxLines": 6, "submit": "enter" | "ctrl-enter"}
 //   "ports":      {"base": 9100, "range": 10}   (base 0 turns it off)
 //   "appearance": {"mode": "system" | "light" | "dark", "accent": "#388bfd",
 //                  "fontScale": 1.0, "windowTitle": "{workspace} - {app}",
@@ -49,17 +49,14 @@ pub struct Comforts {
     pub box_max_lines: usize,
     /// Enter sends the TextBox (Shift+Enter breaks the line). Off: Ctrl+Enter sends.
     pub box_enter_sends: bool,
-    pub box_with_pane: bool,
     pub port_base: u16,
     pub port_range: u16,
     /// "system" follows Windows; "" leaves the theme section alone.
     pub mode: String,
-    pub accent: Option<u32>,
     pub font_scale: f32,
     pub window_title: String,
     pub image: Option<PathBuf>,
     pub image_opacity: f32,
-    pub base_keymap: String,
     pub warn_workspace: bool,
     pub warn_window: bool,
 }
@@ -79,16 +76,13 @@ impl Default for Comforts {
             password_sign: true,
             box_max_lines: 6,
             box_enter_sends: true,
-            box_with_pane: false,
             port_base: 9100,
             port_range: 10,
             mode: String::new(),
-            accent: None,
             font_scale: 1.,
             window_title: "AIConsole".into(),
             image: None,
             image_opacity: 0.25,
-            base_keymap: "default".into(),
             warn_workspace: false,
             warn_window: false,
         }
@@ -177,7 +171,6 @@ impl Comforts {
                     .map(|at| now.box_enter_sends = at == 0)
                     .is_some(),
             ),
-            "openWithPane" => Some(flag(value, &mut now.box_with_pane)),
             _ => None,
         });
         read_section(all, "ports", problems, |key, value| match key {
@@ -209,7 +202,8 @@ impl Comforts {
                     })
                     .is_some(),
             ),
-            "accent" => Some(hex(value).map(|c| now.accent = Some(c)).is_some()),
+            // Only checked here: settings.rs reads the accent and the base keymap from the file itself.
+            "accent" => Some(hex(value).is_some()),
             "fontScale" => Some(
                 value
                     .as_f64()
@@ -239,13 +233,7 @@ impl Comforts {
             _ => None,
         });
         read_section(all, "app", problems, |key, value| match key {
-            "baseKeymap" => Some(
-                choice(value, &["default", "tmux", "vscode"])
-                    .map(|at| {
-                        now.base_keymap = ["default", "tmux", "vscode"][at].to_string();
-                    })
-                    .is_some(),
-            ),
+            "baseKeymap" => Some(choice(value, &["default", "tmux", "vscode"]).is_some()),
             "warnBeforeClosingWorkspace" => Some(flag(value, &mut now.warn_workspace)),
             "warnBeforeClosingWindow" => Some(flag(value, &mut now.warn_window)),
             // The rest of "app" belongs to other parts of the app (see 11b and 21).
@@ -865,7 +853,7 @@ mod tests {
             "paste": {"oneLine": true, "confirmUnsafe": false},
             "copy": {"reflow": true},
             "input": {"predictiveEcho": "always", "passwordIndicator": false},
-            "textBox": {"maxLines": 3, "submit": "ctrl-enter", "openWithPane": true},
+            "textBox": {"maxLines": 3, "submit": "ctrl-enter"},
             "ports": {"base": 5000, "range": 20},
             "appearance": {"mode": "system", "accent": "#ff8800",
                 "fontScale": 1.25, "windowTitle": "{workspace}", "backgroundImage": "C:\\a.png",
@@ -877,18 +865,11 @@ mod tests {
         assert_eq!(set.shell, "cmd");
         assert!(!set.integration && set.paste_one_line && !set.confirm_unsafe && set.reflow_copy);
         assert_eq!(set.echo, Echo::Always);
-        assert_eq!(
-            (set.box_max_lines, set.box_enter_sends, set.box_with_pane),
-            (3, false, true)
-        );
+        assert_eq!((set.box_max_lines, set.box_enter_sends), (3, false));
         assert_eq!((set.port_base, set.port_range), (5000, 20));
-        assert_eq!(
-            (set.mode.as_str(), set.accent),
-            ("system", Some(0xff8800))
-        );
+        assert_eq!(set.mode, "system");
         assert_eq!(set.font_scale, 1.25);
         assert_eq!(set.image, Some(PathBuf::from("C:\\a.png")));
-        assert_eq!(set.base_keymap, "tmux");
         assert!(set.warn_workspace && set.warn_window);
 
         let (set, problems) = read(json!({
