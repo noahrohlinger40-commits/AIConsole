@@ -1126,7 +1126,7 @@ pub fn build_call(
         }
         "list-panes" => ("pane.list", json!({ "workspace": flag("workspace"), "chat": own() })),
         "new" => {
-            let folder = flag("folder").unwrap_or_else(|| json!(folder));
+            let folder = folder_flag(flag("folder"), folder)?.unwrap_or_else(|| folder.to_string());
             let model = flag("model");
             let params = json!({ "folder": folder, "model": model, "command": flag("command") });
             ("chat.new", params)
@@ -1148,8 +1148,22 @@ pub fn build_call(
         }
         "send" => ("chat.send_text", json!({ "chat": target()?, "text": said })),
         "paste" => ("chat.paste", json!({ "chat": target()?, "text": said })),
-        "send-key" => ("chat.send_key", json!({ "chat": target()?, "key": said })),
+        "send-key" => {
+            let sendable = Keystroke::parse(&said).is_ok_and(|key| crate::key_is_known(&key.key));
+            if !said.is_empty() && !sendable {
+                return Err(format!(
+                    "{said} is not a key that can be sent (try enter, ctrl-c, up, f5)"
+                ));
+            }
+            ("chat.send_key", json!({ "chat": target()?, "key": said }))
+        }
         "read-screen" => {
+            let not_a_number =
+                |n: &Value| n.as_str().is_none_or(|n| n.trim().parse::<u64>().is_err());
+            if flag("lines").as_ref().is_some_and(not_a_number) {
+                return Err("--lines takes a number".into());
+            }
+
             let params = json!({
                 "chat": target()?, "scrollback": flag("scrollback"), "lines": flag("lines"),
             });
@@ -1208,7 +1222,10 @@ pub fn build_call(
 
         "list-workspaces" => ("workspace.list", json!({})),
         "current-workspace" => ("workspace.current", json!({})),
-        "new-workspace" => ("workspace.new", json!({ "folder": flag("folder") })),
+        "new-workspace" => {
+            let folder = folder_flag(flag("folder"), folder)?;
+            ("workspace.new", json!({ "folder": folder }))
+        }
         "break-pane" => ("pane.break", json!({ "pane": flag("pane").or_else(own) })),
         "join-pane" => {
             let params = json!({ "pane": flag("pane").or_else(own), "workspace": workspace()? });
@@ -1291,7 +1308,47 @@ pub fn build_call(
         }
         other => return Err(format!("unknown command: {other}")),
     };
+
+    // A call whose one required word was left off fails here, not with a quiet "ok".
+    let missing = REQUIRED.iter().find(|(want, name)| {
+        *want == method && params[*name].as_str().is_some_and(str::is_empty)
+    });
+    if let Some((_, name)) = missing {
+        return Err(needs(command, name));
+    }
     Ok((method, compact(params), want_json))
+}
+
+/// The methods that do nothing without this param, which the command line fills in as an
+/// empty string when its word is left off.
+const REQUIRED: [(&str, &str); 6] = [
+    ("chat.send_text", "text"),
+    ("chat.paste", "text"),
+    ("chat.send_key", "key"),
+    ("status.set", "text"),
+    ("notify", "title"),
+    ("sidebar.log", "message"),
+];
+
+/// The usage error for a command that was given too little.
+fn needs(command: &str, what: &str) -> String {
+    let found = every_command().find(|(name, ..)| *name == command);
+    let usage = found.map_or("", |(_, usage, _)| usage);
+    format!("{command} needs {what}: aiconsole {command} {usage}")
+}
+
+/// The folder a --folder names, as a full path. One that does not exist is an error: the app
+/// would start the pane in the home folder and say nothing.
+fn folder_flag(typed: Option<Value>, from: &str) -> Result<Option<String>, String> {
+    let Some(typed) = typed else {
+        return Ok(None);
+    };
+    let typed = typed.as_str().unwrap_or_default();
+    let path = from_folder(from, typed);
+    match std::path::Path::new(&path).is_dir() {
+        true => Ok(Some(path)),
+        false => Err(format!("no folder {typed}")),
+    }
 }
 
 /// A result as plain text for the person at the console.
@@ -2663,6 +2720,36 @@ mod tests {
     }
 
     #[test]
+    fn a_call_with_a_word_missing_or_wrong_is_a_usage_error() {
+        let line = |text: &str| -> Vec<String> { text.split(' ').map(String::from).collect() };
+        let build = |text: &str| build_call(&line(text), Some("1"), r"C:\here");
+
+        for bare in ["send", "send-key", "set-status", "paste", "log"] {
+            let said = build(bare).unwrap_err();
+            assert!(said.starts_with(&format!("{bare} needs ")), "{bare}: {said}");
+        }
+        assert!(build("notify --body B").unwrap_err().starts_with("notify needs title"));
+        assert!(build("notify --title T").is_ok());
+
+        for bad in ["notakey", "ctrl+"] {
+            let said = build(&format!("send-key {bad}")).unwrap_err();
+            assert!(said.contains("not a key"), "{bad}: {said}");
+        }
+        for good in ["enter", "ctrl-c", "up", "f5", "a", "shift-tab"] {
+            assert!(build(&format!("send-key {good}")).is_ok(), "{good}");
+        }
+
+        assert_eq!(build("read-screen --lines abc").unwrap_err(), "--lines takes a number");
+        assert!(build("read-screen --lines 20").is_ok());
+
+        let nowhere = std::env::temp_dir().join("aic-no-such-folder");
+        let said = build(&format!("new --folder {}", nowhere.display())).unwrap_err();
+        assert!(said.starts_with("no folder "), "{said}");
+        let there = std::env::temp_dir();
+        assert!(build(&format!("new --folder {}", there.display())).is_ok());
+    }
+
+    #[test]
     fn tab_commands_become_requests() {
         let line = |text: &str| -> Vec<String> { text.split(' ').map(String::from).collect() };
         let build = |text: &str, chat: Option<&str>| build_call(&line(text), chat, r"C:\here");
@@ -3134,6 +3221,7 @@ mod tests {
                 "workspace-group" => "list",
                 "agent" => "sleep 1",
                 "jump-to-prompt" => "up",
+                "send-key" => "left",
                 _ => "left 1",
             };
             let text = format!("{name} {words}");

@@ -1309,6 +1309,12 @@ fn check_theme(text: &str) -> Result<(), String> {
         .ok_or_else(|| "not a theme file: it sets no colors".into())
 }
 
+/// The sections of aiconsole.json that code outside the settings window reads.
+pub const READ_SECTIONS: [&str; 12] = [
+    "notifications", "app", "terminal", "keys", "commands", "theme", "ui", "browser", "sidebar",
+    "ssh", "agents", "session",
+];
+
 /// The problems in the settings, one line each: the settings file, the Ghostty config, the
 /// keys, commands and theme, and sections nothing reads.
 pub fn doctor(settings: &str, ghostty: &str, themes: Option<&Path>) -> Vec<String> {
@@ -1320,22 +1326,8 @@ pub fn doctor(settings: &str, ghostty: &str, themes: Option<&Path>) -> Vec<Strin
     match crate::config::read_json(settings) {
         Err(err) => problems.push(format!("aiconsole.json: {err}")),
         Ok(all) => {
-            let known = [
-                "notifications",
-                "app",
-                "terminal",
-                "keys",
-                "commands",
-                "theme",
-                "ui",
-                "browser",
-                "sidebar",
-                "ssh",
-                "agents",
-                "session",
-            ];
             for key in all.as_object().into_iter().flat_map(Map::keys) {
-                if !known.contains(&key.as_str()) {
+                if !READ_SECTIONS.contains(&key.as_str()) {
                     problems.push(format!("aiconsole.json: nothing reads \"{key}\""));
                 }
             }
@@ -1622,6 +1614,9 @@ fn settings_command(
         ("config", "set") => {
             let key = words.get(1).copied().ok_or("which key? give SECTION.KEY")?;
             let (section, name) = split_key(key)?;
+            if let Some(problem) = crate::settings_ui::key_problem(section, name) {
+                return Err(problem);
+            }
             let value = typed_value(&words.get(2..).unwrap_or_default().join(" "));
             crate::settings::save(&settings_path, section, name, value.clone())
                 .map_err(|err| err.to_string())?;

@@ -1254,6 +1254,11 @@ fn ghostty_key(name: &str) -> Key {
     }
 }
 
+/// Whether a key name (as gpui spells it) is one a terminal can be sent.
+fn key_is_known(name: &str) -> bool {
+    single_char(name).is_some() || !matches!(ghostty_key(name), Key::Unidentified)
+}
+
 fn single_char(text: &str) -> Option<char> {
     let mut chars = text.chars();
     let first = chars.next()?;
