@@ -42,6 +42,11 @@ const RING_CAP: usize = 4 << 20;
 /// How long the host stays up with nothing to do.
 const IDLE: Duration = Duration::from_secs(20);
 
+/// After a program ends, the reader gets this long without output (and at most `EXIT_GRACE`)
+/// to take what is left before windows hear that it ended.
+const EXIT_QUIET: Duration = Duration::from_millis(100);
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
 /// An ended session nobody came back for is dropped after this long.
 const DEAD_KEPT: Duration = Duration::from_secs(600);
 
@@ -228,6 +233,8 @@ struct State {
     /// Some once the program ended: its exit code if Windows gave one.
     exit: Option<Option<u32>>,
     ended: Option<Instant>,
+    /// When the reader last took output, so the exit can wait until the last of it is in.
+    last_out: Instant,
 }
 
 struct Session {
@@ -236,7 +243,9 @@ struct Session {
     pid: u32,
     state: Mutex<State>,
     writer: Mutex<Box<dyn Write + Send>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    /// None once the program ended: letting go of it is what ends the reader thread, since
+    /// the pseudo console gives no end of file while it is open.
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
 }
 
@@ -341,9 +350,10 @@ impl Host {
                 subs: Vec::new(),
                 exit: None,
                 ended: None,
+                last_out: Instant::now(),
             }),
             writer: Mutex::new(writer),
-            master: Mutex::new(pair.master),
+            master: Mutex::new(Some(pair.master)),
             killer: Mutex::new(killer),
         });
 
@@ -357,6 +367,7 @@ impl Host {
                 let Ok(mut state) = from.state.lock() else {
                     break;
                 };
+                state.last_out = Instant::now();
                 state.ring.extend_from_slice(&buf[..n]);
                 trim_ring(&mut state.ring, RING_CAP);
                 state
@@ -367,12 +378,27 @@ impl Host {
         let from = Arc::clone(&session);
         std::thread::spawn(move || {
             let code = program.wait().ok().map(|status| status.exit_code());
+
+            // The program's last words may still be on their way to the reader: wait until
+            // none has come for a moment, so no window is told "ended" before it has them.
+            let ended = Instant::now();
+            loop {
+                let last = from.state.lock().map_or(ended, |state| state.last_out.max(ended));
+                if last.elapsed() >= EXIT_QUIET || ended.elapsed() >= EXIT_GRACE {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+
             if let Ok(mut state) = from.state.lock() {
                 state.exit = Some(code);
                 state.ended = Some(Instant::now());
                 for sub in state.subs.drain(..) {
                     let _ = sub.send(Msg::Exit(code));
                 }
+            }
+            if let Ok(mut master) = from.master.lock() {
+                master.take();
             }
         });
 
@@ -558,7 +584,9 @@ fn attach_session(
 }
 
 fn resize(session: &Session, rows: u16, cols: u16) {
-    if let Ok(master) = session.master.lock() {
+    if let Ok(master) = session.master.lock()
+        && let Some(master) = master.as_ref()
+    {
         let _ = master.resize(PtySize {
             rows: rows.max(2),
             cols: cols.max(2),
@@ -1130,6 +1158,63 @@ mod tests {
 
         host.remove(id);
         assert!(host.list().is_empty());
+    }
+
+    /// Everything a live window is shown of a session until it hears the program ended.
+    fn shown_until_exit(info: &Info, words: &[&str]) -> (String, u64) {
+        let mut link = Link::tcp(info).unwrap();
+        let made = link
+            .request(json!({
+                "op": "spawn", "key": "w1:Quick", "folder": std::env::temp_dir().display().to_string(),
+                "words": words, "env": [],
+            }))
+            .unwrap();
+        let id = made["id"].as_u64().unwrap();
+        let (mut reader, mut writer, _) = attach_pieces(link, id, 30, 100).unwrap();
+
+        let mut seen = String::new();
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until {
+            match read_frame(&mut reader) {
+                Ok((OUT, bytes)) => {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    if text.contains("\x1b[6n") {
+                        write_frame(&mut writer, DATA, b"\x1b[1;1R").unwrap();
+                    }
+                    seen.push_str(&text);
+                }
+                Ok((EXIT, _)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        (seen, id)
+    }
+
+    #[test]
+    fn a_program_that_prints_and_exits_at_once_is_shown_before_it_is_ended() {
+        let (host, info) = loopback_host();
+        let mut missed = 0;
+        for _ in 0..10 {
+            let (seen, id) = shown_until_exit(&info, &["cmd", "/d", "/c", "echo QUICKWORD"]);
+            missed += usize::from(!seen.contains("QUICKWORD"));
+            host.remove(id);
+        }
+        assert_eq!(missed, 0, "runs that saw Exit before the output");
+    }
+
+    #[test]
+    fn an_ended_session_lets_go_of_its_reader_thread() {
+        let (host, info) = loopback_host();
+        let (_, id) = shown_until_exit(&info, &["cmd", "/d", "/c", "echo done"]);
+
+        // Once the host forgets it, nothing may still hold the session.
+        let session = Arc::downgrade(&host.find(id).unwrap());
+        host.remove(id);
+        let until = Instant::now() + Duration::from_secs(10);
+        while session.upgrade().is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(session.upgrade().is_none(), "the reader thread still holds the session");
     }
 
     #[test]
