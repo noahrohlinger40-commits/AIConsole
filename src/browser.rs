@@ -546,7 +546,9 @@ fn page_key(
         page_key_for(&keystroke),
         Some(PageKey::Address | PageKey::Back | PageKey::Forward)
     );
-    if super::shortcut(&keystroke).is_some() || pane_key {
+    let apps = super::shortcut(&keystroke).is_some()
+        || super::termui::page_key_is_the_apps(&keystroke);
+    if apps || pane_key {
         unsafe { args.SetHandled(true)? };
         let _ = news.try_send(News::Key(keystroke));
     }

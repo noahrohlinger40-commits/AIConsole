@@ -40,6 +40,7 @@
 //   21. Other agents and the tmux shim (agents.rs)
 //   22. The window shell: tray, windows, links, updates (shell.rs)
 //   23. Default terminal: consoles handed over by Windows (defterm.rs)
+//   24. Agent sleep (sleep.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -56,6 +57,7 @@ mod palette;
 mod session;
 mod settings;
 mod shell;
+mod sleep;
 mod ssh;
 mod termextras;
 mod termui;
@@ -135,6 +137,8 @@ enum Status {
     Error,
     /// The program closed.
     Ended,
+    /// The agent was stopped to save memory; a key starts it again (see 24).
+    Asleep,
 }
 
 impl Status {
@@ -147,6 +151,7 @@ impl Status {
             Status::Idle => "Idle",
             Status::Error => "Error",
             Status::Ended => "Ended",
+            Status::Asleep => "Asleep",
         }
     }
 
@@ -159,6 +164,7 @@ impl Status {
             Status::Idle => 0x6e7681,
             Status::Error => 0xf85149,
             Status::Ended => 0x484f58,
+            Status::Asleep => 0x58a6ff,
         }
     }
 
@@ -172,6 +178,7 @@ impl Status {
         let answers = key == "enter" || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit());
         match (self, key) {
             (Status::Ended, _) => Status::Ended,
+            (Status::Asleep, _) => Status::Asleep,
             (Status::Working | Status::NeedsYou, "escape" | "ctrl-c") => Status::Ready,
             (Status::NeedsYou, _) if answers => Status::Working,
             (_, "enter") if codex => Status::Working,
@@ -1168,6 +1175,9 @@ enum Shortcut {
     Browser(browser::PageKey),
     /// Mark the pane with the keys unread, or read (cmux's toggle unread).
     ToggleUnread,
+    /// Every pane's notices seen; and the panel emptied (cmux's unbound pair).
+    MarkAllRead,
+    ClearNotifications,
     /// Back to the chat where he last sent an agent a message.
     LastPrompt,
     /// Show the shell prompt above (true) or below the top line (OSC 133 marks).
@@ -1246,6 +1256,8 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::JumpToUnread, "Jump to latest unread", "ctrl-shift-u"),
     (Shortcut::Notifications, "Notifications panel", "ctrl-shift-i"),
     (Shortcut::ToggleUnread, "Toggle unread", "ctrl-alt-shift-u"),
+    (Shortcut::MarkAllRead, "Mark all notifications read", ""),
+    (Shortcut::ClearNotifications, "Clear all notifications", ""),
     (Shortcut::LastPrompt, "Back to the last prompt sent", "ctrl-shift-j"),
     (Shortcut::Prompt(true), "Jump to the prompt above", "ctrl-shift-up"),
     (Shortcut::Prompt(false), "Jump to the prompt below", "ctrl-shift-down"),
@@ -1468,6 +1480,11 @@ struct LiveChat {
     /// read for the saved session at that count (see 19.4).
     output_count: u64,
     scrollback: std::cell::RefCell<session::ScrollbackCache>,
+    /// The last output or key, and whether the agent was stopped for sleep (see 24).
+    touched: Instant,
+    asleep: bool,
+    /// Counts the programs this pane has run, so a finished one's task stops (see 24).
+    generation: u32,
 }
 
 impl LiveChat {
@@ -1530,6 +1547,9 @@ impl LiveChat {
             ssh: ssh::Link::default(),
             output_count: 0,
             scrollback: Default::default(),
+            touched: Instant::now(),
+            asleep: false,
+            generation: 0,
         }
     }
 
@@ -1537,6 +1557,7 @@ impl LiveChat {
     /// Returns the notices the program printed (see 11a).
     fn feed(&mut self, bytes: &[u8]) -> Vec<Notice> {
         self.output_count += 1;
+        self.touched = Instant::now();
         let notices = self.osc.scan(bytes);
         self.terminal.vt_write(bytes);
         self.take_marks();
@@ -3121,6 +3142,8 @@ struct AiConsole {
     port: Option<u16>,
     /// This run's secret: a command (see 14) is refused without it.
     token: String,
+    /// A second secret for remote hosts' helpers: it opens notices and hook news only.
+    relay_token: String,
     /// A toast rings this with its chat's id when it is clicked.
     clicked: Sender<u64>,
     /// Every notification, newest last, for the panel (see 11a).
@@ -3153,7 +3176,8 @@ impl AiConsole {
     fn new(number: u32, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (clicked, clicks) = async_channel::unbounded();
         let token = cli::new_token();
-        let hooks = listen_for_hooks(&token);
+        let relay_token = cli::new_token();
+        let hooks = listen_with_relay(&token, &relay_token);
         let (alerts, deliveries) = Alerts::new(window);
 
         let mut console = Self {
@@ -3178,6 +3202,7 @@ impl AiConsole {
             connections: [Connection::Checking; 2],
             port: hooks.as_ref().map(|(port, ..)| *port),
             token,
+            relay_token,
             clicked,
             notes: Vec::new(),
             notes_open: false,
@@ -3262,6 +3287,7 @@ impl AiConsole {
         console.watch_details(cx);
         console.watch_prs(cx);
         console.watch_config(cx);
+        console.watch_sleep(cx);
         console.watch_session(window, cx);
         console.check_tools(true, cx);
         if shell::note_opened(number) {
@@ -3273,6 +3299,12 @@ impl AiConsole {
     /// A hook said what a chat is doing: update its row. A chat that needs him, is done or
     /// hit an error also sends a notification (see deliver in 11b).
     fn hook_news(&mut self, chat: u64, json: &str) {
+        // A notice a remote host's helper sent is shown as it is, and changes no status.
+        if let Some((title, body)) = ssh::notice_in(json) {
+            self.notify_chat(chat, title, body);
+            return;
+        }
+
         // Keep the agent's session id, so a restart can continue it (see 19). Any hook news
         // carries it, even news that changes nothing on the row. A session that ended (he
         // quit the agent, or /clear started a new one) isn't continued.
@@ -3501,7 +3533,7 @@ impl AiConsole {
         let target = self.focused.filter(|id| workspace.panes().contains(id));
 
         let (words, shell, name) = match &workspace.remote {
-            Some(remote) => (remote.ssh_words(), "ssh", remote.target.clone()),
+            Some(remote) => (self.ssh_command(remote, self.next_id), "ssh", remote.target.clone()),
             None => {
                 let (words, shell) = shell_command();
                 (words, shell, folder_name(&folder))
@@ -3660,6 +3692,8 @@ impl AiConsole {
                 | Shortcut::ZoomReset
                 | Shortcut::Palette
                 | Shortcut::ToggleUnread
+                | Shortcut::MarkAllRead
+                | Shortcut::ClearNotifications
                 | Shortcut::LastPrompt
                 | Shortcut::Prompt(_)
         );
@@ -3726,6 +3760,14 @@ impl AiConsole {
                 if let Some(pane) = self.focused {
                     self.toggle_unread(pane);
                 }
+            }
+            Shortcut::MarkAllRead => {
+                let unread: Vec<u64> = self.chats.iter().filter(|c| c.unread > 0).map(|c| c.id).collect();
+                unread.into_iter().for_each(|id| self.mark_read(id));
+            }
+            Shortcut::ClearNotifications => {
+                self.notes.clear();
+                self.chats.iter_mut().for_each(|chat| chat.unread = 0);
             }
             Shortcut::LastPrompt => self.jump_to_last_prompt(),
             Shortcut::Prompt(up) => self.jump_to_prompt(up),
@@ -3874,6 +3916,7 @@ impl AiConsole {
             // The names cmux gives its panes, so scripts written for cmux find them.
             ("CMUX_SURFACE_ID", id.to_string()),
             ("CMUX_WORKSPACE_ID", workspace.to_string()),
+            ("TERM_PROGRAM", "aiconsole".to_string()),
         ];
         if let Some(port) = self.port {
             env.push(("AICONSOLE_PORT", port.to_string()));
@@ -3885,6 +3928,7 @@ impl AiConsole {
     /// Way 2, the doorbell: a task that sleeps until the chat's threads ring, so the window
     /// never waits on Claude and never freezes. A reconnect starts a new one.
     fn watch_chat(&mut self, id: u64, output: Receiver<Ring>, cx: &mut Context<Self>) {
+        let generation = self.chats.iter().find(|chat| chat.id == id).map_or(0, |chat| chat.generation);
         cx.spawn(async move |this, cx| {
             while let Ok(first) = output.recv().await {
                 // Take everything else that piled up, then draw once.
@@ -3906,6 +3950,12 @@ impl AiConsole {
                     let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) else {
                         return false;
                     };
+                    // A program started in this pane since (a wake) has its own task, and an
+                    // agent put to sleep ended on purpose.
+                    if chat.generation != generation {
+                        return false;
+                    }
+                    let ended = ended.filter(|_| !chat.asleep);
                     let notices = chat.feed(&bytes);
                     // A program that ended leaves only its finished reports (see 11c).
                     if ended.is_some() {
@@ -4011,6 +4061,11 @@ impl AiConsole {
             return;
         }
 
+        // A key for a sleeping agent wakes it (see 24).
+        if self.wake_on_key(cx) {
+            return;
+        }
+
         // A browser pane takes its own keys (see 20).
         if self.browser_key(keystroke, cx) {
             return;
@@ -4024,6 +4079,8 @@ impl AiConsole {
         let Some(chat) = self.chats.iter_mut().find(|chat| Some(chat.id) == focused) else {
             return;
         };
+
+        chat.touched = Instant::now();
 
         // Copy mode takes every key while it is on.
         if let Some(copied) = chat.copy_key(keystroke) {
@@ -4517,6 +4574,7 @@ impl AiConsole {
             .children(dim.then(|| div().absolute().top_0().left_0().size_full().bg(DIM)))
             .children(self.find_bar(chat, cx))
             .children(termextras::copy_bar(chat))
+            .children(sleep::badge(chat))
             .children(self.close_prompt(id, cx))
             .children(cx.has_active_drag().then(|| self.drop_zones(id, cx)))
             // Files dropped on an SSH pane are copied to its host. On any other pane their
@@ -5326,18 +5384,26 @@ type Listening = (u16, Receiver<(u64, String)>, Receiver<cli::Call>);
 /// Listen for hooks on a free port on this PC only. Each hook connects once and sends
 /// its chat's id on the first line, then the news. A connection whose first line is JSON
 /// is instead a command channel (see 14), served on its own thread.
+#[cfg(test)]
 fn listen_for_hooks(token: &str) -> Option<Listening> {
+    listen_with_relay(token, "")
+}
+
+/// `listen_for_hooks`, and a second token for a remote host's helper (see ssh.rs 4). It opens
+/// only hook news and notices, never the commands, so a host never holds the full token.
+fn listen_with_relay(token: &str, relay: &str) -> Option<Listening> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let port = listener.local_addr().ok()?.port();
     let (doorbell, news) = async_channel::unbounded();
     let (commands, calls) = async_channel::unbounded();
-    let token = token.to_string();
+    let (token, relay) = (token.to_string(), relay.to_string());
 
     std::thread::spawn(move || {
         for connection in listener.incoming().flatten() {
             // Each connection gets its own thread, so one that never finishes sending
             // can't stop the ones after it.
-            let (doorbell, commands, token) = (doorbell.clone(), commands.clone(), token.clone());
+            let (doorbell, commands) = (doorbell.clone(), commands.clone());
+            let (token, relay) = (token.clone(), relay.clone());
             std::thread::spawn(move || {
                 let mut reader = std::io::BufReader::new(connection);
                 let Some(first) = read_line_within(&mut reader, FIRST_LINE_WAIT) else {
@@ -5345,12 +5411,18 @@ fn listen_for_hooks(token: &str) -> Option<Listening> {
                 };
 
                 if first.starts_with('{') {
+                    // A notice from a remote host names the relay token and takes no reply.
+                    if let Some(notice) = ssh::relayed_notice(&first, &relay) {
+                        let _ = doorbell.send_blocking(notice);
+                        return;
+                    }
                     cli::serve(first, reader, commands);
                     return;
                 }
 
                 // Hook news must name this run's token, like a command does.
-                let Some(chat) = hook_chat(&first, &token) else {
+                let named = hook_chat(&first, &token);
+                let Some(chat) = named.or_else(|| hook_chat(&first, &relay).filter(|_| !relay.is_empty())) else {
                     return;
                 };
                 let mut json = String::new();
@@ -5433,7 +5505,7 @@ fn hook_event(json: &str) -> Option<String> {
 /// new message, or the turn ends: a tool hook of the same turn runs in the background
 /// too, can land after the question, and would hide it.
 fn hook_status(current: Status, json: &str) -> Option<(Status, Option<String>)> {
-    if current == Status::Ended {
+    if matches!(current, Status::Ended | Status::Asleep) {
         return None;
     }
     let (status, words) = read_hook(json)?;
@@ -5661,7 +5733,7 @@ impl OscScan {
     }
 
     /// Kitty's form: `99;key=value:key=value;text`. The p key says title or body, i names
-    /// the notice, and d=0 says more chunks follow. Encoded text (e=1) isn't read.
+    /// the notice, and d=0 says more chunks follow. Encoded text (e=1) is base64.
     fn read_kitty(&mut self, rest: &str) -> Option<Notice> {
         let (meta, text) = rest.split_once(';').unwrap_or((rest, ""));
         let key = |name: &str| {
@@ -5672,9 +5744,17 @@ impl OscScan {
         };
 
         let kind = key("p").unwrap_or("title");
-        if key("e") == Some("1") || !matches!(kind, "title" | "body") {
+        if !matches!(kind, "title" | "body") {
             return None;
         }
+        // e=1 says the text is base64, so it may hold any letters.
+        let decoded;
+        let text = if key("e") == Some("1") {
+            decoded = ssh::unbase64(text)?;
+            decoded.as_str()
+        } else {
+            text
+        };
 
         let id = key("i").unwrap_or("").to_string();
         let mut notice = match self.chunked.take() {
@@ -5855,6 +5935,12 @@ struct Effects {
     sound: bool,
     command: bool,
     taskbar_flash: bool,
+}
+
+/// While the notifications panel is open it shows each notice itself, so there is no popup
+/// as well, as in cmux.
+fn without_popup_when(panel_open: bool, effects: Effects) -> Effects {
+    Effects { desktop: effects.desktop && !panel_open, ..effects }
 }
 
 /// cmux's defaults: every notice is recorded. One he isn't looking at is unread, plays
@@ -6254,10 +6340,15 @@ impl AiConsole {
     /// A notice for a chat: work out its effects, let the hooks change them, then apply
     /// them. Hooks can take seconds, so with any set they run off the window thread.
     fn deliver(&mut self, chat: u64, title: String, body: String, agent: Option<AgentNews>) {
+        // The same words again from a host's flaky connection are not shown twice.
+        if self.remote_of(chat).is_some_and(|host| ssh::repeated(&host.target, &title, &body)) {
+            return;
+        }
         let settings = note_settings();
         let looking = self.focused == Some(chat);
         let unread = is_unread(looking, self.window_active);
         let effects = effects_for(unread, self.window_active, &settings);
+        let effects = without_popup_when(self.notes_open, effects);
         let hooked = !settings.hooks.is_empty();
         let failed = Vec::new();
         let delivery = Delivery { chat, title, body, agent, effects, settings, failed };
@@ -8879,6 +8970,11 @@ mod tests {
         // Window in the back: a toast and the taskbar button flashes.
         let away = effects_for(true, false, &plain);
         assert!(away.desktop && away.taskbar_flash && away.sound);
+
+        // The panel open: no popup, and the rest as it was.
+        let panel = without_popup_when(true, effects_for(true, false, &plain));
+        assert!(!panel.desktop && panel.taskbar_flash && panel.sound);
+        assert!(without_popup_when(false, effects_for(true, false, &plain)).desktop);
 
         // Sound off, a command set.
         let set = effects_for(true, false, &quiet);
