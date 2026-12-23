@@ -336,6 +336,9 @@ impl AiConsole {
             // wake are cmds.rs's (see 33).
             agent if agentcli::METHODS.contains(&agent) => self.agent_method(agent, params, cx),
 
+            // tmux and zellij sessions as workspaces (see 43).
+            mux if mux.starts_with("mux.") => self.mux_method(mux, params, cx),
+
             // Windows, the URL scheme and full screen (see 22).
             window if window.starts_with("window.") => self.window_method(window, params, cx),
 
@@ -790,7 +793,28 @@ pub(crate) const HELP: &[Entry] = &[
     ("install", "", "register the aiconsole:// links and put the aiconsole command on PATH"),
     ("uninstall", "", "take the links and the PATH entry away"),
     ("check-update", "", "ask GitHub whether a newer release is out"),
+    (
+        "update",
+        "[check|install] [--channel stable|nightly]",
+        "check for a newer release, or download it, check its hash and swap it in",
+    ),
     ("default-terminal", "on|off|status", "make AIConsole the default terminal, or put it back"),
+    (
+        "host",
+        "run|status|list|stop",
+        "the background host that keeps pane programs alive after the window closes",
+    ),
+    ("relay", "", "reach this machine's session host over standard input, for ssh"),
+    (
+        "attach",
+        "[--via CMD] [--key K] [-- PROGRAM]",
+        "attach this terminal to a kept session; Ctrl+] detaches",
+    ),
+    (
+        "mux",
+        "list|open [--tool tmux|zellij] [--host H] [--via CMD]",
+        "open tmux or zellij sessions as workspaces",
+    ),
     ("rename-workspace", "NAME [--workspace N]", "rename a workspace"),
     ("browser", "[surface:N] COMMAND [ARGS]", "drive a browser: open, navigate, click, ..."),
     ("image", "FILE [--cols N] [--rows N]", "draw a picture in a pane (kitty graphics)"),
@@ -2982,7 +3006,13 @@ mod tests {
                 "install",
                 "uninstall",
                 "check-update",
+                "update",
                 "default-terminal",
+                // These run before the app is asked anything (see 41 to 44).
+                "host",
+                "relay",
+                "attach",
+                "mux",
                 // These need a word after them; agentcli.rs tests their calls.
                 "agent",
                 "session",

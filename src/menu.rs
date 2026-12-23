@@ -61,7 +61,7 @@ pub enum Act {
     JoinPane(u64, u64),
     /// A command of the project's own settings file, by its place in it (see 31.8).
     Project(usize),
-    /// Save the layout, start a saved one, or choose a custom sidebar (see 41 and 42).
+    /// Save the layout, start a saved one, or choose a custom sidebar (see 39 and 40).
     AskLayout,
     Layout(usize),
     Sidebar(usize),

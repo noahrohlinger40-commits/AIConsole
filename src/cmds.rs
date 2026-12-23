@@ -366,7 +366,7 @@ pub fn build(
         "proc" => Ok(("system.processes", json!({ "chat": named() }))),
         "top" => Ok(("system.top", json!({}))),
 
-        // The canvas, layout templates and custom sidebars (see 40 to 42).
+        // The canvas, layout templates and custom sidebars (see 38 to 40).
         "canvas" => {
             let action = flag("action").or_else(|| first.map(|word| json!(word)));
             Ok(("workspace.canvas", json!({ "action": action.unwrap_or_else(|| json!("toggle")) })))

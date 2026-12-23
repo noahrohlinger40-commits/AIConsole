@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: NoahRohlinger.AIConsole
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Noah Rohlinger
+PublisherUrl: https://github.com/noahrohlinger40-commits
+PackageName: AIConsole
+PackageUrl: https://github.com/noahrohlinger40-commits/AIConsole
+License: MIT
+LicenseUrl: https://github.com/noahrohlinger40-commits/AIConsole/blob/main/LICENSE
+ShortDescription: A terminal for running many AI coding chats and shells side by side, like cmux for Windows.
+Description: AIConsole shows Claude Code, Codex and plain terminals in workspaces with splits and tabs, tells you which chat needs you, and keeps sessions, a browser pane and a command line. It is written in Rust.
+Tags:
+- terminal
+- ai
+- claude
+- codex
+- cmux
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

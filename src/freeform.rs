@@ -1,4 +1,4 @@
-// 40. Canvas layout, overview and tidy (freeform.rs)
+// 38. Canvas layout, overview and tidy (freeform.rs)
 //
 // cmux's canvas: a workspace's panes float as free boxes that overlap, move and resize by
 // hand, instead of tiling. Ctrl+Alt+C turns it on and off; the splits or grid underneath are
@@ -8,7 +8,7 @@
 // and the end of its screen; a click on a card brings that pane up. Ctrl+Alt+U tidies: in a
 // canvas the boxes go back into the grid, and in tiling the splits become the grid.
 //
-// This file also holds the state shared by the three surfaces of this part (see 41 and 42):
+// This file also holds the state shared by the three surfaces of this part (see 39 and 40):
 // the overview, the grab on a handle, the layout name box and the chosen sidebar.
 
 use gpui::{
@@ -29,7 +29,7 @@ const MARGIN: f32 = 24.;
 /// The size of the two handles.
 const HANDLE: f32 = 14.;
 
-// 40.1 The boxes
+// 38.1 The boxes
 
 /// A workspace's floating boxes, in the order they are stacked (the last is on top), and how
 /// far the whole canvas is moved.
@@ -147,7 +147,7 @@ impl Canvas {
     }
 }
 
-// 40.2 The overview
+// 38.2 The overview
 
 /// Every place shrunk so all of them fit in the area, with a margin, never bigger than they
 /// are. The cards keep their order.
@@ -192,7 +192,7 @@ pub fn overview(places: &[(u64, Rect)], area: (f32, f32)) -> Vec<(u64, Rect)> {
         .collect()
 }
 
-// 40.3 State
+// 38.3 State
 
 /// What a handle is held for.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -254,7 +254,7 @@ impl Workspace {
     }
 }
 
-// 40.4 On screen
+// 38.4 On screen
 
 impl AiConsole {
     /// Run before each draw: boxes follow the panes, the box of the pane that has the keys is
@@ -665,7 +665,7 @@ pub fn last_lines<'a>(rows: impl Iterator<Item = &'a str>, count: usize) -> Vec<
     kept
 }
 
-// 40.7 Tests
+// 38.7 Tests
 
 #[cfg(test)]
 mod tests {

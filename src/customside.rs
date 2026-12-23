@@ -1,4 +1,4 @@
-// 42. Custom sidebars (customside.rs)
+// 40. Custom sidebars (customside.rs)
 //
 // cmux lets a sidebar be a file: %APPDATA%\AIConsole\sidebars\NAME.json here, the declarative
 // kind (cmux also runs scripts, which AIConsole does not). A file lists lines to show in the
@@ -66,7 +66,7 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ),
 ];
 
-// 42.1 The file
+// 40.1 The file
 
 /// What a button does.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -173,7 +173,7 @@ fn unknown_field(row: &str, known: &[&str]) -> Option<String> {
     None
 }
 
-// 42.2 What a line shows
+// 40.2 What a line shows
 
 /// What a click on a line does.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -239,7 +239,7 @@ pub fn expand(items: &[Item], data: &Data) -> Vec<Line> {
     lines
 }
 
-// 42.3 Which one is on
+// 40.3 Which one is on
 
 fn folder() -> PathBuf {
     settings_folder().join("sidebars")
@@ -309,7 +309,7 @@ impl Choice {
     }
 }
 
-// 42.4 In the app
+// 40.4 In the app
 
 impl AiConsole {
     fn custom_data(&self) -> Data {
@@ -497,7 +497,7 @@ impl AiConsole {
     }
 }
 
-// 42.5 Tests
+// 40.5 Tests
 
 #[cfg(test)]
 mod tests {

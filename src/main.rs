@@ -55,9 +55,13 @@
 //   35. Agent commands: messages, sessions, fork, handoff, resume bindings (agentcli.rs)
 //   36. The right sidebar: files, find, sessions, feed, tasks, vault, todo, inbox (dock.rs)
 //   37. Drawing the right sidebar (dockview.rs)
-//   40. Canvas layout, overview and tidy (freeform.rs)
-//   41. Layout templates (layouts.rs)
-//   42. Custom sidebars (customside.rs)
+//   38. Canvas layout, overview and tidy (freeform.rs)
+//   39. Layout templates (layouts.rs)
+//   40. Custom sidebars (customside.rs)
+//   41. The background session host (host.rs)
+//   42. The relay and attach (relay.rs)
+//   43. tmux and zellij (mux.rs)
+//   44. The updater: pill, installer swap, nightly channel (updater.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -79,13 +83,16 @@ mod dockview;
 mod find;
 mod freeform;
 mod groups;
+mod host;
 mod layouts;
 mod links;
 mod media;
 mod menu;
+mod mux;
 mod palette;
 mod panel;
 mod panes;
+mod relay;
 mod session;
 mod settings;
 mod settings_ui;
@@ -96,6 +103,7 @@ mod ssh;
 mod termextras;
 mod termui;
 mod textbox;
+mod updater;
 
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
@@ -639,29 +647,13 @@ enum Ring {
     Ended(Option<u32>),
 }
 
-/// Start a program in a hidden terminal, plus a thread that reads everything it prints
-/// and a thread that waits for it to end. Both ring the doorbell (the channel).
-/// `env` is extra settings for the program, like which chat it is (see 10).
-fn start_hidden_terminal(
+/// The command that starts `words` in `folder` with `env`, and the program's name. Shared by
+/// a pane's own terminal and the background host (see 41).
+fn pty_command(
     words: &[String],
     folder: &Path,
     env: &[(&str, String)],
-) -> Result<(Hidden, Receiver<Ring>), String> {
-    // A folder in the list may have been moved or deleted since. The hidden terminal
-    // would quietly start in the home folder instead, so Claude could edit the wrong files.
-    if !folder.is_dir() {
-        return Err(format!("{} isn't a folder any more.", folder.display()));
-    }
-
-    let pty_size = PtySize {
-        rows: ROWS,
-        cols: COLS,
-        ..Default::default()
-    };
-    let pair = native_pty_system()
-        .openpty(pty_size)
-        .map_err(|err| format!("Could not open a hidden terminal: {err}"))?;
-
+) -> Result<(CommandBuilder, String), String> {
     let Some((name, args)) = words.split_first() else {
         return Err("There is no program to start.".into());
     };
@@ -704,6 +696,41 @@ fn start_hidden_terminal(
     for (name, value) in env {
         command.env(name, value);
     }
+
+    Ok((command, name.clone()))
+}
+
+/// Start a program in a hidden terminal, plus a thread that reads everything it prints
+/// and a thread that waits for it to end. Both ring the doorbell (the channel).
+/// `env` is extra settings for the program, like which chat it is (see 10).
+fn start_hidden_terminal(
+    words: &[String],
+    folder: &Path,
+    env: &[(&str, String)],
+) -> Result<(Hidden, Receiver<Ring>), String> {
+    // A folder in the list may have been moved or deleted since. The hidden terminal
+    // would quietly start in the home folder instead, so Claude could edit the wrong files.
+    if !folder.is_dir() {
+        return Err(format!("{} isn't a folder any more.", folder.display()));
+    }
+
+    // A pane that keeps its session in the background host (see 41) lives there instead.
+    if let Some(key) = host::take_offer() {
+        match host::start(words, folder, env, &key) {
+            Ok(started) => return Ok(started),
+            Err(problem) => eprintln!("aiconsole: session host: {problem}"),
+        }
+    }
+
+    let pty_size = PtySize {
+        rows: ROWS,
+        cols: COLS,
+        ..Default::default()
+    };
+    let pair = native_pty_system()
+        .openpty(pty_size)
+        .map_err(|err| format!("Could not open a hidden terminal: {err}"))?;
+    let (command, name) = pty_command(words, folder, env)?;
 
     let mut program = pair
         .slave
@@ -1339,7 +1366,7 @@ enum Shortcut {
     FindInFolder,
     UndoSetting,
     ConfigDoctor,
-    /// The canvas layout, its overview, tidy, and layouts as templates (see 40 and 41).
+    /// The canvas layout, its overview, tidy, and layouts as templates (see 38 and 39).
     Canvas,
     CanvasOverview,
     Tidy,
@@ -1472,7 +1499,7 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::FindInFolder, "Find text in this folder", "ctrl-alt-f"),
     (Shortcut::UndoSetting, "Undo the last setting change", ""),
     (Shortcut::ConfigDoctor, "Check the settings file", ""),
-    // The canvas and layout templates (see 40 and 41).
+    // The canvas and layout templates (see 38 and 39).
     (Shortcut::Canvas, "Canvas layout on or off", "ctrl-alt-c"),
     (Shortcut::CanvasOverview, "Overview of every pane", "ctrl-alt-q"),
     (Shortcut::Tidy, "Tidy panes into a grid", "ctrl-alt-u"),
@@ -3504,7 +3531,7 @@ struct AiConsole {
     /// A close or a quit waiting for his answer, and his yes to the window's close.
     leaving: Option<shell::Leaving>,
     leave_ok: bool,
-    /// A newer release, when the check found one.
+    /// What the Check for updates menu line found, shown under the title.
     update: Option<SharedString>,
     /// The sidebar's workspace groups (see groups.rs).
     groups: Vec<groups::Group>,
@@ -3515,7 +3542,7 @@ struct AiConsole {
     side: sidebar::State,
     /// The settings window, the TextBoxes and the questions that go with them (see 31).
     set: settings_ui::State,
-    /// The overview, the canvas handles, the layout name box and the custom sidebar (see 40).
+    /// The overview, the canvas handles, the layout name box and the custom sidebar (see 38).
     bsurf: freeform::State,
     /// The right sidebar (see 36).
     dock: dock::State,
@@ -4298,6 +4325,8 @@ impl AiConsole {
             env.push(("AICONSOLE_HISTORY", file.display().to_string()));
         }
 
+        // With the session host on, this pane's program is kept by key (see 41).
+        host::offer(format!("w{}:{name}", self.number));
         let (hidden, output) = match start_hidden_terminal(words, folder, &env) {
             Ok(started) => started,
             Err(problem) => {
@@ -4454,7 +4483,7 @@ impl AiConsole {
 
     fn key_down(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
         // The layout name box takes every key; the overview takes Escape and lets only the
-        // app's own keys through (see 40).
+        // app's own keys through (see 38).
         if self.bsurf.naming.is_some() {
             self.naming_key(keystroke, cx);
             return;
@@ -5499,7 +5528,7 @@ impl Render for AiConsole {
             }))
             .children((self.top_bar_height() > 0.).then(|| self.top_bar(w, cx)))
             .children(problem)
-            .children(self.update_line())
+            .children(self.update_pill(cx))
             .child(right);
 
         // The background goes under everything, around the pages (see 20).
@@ -7567,6 +7596,10 @@ fn main() {
         std::process::exit(agents::tmux_main(&args));
     }
     match args.first().map(String::as_str) {
+        // `aiconsole COMMAND --help` prints that command's usage, whoever runs the command.
+        Some(word) if args.iter().any(|a| a == "--help") && cli::is_command(word) => {
+            std::process::exit(cli::run(&args))
+        }
         Some("notify") if !flags => {
             notify(args.last().filter(|_| args.len() > 1).cloned());
             return;
@@ -7577,6 +7610,10 @@ fn main() {
         }
         Some("hooks") => std::process::exit(agents::hooks_command(&args)),
         Some("skills") => std::process::exit(agentcli::skills_command(&args)),
+        Some("host") => std::process::exit(host::command(&args)),
+        Some("relay") => std::process::exit(relay::relay_command()),
+        Some("attach") => std::process::exit(relay::attach_command(&args)),
+        Some("mux") => std::process::exit(mux::command(&args)),
 
         // An aiconsole:// link (see 22): the app that is running follows it; with none
         // running, this run starts the app and follows it there.
@@ -7590,6 +7627,16 @@ fn main() {
         // COM starts the app this way to hand it a console (see 23); it starts as usual.
         Some(word) if defterm::is_embedding(word) => {}
         Some(word) if cli::is_command(word) => std::process::exit(cli::run(&args)),
+
+        // A folder or file from Explorer's menu (see 22.5): the app that is running opens it,
+        // or this run starts and opens it.
+        Some(path) if shell::path_url(path).is_some() => {
+            if let Some(url) = shell::path_url(path)
+                && shell::send_url(&url)
+            {
+                return;
+            }
+        }
 
         // The app takes no arguments, so a word it doesn't know is a typo, not a request
         // to open the window.

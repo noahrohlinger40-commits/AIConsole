@@ -1,4 +1,4 @@
-// 41. Layout templates (layouts.rs)
+// 39. Layout templates (layouts.rs)
 //
 // cmux saves a workspace's layout as a template and starts new workspaces from it. Here a
 // layout is the workspace's panes and splits with everything that was running left out: each
@@ -26,7 +26,7 @@ use crate::{AiConsole, home_folder, settings_folder};
 /// The most characters in a layout's name.
 const NAME_MAX: usize = 40;
 
-// 41.1 Making a template
+// 39.1 Making a template
 
 /// The name as it will be used in a file name, or why it can't be: letters, digits, spaces,
 /// dashes and underscores only.
@@ -128,7 +128,7 @@ pub fn template_of(save: &WorkspaceSave) -> Option<WorkspaceSave> {
     })
 }
 
-// 41.2 The files
+// 39.2 The files
 
 fn folder() -> PathBuf {
     settings_folder().join("layouts")
@@ -171,7 +171,7 @@ pub fn read(name: &str) -> Result<WorkspaceSave, String> {
     workspace_from_json(&json).ok_or_else(|| format!("{name} holds no layout"))
 }
 
-// 41.3 In the app
+// 39.3 In the app
 
 impl AiConsole {
     /// Save the workspace on screen as a layout. Gives the name it was saved under.
@@ -267,7 +267,7 @@ impl AiConsole {
     }
 }
 
-// 41.4 Tests
+// 39.4 Tests
 
 #[cfg(test)]
 mod tests {

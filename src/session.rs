@@ -1000,12 +1000,15 @@ impl AiConsole {
             };
             let chat = self.open_box(&words, &folder, name.into(), shell, None, cx)?;
 
-            if let Some(text) = &pane.scrollback {
+            // A shell the host kept brings its own scrollback and is still running, so
+            // neither the saved text nor the resume line is used (see 41).
+            let kept = crate::host::was_attached();
+            if let Some(text) = pane.scrollback.as_ref().filter(|_| !kept) {
                 chat.feed(&scrollback_bytes(text));
             }
 
             // The saved agent starts again by a line typed into the fresh shell.
-            let typed = agent.as_ref().filter(|_| resume);
+            let typed = agent.as_ref().filter(|_| resume && !kept);
             if let Some(line) = typed.and_then(|(tool, id)| resume_line(*tool, id)) {
                 let _ = std::io::Write::write_all(&mut chat.hidden.writer, line.as_bytes());
             }
