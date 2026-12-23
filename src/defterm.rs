@@ -141,15 +141,28 @@ fn windows_terminal_installed() -> bool {
         .is_some_and(|folder| Path::new(&folder).join(r"Microsoft\WindowsApps\wt.exe").exists())
 }
 
+/// Who the default terminal is, in words, or with --json as {"state": ours|windows|other}.
+fn status_text(state: &State, json: bool) -> String {
+    if json {
+        let (name, class) = match state {
+            State::Ours => ("ours", None),
+            State::Windows => ("windows", None),
+            State::Other(class) => ("other", Some(class)),
+        };
+        return serde_json::json!({ "state": name, "class": class }).to_string();
+    }
+    match state {
+        State::Ours => "AIConsole is the default terminal".into(),
+        State::Windows => "Windows decides which terminal opens (AIConsole is not set)".into(),
+        State::Other(class) => format!("another terminal is the default ({class})"),
+    }
+}
+
 /// `aiconsole default-terminal on|off|status`.
-pub fn command(rig: bool, exe: &str, word: Option<&str>) -> Result<String, String> {
+pub fn command(rig: bool, exe: &str, word: Option<&str>, json: bool) -> Result<String, String> {
     let base = windows_registry::CURRENT_USER;
     match word {
-        Some("status") | None => Ok(match state(base) {
-            State::Ours => "AIConsole is the default terminal".into(),
-            State::Windows => "Windows decides which terminal opens (AIConsole is not set)".into(),
-            State::Other(class) => format!("another terminal is the default ({class})"),
-        }),
+        Some("status") | None => Ok(status_text(&state(base), json)),
         Some("on" | "off") if rig => Err("not while AICONSOLE_NO_TOASTS is set".into()),
         Some("on") => {
             if !windows_can_delegate() {
@@ -655,9 +668,21 @@ mod tests {
 
     #[test]
     fn the_registry_stays_alone_on_the_rig() {
-        assert!(command(true, r"C:\x\aiconsole.exe", Some("on")).is_err());
-        assert!(command(true, r"C:\x\aiconsole.exe", Some("off")).is_err());
-        assert!(command(false, r"C:\x\aiconsole.exe", Some("maybe")).is_err());
+        assert!(command(true, r"C:\x\aiconsole.exe", Some("on"), false).is_err());
+        assert!(command(true, r"C:\x\aiconsole.exe", Some("off"), false).is_err());
+        assert!(command(false, r"C:\x\aiconsole.exe", Some("maybe"), false).is_err());
+    }
+
+    #[test]
+    fn the_status_is_json_when_asked() {
+        let other = State::Other("{X}".into());
+        let said: serde_json::Value = serde_json::from_str(&status_text(&other, true)).unwrap();
+        assert_eq!(said, serde_json::json!({ "state": "other", "class": "{X}" }));
+
+        let ours = status_text(&State::Ours, true);
+        let said: serde_json::Value = serde_json::from_str(&ours).unwrap();
+        assert_eq!(said["state"], "ours");
+        assert_eq!(status_text(&State::Ours, false), "AIConsole is the default terminal");
     }
 
     #[test]

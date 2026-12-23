@@ -163,6 +163,24 @@ const RING: u32 = 0x58a6ff;
 const SIDEBAR_OPEN: f32 = 260.;
 const SIDEBAR_CLOSED: f32 = 48.;
 
+/// The open sidebar's most, as a share of the window, and its least. In a narrow window the
+/// sidebar would otherwise leave the panes less room than it keeps for itself.
+const SIDEBAR_SHARE: f32 = 0.35;
+const SIDEBAR_LEAST: f32 = 160.;
+
+/// The open sidebar's width in the window being drawn, as f32 bits (render sets it).
+static SIDEBAR_NOW: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(SIDEBAR_OPEN.to_bits());
+
+/// How wide the open sidebar is in a window `window` wide.
+fn sidebar_share(window: f32) -> f32 {
+    SIDEBAR_OPEN.min(window * SIDEBAR_SHARE).max(SIDEBAR_LEAST)
+}
+
+fn sidebar_open_width() -> f32 {
+    f32::from_bits(SIDEBAR_NOW.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 // 1. Sidebar
 
 /// Where a chat is at, as its sidebar row shows it. The hooks set most of these (see 10).
@@ -236,21 +254,33 @@ fn row_background(focused: bool) -> u32 {
 
 /// Room for a chat's name in an open sidebar row: the sidebar less its padding, the row's
 /// indent and padding, and the status dot with its gap. A badge, if any, takes more.
-const ROW_NAME_WIDTH: f32 = SIDEBAR_OPEN - 16. - 12. - 16. - 18.;
+fn row_name_width() -> f32 {
+    sidebar_open_width() - 16. - 12. - 16. - 18.
+}
+
 const BADGE_WIDTH: f32 = 34.;
 const PIN_WIDTH: f32 = 20.;
 const SIGN_ROW_WIDTH: f32 = 22.;
 const LANE_WIDTH: f32 = 52.;
+
 /// Room for a line under a chat's name: the sidebar less its padding, the row's indent and
 /// its padding, and a little to spare.
-const ROW_TEXT_WIDTH: f32 = SIDEBAR_OPEN - 16. - 12. - 16. - 4.;
-const DETAIL_WIDTH: f32 = SIDEBAR_OPEN - 16. - 12. - 8.;
-const TITLE_WIDTH: f32 = SIDEBAR_OPEN - 16. - 16. - 3. * 22. - 4. * 4. - 4.;
+fn row_text_width() -> f32 {
+    sidebar_open_width() - 16. - 12. - 16. - 4.
+}
+
+fn detail_width() -> f32 {
+    sidebar_open_width() - 16. - 12. - 8.
+}
+
+fn title_width() -> f32 {
+    sidebar_open_width() - 16. - 16. - 3. * 22. - 4. * 4. - 4.
+}
 
 /// The open sidebar shows each chat as a row.
 fn chat_row(chat: &LiveChat, focused: bool, pr: Option<Stateful<Div>>, cx: &App) -> Div {
     let badge = (chat.unread > 0).then(|| unread_badge(chat.unread));
-    let room = ROW_NAME_WIDTH - if badge.is_some() { BADGE_WIDTH } else { 0. };
+    let room = row_name_width() - if badge.is_some() { BADGE_WIDTH } else { 0. };
     let label = ellipsized(&chat.label(), px(room), UI, cx);
     let status = div()
         .text_sm()
@@ -291,7 +321,7 @@ fn chat_row(chat: &LiveChat, focused: bool, pr: Option<Stateful<Div>>, cx: &App)
         return row;
     }
 
-    let words = clamped(&chat.last, 2, px(ROW_TEXT_WIDTH), (UI.0, 14.), cx);
+    let words = clamped(&chat.last, 2, px(row_text_width()), (UI.0, 14.), cx);
     let last = div()
         .text_sm()
         .line_clamp(2)
@@ -1252,6 +1282,11 @@ fn ghostty_key(name: &str) -> Key {
         "insert" => Key::Insert,
         _ => Key::Unidentified,
     }
+}
+
+/// Whether a key name (as gpui spells it) is one a terminal can be sent.
+fn key_is_known(name: &str) -> bool {
+    single_char(name).is_some() || !matches!(ghostty_key(name), Key::Unidentified)
 }
 
 fn single_char(text: &str) -> Option<char> {
@@ -4693,12 +4728,20 @@ impl AiConsole {
                 .child(new_chat.flex_1())
                 .child(toggle)
                 .children(menu_button);
+            // Side by side at the full width; where the sidebar is narrower than the two
+            // buttons need, the second wraps to a line of its own.
+            let narrow = sidebar_open_width() < SIDEBAR_OPEN;
+            let (new_terminal, new_workspace) = match narrow {
+                true => (new_terminal.flex_grow(), new_workspace.flex_grow()),
+                false => (new_terminal.flex_1(), new_workspace.flex_1()),
+            };
             let second = div()
                 .flex()
+                .flex_wrap()
                 .gap_2()
                 .text_sm()
-                .child(new_terminal.flex_1())
-                .child(new_workspace.flex_1());
+                .child(new_terminal)
+                .child(new_workspace);
             let third = div().flex().text_sm().child(new_browser.flex_1());
             div().flex().flex_col().gap_2().child(first).child(second).child(third)
         } else {
@@ -4714,7 +4757,7 @@ impl AiConsole {
                 .child(new_browser.px_1())
         };
 
-        let width = if open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
+        let width = if open { sidebar_open_width() } else { SIDEBAR_CLOSED };
 
         // flex_none keeps the width when the right side has a long line, like an error.
         div()
@@ -4815,7 +4858,7 @@ impl AiConsole {
 
         let head = if open {
             // Room for the title: the row less its rail, padding, gaps, signs and badge.
-            let mut room = TITLE_WIDTH - if badge.is_some() { BADGE_WIDTH } else { 0. };
+            let mut room = title_width() - if badge.is_some() { BADGE_WIDTH } else { 0. };
             if workspace.look.pinned {
                 room -= PIN_WIDTH;
             }
@@ -4908,7 +4951,7 @@ impl AiConsole {
         let tag = look.lane.map(|lane| {
             div().flex_none().text_color(rgb(lane.color())).child(lane.label())
         });
-        let room = DETAIL_WIDTH - if look.lane.is_some() { LANE_WIDTH } else { 0. };
+        let room = detail_width() - if look.lane.is_some() { LANE_WIDTH } else { 0. };
 
         let words = match typing {
             Some((_, typed)) => div()
@@ -5459,10 +5502,12 @@ impl Render for AiConsole {
         self.tidy_groups();
 
         let viewport = window.viewport_size();
-        let sidebar_w = if self.sidebar_open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
+        let side = sidebar_share(f32::from(viewport.width));
+        SIDEBAR_NOW.store(side.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let sidebar_w = if self.sidebar_open { side } else { SIDEBAR_CLOSED };
         let sidebar_w = sidebar_w + self.dock.width();
         let (w, h) = (f32::from(viewport.width) - sidebar_w, f32::from(viewport.height));
-        let h = h - self.top_bar_height();
+        let h = h - self.top_bar_height() - self.update_room();
         self.area = (w, h);
         self.canvas_frame();
 
@@ -7566,7 +7611,7 @@ fn program_line(programs: &[Program], cx: &App) -> Option<Div> {
         _ => Status::Done.color(),
     };
 
-    let text = ellipsized(&program_text(programs, shown), px(ROW_TEXT_WIDTH), SMALL, cx);
+    let text = ellipsized(&program_text(programs, shown), px(row_text_width()), SMALL, cx);
     Some(div().text_xs().text_color(rgb(color)).child(text))
 }
 
@@ -7857,7 +7902,7 @@ fn row_details(info: &RowInfo, cx: &App) -> Option<Div> {
 
     // Vertical layout puts each part on a line of its own.
     let lines = if sidebar::current().branch_vertical { parts } else { vec![parts.join("  ")] };
-    let lines = lines.iter().map(|line| ellipsized(line, px(ROW_TEXT_WIDTH), SMALL, cx));
+    let lines = lines.iter().map(|line| ellipsized(line, px(row_text_width()), SMALL, cx));
     Some(div().text_xs().text_color(rgb(0x6e7681)).children(lines.map(|line| div().child(line))))
 }
 
@@ -8180,6 +8225,13 @@ mod tests {
         let mut terminal = Terminal::new(size).unwrap();
         terminal.vt_write(bytes);
         ScreenReader::new().read(&terminal)
+    }
+
+    #[test]
+    fn a_narrow_window_caps_the_sidebar_at_a_share_of_its_width() {
+        assert_eq!(sidebar_share(1600.), SIDEBAR_OPEN);
+        assert!(sidebar_share(560.) <= 560. * SIDEBAR_SHARE + 0.01, "{}", sidebar_share(560.));
+        assert_eq!(sidebar_share(100.), SIDEBAR_LEAST);
     }
 
     #[test]

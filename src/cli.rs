@@ -945,23 +945,48 @@ pub(crate) fn every_command() -> impl Iterator<Item = &'static Entry> {
 pub fn command_help(name: &str) -> Option<String> {
     let (name, usage, what) = every_command().find(|(known, ..)| *known == name)?;
     let line = if usage.is_empty() { name.to_string() } else { format!("{name} {usage}") };
-    Some(format!("aiconsole {line}\n  {what}\n\n{}", options_text()))
+    let (line, what) = (wrapped(&format!("aiconsole {line}"), 4), wrapped(&format!("  {what}"), 2));
+    Some(format!("{line}\n{what}\n\n{}", options_text()))
+}
+
+/// The widest a line of help gets, so it fits a normal pane.
+const HELP_COLUMNS: usize = 80;
+
+/// `text` cut on its spaces to fit HELP_COLUMNS, each further line indented by `hang`.
+fn wrapped(text: &str, hang: usize) -> String {
+    let (mut out, mut column) = (String::new(), 0);
+    for (at, word) in text.split(' ').enumerate() {
+        let width = word.chars().count();
+        if at > 0 && !word.is_empty() && column + 1 + width > HELP_COLUMNS {
+            out.push('\n');
+            out.push_str(&" ".repeat(hang));
+            column = hang;
+        } else if at > 0 {
+            out.push(' ');
+            column += 1;
+        }
+        out.push_str(word);
+        column += width;
+    }
+    out
 }
 
 /// The options every command takes.
 fn options_text() -> String {
-    [
+    let lines = [
         "Options for any command:",
         "  --json               print the raw JSON result",
         "  --chat N             the pane to act on (also --surface, --panel; N may be surface:N)",
         "  --workspace N        the workspace to act on",
         "  --window N           the window to ask (see list-windows)",
-        "  --socket PORT        talk to this port directly (the token comes from AICONSOLE_TOKEN",
-        "                       or the window's port file)",
+        concat!(
+            "  --socket PORT        talk to this port directly (the token comes from ",
+            "AICONSOLE_TOKEN or the window's port file)"
+        ),
         "  --id-format F        accepted for cmux scripts; ids are always plain numbers",
         "A pane's own number and workspace are the default inside a pane.",
-    ]
-    .join("\n")
+    ];
+    lines.map(|line| wrapped(line, 23)).join("\n")
 }
 
 /// Flags that stand alone; every other `--name` takes the next word as its value.
@@ -976,9 +1001,9 @@ pub fn help_text() -> String {
         String::new(),
     ];
     for (name, usage, what) in every_command() {
-        lines.push(format!("  {:<24} {what}", name));
+        lines.push(wrapped(&format!("  {name:<24} {what}"), 27));
         if !usage.is_empty() {
-            lines.push(format!("      {name} {usage}"));
+            lines.push(wrapped(&format!("      {name} {usage}"), 8));
         }
     }
     lines.push(String::new());
@@ -1126,7 +1151,7 @@ pub fn build_call(
         }
         "list-panes" => ("pane.list", json!({ "workspace": flag("workspace"), "chat": own() })),
         "new" => {
-            let folder = flag("folder").unwrap_or_else(|| json!(folder));
+            let folder = folder_flag(flag("folder"), folder)?.unwrap_or_else(|| folder.to_string());
             let model = flag("model");
             let params = json!({ "folder": folder, "model": model, "command": flag("command") });
             ("chat.new", params)
@@ -1148,8 +1173,22 @@ pub fn build_call(
         }
         "send" => ("chat.send_text", json!({ "chat": target()?, "text": said })),
         "paste" => ("chat.paste", json!({ "chat": target()?, "text": said })),
-        "send-key" => ("chat.send_key", json!({ "chat": target()?, "key": said })),
+        "send-key" => {
+            let sendable = Keystroke::parse(&said).is_ok_and(|key| crate::key_is_known(&key.key));
+            if !said.is_empty() && !sendable {
+                return Err(format!(
+                    "{said} is not a key that can be sent (try enter, ctrl-c, up, f5)"
+                ));
+            }
+            ("chat.send_key", json!({ "chat": target()?, "key": said }))
+        }
         "read-screen" => {
+            let not_a_number =
+                |n: &Value| n.as_str().is_none_or(|n| n.trim().parse::<u64>().is_err());
+            if flag("lines").as_ref().is_some_and(not_a_number) {
+                return Err("--lines takes a number".into());
+            }
+
             let params = json!({
                 "chat": target()?, "scrollback": flag("scrollback"), "lines": flag("lines"),
             });
@@ -1208,7 +1247,10 @@ pub fn build_call(
 
         "list-workspaces" => ("workspace.list", json!({})),
         "current-workspace" => ("workspace.current", json!({})),
-        "new-workspace" => ("workspace.new", json!({ "folder": flag("folder") })),
+        "new-workspace" => {
+            let folder = folder_flag(flag("folder"), folder)?;
+            ("workspace.new", json!({ "folder": folder }))
+        }
         "break-pane" => ("pane.break", json!({ "pane": flag("pane").or_else(own) })),
         "join-pane" => {
             let params = json!({ "pane": flag("pane").or_else(own), "workspace": workspace()? });
@@ -1291,7 +1333,47 @@ pub fn build_call(
         }
         other => return Err(format!("unknown command: {other}")),
     };
+
+    // A call whose one required word was left off fails here, not with a quiet "ok".
+    let missing = REQUIRED.iter().find(|(want, name)| {
+        *want == method && params[*name].as_str().is_some_and(str::is_empty)
+    });
+    if let Some((_, name)) = missing {
+        return Err(needs(command, name));
+    }
     Ok((method, compact(params), want_json))
+}
+
+/// The methods that do nothing without this param, which the command line fills in as an
+/// empty string when its word is left off.
+const REQUIRED: [(&str, &str); 6] = [
+    ("chat.send_text", "text"),
+    ("chat.paste", "text"),
+    ("chat.send_key", "key"),
+    ("status.set", "text"),
+    ("notify", "title"),
+    ("sidebar.log", "message"),
+];
+
+/// The usage error for a command that was given too little.
+fn needs(command: &str, what: &str) -> String {
+    let found = every_command().find(|(name, ..)| *name == command);
+    let usage = found.map_or("", |(_, usage, _)| usage);
+    format!("{command} needs {what}: aiconsole {command} {usage}")
+}
+
+/// The folder a --folder names, as a full path. One that does not exist is an error: the app
+/// would start the pane in the home folder and say nothing.
+fn folder_flag(typed: Option<Value>, from: &str) -> Result<Option<String>, String> {
+    let Some(typed) = typed else {
+        return Ok(None);
+    };
+    let typed = typed.as_str().unwrap_or_default();
+    let path = from_folder(from, typed);
+    match std::path::Path::new(&path).is_dir() {
+        true => Ok(Some(path)),
+        false => Err(format!("no folder {typed}")),
+    }
 }
 
 /// A result as plain text for the person at the console.
@@ -2077,7 +2159,7 @@ pub fn side_view(side: &SideState, cx: &gpui::App) -> Option<Div> {
             // checkmark...) as its sign; any other name is left out.
             let icon = super::sidebar::icon_glyph(&pill.icon);
             let shown = format!("{icon} {}: {}", pill.key, pill.value);
-            let room = px(super::ROW_TEXT_WIDTH - 8.);
+            let room = px(super::row_text_width() - 8.);
             let shown = super::ellipsized(shown.trim(), room, super::SMALL, cx);
             let color = parse_color(&pill.color).unwrap_or(0xc9d1d9);
             div()
@@ -2101,7 +2183,7 @@ pub fn side_view(side: &SideState, cx: &gpui::App) -> Option<Div> {
         let bar = div().w_full().h(px(4.)).rounded_full().bg(rgb(0x0d1117)).child(fill);
         column = column.child(bar);
         if !progress.label.is_empty() {
-            let room = px(super::ROW_TEXT_WIDTH);
+            let room = px(super::row_text_width());
             let words = super::ellipsized(&progress.label, room, super::SMALL, cx);
             let label = div().text_xs().text_color(rgb(0x8b949e)).child(words);
             column = column.child(label);
@@ -2116,7 +2198,7 @@ pub fn side_view(side: &SideState, cx: &gpui::App) -> Option<Div> {
             "progress" => 0x58a6ff,
             _ => 0x8b949e,
         };
-        let words = super::ellipsized(&line.message, px(super::ROW_TEXT_WIDTH), super::SMALL, cx);
+        let words = super::ellipsized(&line.message, px(super::row_text_width()), super::SMALL, cx);
         let text = div().text_xs().text_color(rgb(color)).child(words);
         column = column.child(text);
     }
@@ -2663,6 +2745,46 @@ mod tests {
     }
 
     #[test]
+    fn a_call_with_a_word_missing_or_wrong_is_a_usage_error() {
+        let line = |text: &str| -> Vec<String> { text.split(' ').map(String::from).collect() };
+        let build = |text: &str| build_call(&line(text), Some("1"), r"C:\here");
+
+        for bare in ["send", "send-key", "set-status", "paste", "log"] {
+            let said = build(bare).unwrap_err();
+            assert!(said.starts_with(&format!("{bare} needs ")), "{bare}: {said}");
+        }
+        assert!(build("notify --body B").unwrap_err().starts_with("notify needs title"));
+        assert!(build("notify --title T").is_ok());
+
+        for bad in ["notakey", "ctrl+"] {
+            let said = build(&format!("send-key {bad}")).unwrap_err();
+            assert!(said.contains("not a key"), "{bad}: {said}");
+        }
+        for good in ["enter", "ctrl-c", "up", "f5", "a", "shift-tab"] {
+            assert!(build(&format!("send-key {good}")).is_ok(), "{good}");
+        }
+
+        assert_eq!(build("read-screen --lines abc").unwrap_err(), "--lines takes a number");
+        assert!(build("read-screen --lines 20").is_ok());
+
+        let nowhere = std::env::temp_dir().join("aic-no-such-folder");
+        let said = build(&format!("new --folder {}", nowhere.display())).unwrap_err();
+        assert!(said.starts_with("no folder "), "{said}");
+        let there = std::env::temp_dir();
+        assert!(build(&format!("new --folder {}", there.display())).is_ok());
+    }
+
+    #[test]
+    fn help_fits_a_pane_of_80_columns() {
+        let widest = |text: &str| text.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+        assert!(widest(&help_text()) <= 80, "{}", widest(&help_text()));
+        for (name, ..) in every_command() {
+            let help = command_help(name).unwrap();
+            assert!(widest(&help) <= 80, "{name}: {}", widest(&help));
+        }
+    }
+
+    #[test]
     fn tab_commands_become_requests() {
         let line = |text: &str| -> Vec<String> { text.split(' ').map(String::from).collect() };
         let build = |text: &str, chat: Option<&str>| build_call(&line(text), chat, r"C:\here");
@@ -3134,6 +3256,7 @@ mod tests {
                 "workspace-group" => "list",
                 "agent" => "sleep 1",
                 "jump-to-prompt" => "up",
+                "send-key" => "left",
                 _ => "left 1",
             };
             let text = format!("{name} {words}");

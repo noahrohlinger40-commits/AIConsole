@@ -221,6 +221,20 @@ pub fn step_value(def: &Def, now: &Value, dir: i32, wrap: bool) -> Value {
 
 // 31.3 The file check
 
+/// What is wrong with the setting `section.key`: a section the app does not read, or a key
+/// the table does not know in a section it lists whole. Panes and the comforts report their
+/// own keys, and the rest of the sections take keys this table does not list, so for those
+/// there is nothing to say.
+pub fn key_problem(section: &str, key: &str) -> Option<String> {
+    if !SECTIONS.contains(&section) && !crate::cmds::READ_SECTIONS.contains(&section) {
+        return Some(format!("{section} is not a section the app reads"));
+    }
+    let listed_whole = ["notifications", "workspaces", "sidebar"].contains(&section);
+    let known = DEFS.iter().any(|d| d.section == section && d.key == key)
+        || EXTRA_KEYS.contains(&(section, key));
+    (listed_whole && !known).then(|| format!("{section}: {key} is not a setting"))
+}
+
 /// What is wrong with the settings file's text, one line each. Nothing means it is fine.
 pub fn doctor(text: &str) -> Vec<String> {
     if text.trim().is_empty() {
@@ -242,17 +256,8 @@ pub fn doctor(text: &str) -> Vec<String> {
             found.push(format!("{name} is not a section the app reads"));
             continue;
         }
-        // Panes and the comforts' own sections report their keys already; check the others.
-        let own = DEFS.iter().filter(|d| d.section == name.as_str()).map(|d| d.key);
-        let known = |key: &str| {
-            own.clone().any(|k| k == key) || EXTRA_KEYS.contains(&(name.as_str(), key))
-        };
-        if ["notifications", "workspaces", "sidebar"].contains(&name.as_str()) {
-            for key in body.as_object().into_iter().flat_map(|section| section.keys()) {
-                if !known(key) {
-                    found.push(format!("{name}: {key} is not a setting"));
-                }
-            }
+        for key in body.as_object().into_iter().flat_map(|section| section.keys()) {
+            found.extend(key_problem(name, key));
         }
     }
 
@@ -1079,6 +1084,15 @@ mod tests {
                 assert_eq!((found.section, found.key), (def.section, def.key));
             }
         }
+    }
+
+    #[test]
+    fn a_key_the_table_cannot_place_is_named() {
+        assert!(key_problem("nope", "key").unwrap().contains("not a section"));
+        assert!(key_problem("notifications", "bogus").unwrap().contains("not a setting"));
+        assert_eq!(key_problem("notifications", "sound"), None);
+        assert_eq!(key_problem("terminal", "font-size"), None);
+        assert_eq!(key_problem("browser", "anything"), None);
     }
 
     #[test]

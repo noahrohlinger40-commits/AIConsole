@@ -32,6 +32,15 @@ const TEXT_MAX: usize = 2 * 1024 * 1024;
 /// A line longer than this many letters is cut when drawn; nobody reads beyond it.
 const LINE_MAX: usize = 1000;
 
+/// `line` cut to `room` letters, ending in "…" when it was longer.
+fn cut_to(line: &str, room: usize) -> String {
+    if line.chars().count() <= room {
+        return line.to_string();
+    }
+    let kept: String = line.chars().take(room.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
 /// The width of the file list of a diff, and how wide a pane must be to show it.
 const LIST_WIDTH: f32 = 210.;
 const LIST_FROM: f32 = 560.;
@@ -681,7 +690,10 @@ impl AiConsole {
         panel.rows.set((body_h / row_h).floor().max(1.) as usize);
 
         let (note, body) = match &panel.body {
-            Body::Preview(preview) => self.preview_body(panel, preview, id, cx),
+            Body::Preview(preview) => {
+                let inside = place.w - 2. * BOX_PAD - 2.;
+                self.preview_body(panel, preview, id, inside, cx)
+            }
             Body::Diff(diff) => self.diff_body(panel, diff, place.w >= LIST_FROM, id, cx),
         };
 
@@ -731,7 +743,7 @@ impl AiConsole {
         }
 
         // The name and the path each end in "…" when the row is too narrow, like a browser row.
-        let room = px(super::ROW_NAME_WIDTH);
+        let room = px(super::row_name_width());
         let label = super::ellipsized(&panel.label(), room, super::UI, cx);
         let name = div().flex().gap_2().child(sign).child(label);
         let path = panel.path().display().to_string();
@@ -768,6 +780,7 @@ impl AiConsole {
         panel: &Panel,
         preview: &Preview,
         id: u64,
+        inside: f32,
         cx: &mut Context<Self>,
     ) -> (String, Div) {
         let size = size_text(preview.bytes);
@@ -781,10 +794,13 @@ impl AiConsole {
                     false => format!("{size}, {} lines", lines.len()),
                 };
                 let width = lines.len().to_string().len();
+                // The letters that fit after the line number, so a long line ends in "…".
+                let cell = super::media::cell_width().max(1.);
+                let fit = ((inside / cell).floor() as usize).saturating_sub(width + 2).max(1);
                 let shown = lines.iter().enumerate().skip(panel.top).take(panel.rows.get());
                 let rows = shown.map(|(at, line)| {
                     let number = format!("{:>width$}  ", at + 1);
-                    let line: String = line.chars().take(LINE_MAX).collect();
+                    let line = cut_to(&line.chars().take(LINE_MAX).collect::<String>(), fit);
                     div()
                         .h(px(row_h))
                         .flex()
@@ -956,6 +972,14 @@ fn size_text(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_too_long_for_the_box_ends_in_an_ellipsis() {
+        assert_eq!(cut_to("abcdef", 4), "abc…");
+        assert_eq!(cut_to("abcd", 4), "abcd");
+        assert_eq!(cut_to("abc", 4), "abc");
+        assert_eq!(cut_to("abcdef", 0), "…");
+    }
 
     const UNSTAGED: &str = "diff --git a/src/one.rs b/src/one.rs\n\
 index 111..222 100644\n--- a/src/one.rs\n+++ b/src/one.rs\n\

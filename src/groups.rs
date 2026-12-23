@@ -21,8 +21,8 @@ use crate::cli::{number_param, text_param};
 use crate::menu::{Act, Target};
 use crate::sidebar::{Mark, ui_face};
 use crate::{
-    AiConsole, DraggedWorkspace, SELECTED, SIDEBAR_OPEN, TEXT, Workspace, color_after, ellipsized,
-    icon, rgb,
+    AiConsole, DraggedWorkspace, SELECTED, TEXT, Workspace, color_after, ellipsized, icon, rgb,
+    sidebar_open_width,
 };
 
 /// A group of workspaces in the sidebar.
@@ -360,7 +360,7 @@ impl AiConsole {
         // the pin.
         let pin = group.pinned.then(|| div().flex_none().text_color(rgb(0xf5c542)).child("★"));
         let star = if pin.is_some() { 20. } else { 0. };
-        let room = SIDEBAR_OPEN - 16. - 16. - 16. - 40. - 24. - 12. - 4. - star;
+        let room = sidebar_open_width() - 16. - 16. - 16. - 40. - 24. - 12. - 4. - star;
         let count = format!("{}", self.group_size(id));
         let face = ui_face();
         let name = self.name_field(id, ellipsized(&group.name, px(room), face, cx), room, face, cx);

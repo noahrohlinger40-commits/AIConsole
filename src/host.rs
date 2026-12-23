@@ -131,7 +131,9 @@ pub struct Link {
 impl Link {
     pub fn tcp(info: &Info) -> Result<Link, String> {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], info.port));
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        // Loopback answers at once or not at all: a host that left its host.json behind
+        // refuses, and Windows takes about 2 s to say so unless we stop waiting sooner.
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300))
             .map_err(|err| err.to_string())?;
         let _ = stream.set_nodelay(true);
         let read = stream.try_clone().map_err(|err| err.to_string())?;
@@ -721,6 +723,8 @@ pub fn leaving() {
     LEAVING.store(true, Ordering::Relaxed);
 }
 
+const NO_HOST: &str = "no session host is running";
+
 /// A link to the running host, starting it first when `start` is set.
 pub fn connect(settings: &Path, start: bool) -> Result<Link, String> {
     let reach = |info: &Info| {
@@ -731,7 +735,7 @@ pub fn connect(settings: &Path, start: bool) -> Result<Link, String> {
         return Ok(link);
     }
     if !start {
-        return Err("no session host is running".into());
+        return Err(NO_HOST.into());
     }
 
     start_host()?;
@@ -963,6 +967,7 @@ impl ChildKiller for HostKiller {
 pub fn command(args: &[String]) -> i32 {
     let settings = crate::settings_folder();
     let what = args.get(1).map_or("run", String::as_str);
+    let json = args.iter().any(|arg| arg == "--json");
     if what == "run" {
         return run(&settings);
     }
@@ -970,7 +975,8 @@ pub fn command(args: &[String]) -> i32 {
     let mut link = match connect(&settings, false) {
         Ok(link) => link,
         Err(_) if what == "status" => {
-            println!("no session host is running");
+            let said = if json { json!({ "running": false }).to_string() } else { NO_HOST.into() };
+            println!("{said}");
             return 0;
         }
         Err(error) => {
@@ -979,15 +985,20 @@ pub fn command(args: &[String]) -> i32 {
         }
     };
     let result = match what {
-        "status" => link
-            .request(json!({ "op": "ping" }))
-            .map(|r| format!("session host pid {} version {}", r["pid"], r["version"])),
-        "list" => link
-            .request(json!({ "op": "list" }))
-            .map(|r| session_lines(&r)),
-        "stop" => link
-            .request(json!({ "op": "shutdown" }))
-            .map(|_| "session host stopped".to_string()),
+        "status" => link.request(json!({ "op": "ping" })).map(|r| match json {
+            true => {
+                json!({ "running": true, "pid": r["pid"], "version": r["version"] }).to_string()
+            }
+            false => format!("session host pid {} version {}", r["pid"], r["version"]),
+        }),
+        "list" => link.request(json!({ "op": "list" })).map(|r| match json {
+            true => r["sessions"].to_string(),
+            false => session_lines(&r),
+        }),
+        "stop" => link.request(json!({ "op": "shutdown" })).map(|_| match json {
+            true => json!({ "stopped": true }).to_string(),
+            false => "session host stopped".to_string(),
+        }),
         other => Err(format!(
             "unknown host command: {other} (run, status, list, stop)"
         )),
@@ -1045,6 +1056,18 @@ mod tests {
         let (kind, payload) = read_frame(&mut from).unwrap();
         assert_eq!((kind, size_of_payload(&payload)), (SIZE, Some((30, 100))));
         assert!(read_frame(&mut from).is_err());
+    }
+
+    #[test]
+    fn a_host_that_left_its_file_behind_is_given_up_on_at_once() {
+        // A port nothing listens on, as a host.json that outlived its host names.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let gone = Info { port, token: "x".into(), pid: 0 };
+
+        let started = Instant::now();
+        assert!(Link::tcp(&gone).is_err());
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_millis(1000), "waited {waited:?}");
     }
 
     #[test]

@@ -14,6 +14,10 @@ use crate::{AiConsole, Face, Status, ago, button, ellipsized, folder_name, icon,
 
 const FACE: Face = (".SystemUIFont", 14.);
 const DIM: u32 = 0x8b949e;
+
+/// What the Find tab says before a search. It has to fit the panel's default width, where a
+/// longer line was cut off.
+const FIND_HINT: &str = "Enter searches files, panes, agents";
 const EDGE: u32 = 0x30363d;
 const RAISED: u32 = 0x21262d;
 
@@ -270,7 +274,7 @@ impl AiConsole {
         let mut list = div().flex().flex_col();
 
         let status = match (&find.typed.asked, find.typed.busy) {
-            (None, _) => "Type, then Enter searches files, panes and agent sessions".to_string(),
+            (None, _) => FIND_HINT.to_string(),
             (Some(_), true) => "Searching…".to_string(),
             (Some(_), false) => format!(
                 "{} files, {} pane lines, {} sessions",
@@ -973,6 +977,11 @@ impl AiConsole {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_find_hint_fits_the_panel() {
+        assert!(FIND_HINT.chars().count() <= 40, "{FIND_HINT}");
+    }
 
     #[test]
     fn sizes_read_in_the_unit_people_expect() {

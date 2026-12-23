@@ -1309,6 +1309,12 @@ fn check_theme(text: &str) -> Result<(), String> {
         .ok_or_else(|| "not a theme file: it sets no colors".into())
 }
 
+/// The sections of aiconsole.json that code outside the settings window reads.
+pub const READ_SECTIONS: [&str; 12] = [
+    "notifications", "app", "terminal", "keys", "commands", "theme", "ui", "browser", "sidebar",
+    "ssh", "agents", "session",
+];
+
 /// The problems in the settings, one line each: the settings file, the Ghostty config, the
 /// keys, commands and theme, and sections nothing reads.
 pub fn doctor(settings: &str, ghostty: &str, themes: Option<&Path>) -> Vec<String> {
@@ -1320,22 +1326,8 @@ pub fn doctor(settings: &str, ghostty: &str, themes: Option<&Path>) -> Vec<Strin
     match crate::config::read_json(settings) {
         Err(err) => problems.push(format!("aiconsole.json: {err}")),
         Ok(all) => {
-            let known = [
-                "notifications",
-                "app",
-                "terminal",
-                "keys",
-                "commands",
-                "theme",
-                "ui",
-                "browser",
-                "sidebar",
-                "ssh",
-                "agents",
-                "session",
-            ];
             for key in all.as_object().into_iter().flat_map(Map::keys) {
-                if !known.contains(&key.as_str()) {
+                if !READ_SECTIONS.contains(&key.as_str()) {
                     problems.push(format!("aiconsole.json: nothing reads \"{key}\""));
                 }
             }
@@ -1357,6 +1349,20 @@ fn config_problems() -> Vec<String> {
         .and_then(|path| std::fs::read_to_string(path).ok())
         .unwrap_or_default();
     doctor(&settings, &ghostty, Some(&themes_folder()))
+}
+
+/// The setting `key` (SECTION or SECTION.KEY) in the settings file's text. A file that is
+/// missing or empty holds nothing, so every key in it is simply not set.
+fn config_value(text: &str, key: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Err(format!("{key} is not set"));
+    }
+    let all = crate::config::read_json(text)?;
+    let mut value = &all;
+    for part in key.split('.') {
+        value = value.get(part).ok_or_else(|| format!("{key} is not set"))?;
+    }
+    Ok(value.clone())
 }
 
 /// `section.key` as its two parts.
@@ -1602,16 +1608,15 @@ fn settings_command(
                 .get(1)
                 .copied()
                 .ok_or("which key? give SECTION or SECTION.KEY")?;
-            let all = crate::config::read_json(&read(&settings_path))?;
-            let mut value = &all;
-            for part in key.split('.') {
-                value = value.get(part).ok_or_else(|| format!("{key} is not set"))?;
-            }
+            let value = config_value(&read(&settings_path), key)?;
             Ok(("config.get", json!({ "key": key, "value": value })))
         }
         ("config", "set") => {
             let key = words.get(1).copied().ok_or("which key? give SECTION.KEY")?;
             let (section, name) = split_key(key)?;
+            if let Some(problem) = crate::settings_ui::key_problem(section, name) {
+                return Err(problem);
+            }
             let value = typed_value(&words.get(2..).unwrap_or_default().join(" "));
             crate::settings::save(&settings_path, section, name, value.clone())
                 .map_err(|err| err.to_string())?;
@@ -1986,6 +1991,17 @@ pub fn take_off_path(rig: bool, settings: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_missing_or_empty_settings_file_has_no_key_set() {
+        for text in ["", "  \n"] {
+            let said = config_value(text, "terminal.font").unwrap_err();
+            assert_eq!(said, "terminal.font is not set");
+        }
+        let text = r#"{ "terminal": { "font": "Cascadia" } }"#;
+        assert_eq!(config_value(text, "terminal.font").unwrap(), json!("Cascadia"));
+        assert_eq!(config_value(text, "terminal.size").unwrap_err(), "terminal.size is not set");
+    }
 
     fn line(text: &str) -> Vec<String> {
         text.split(' ').map(String::from).collect()
@@ -2548,8 +2564,11 @@ mod tests {
         for (name, usage, what) in crate::cli::every_command() {
             let text = crate::cli::command_help(name).unwrap();
             assert!(text.starts_with(&format!("aiconsole {name}")), "{name}");
-            assert!(text.contains(what), "{name}");
-            assert!(text.contains(usage), "{name}");
+
+            // Long lines wrap, so compare the words, not where the lines break.
+            let squeezed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(squeezed(&text).contains(&squeezed(what)), "{name}");
+            assert!(squeezed(&text).contains(&squeezed(usage)), "{name}");
             assert!(text.contains("--window"), "{name}");
         }
         assert!(crate::cli::command_help("nope").is_none());

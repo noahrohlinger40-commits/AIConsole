@@ -149,6 +149,21 @@ fn first_line(items: &[Item]) -> usize {
 
 // 26.2 The menus
 
+/// The right sidebar and each of its panels, as the ☰ menu lists them.
+fn right_sidebar_items() -> Vec<Item> {
+    use crate::dock::Panel;
+
+    let panel = |label: &str, panel: Panel| Item::keyed(label, Shortcut::Dock(Some(panel)));
+    vec![
+        Item::keyed("Right sidebar", Shortcut::Dock(None)),
+        panel("Search everywhere", Panel::Find),
+        panel("Task manager", Panel::Tasks),
+        panel("Todo list", Panel::Todo),
+        panel("Agent inbox", Panel::Inbox),
+        panel("Vault", Panel::Vault),
+    ]
+}
+
 impl AiConsole {
     fn menu_items(&self, target: Target) -> Vec<Item> {
         match target {
@@ -177,7 +192,7 @@ impl AiConsole {
         } else {
             "Switch to the light theme"
         };
-        vec![
+        let mut items = vec![
             Item::keyed("New window", Shortcut::NewWindow),
             Item::keyed("New workspace", Shortcut::NewWorkspace),
             Item::new("New SSH workspace…", Act::AskSsh),
@@ -186,13 +201,17 @@ impl AiConsole {
             Item::new(theme, Act::SwitchTheme),
             Item::keyed("Full screen", Shortcut::FullScreen),
             Item::sep(),
-            Item::keyed("Right sidebar", Shortcut::Dock(None)),
-            Item::keyed("Task manager", Shortcut::Dock(Some(crate::dock::Panel::Tasks))),
-            Item::keyed("Vault", Shortcut::Dock(Some(crate::dock::Panel::Vault))),
+            Item::keyed("Canvas layout", Shortcut::Canvas),
+            Item::keyed("Start a saved layout", Shortcut::SelectLayout),
+            Item::sep(),
+        ];
+        items.extend(right_sidebar_items());
+        items.extend([
             Item::sep(),
             Item::new("Check for updates", Act::CheckUpdates),
             Item::keyed("Quit", Shortcut::Quit),
-        ]
+        ]);
+        items
     }
 
     fn workspace_items(&self, id: u64) -> Vec<Item> {
@@ -502,7 +521,8 @@ impl AiConsole {
     /// The strip above the panes: ☰ for the app's menu, then the name of the workspace on
     /// screen.
     pub fn top_bar(&self, width: f32, cx: &mut Context<Self>) -> Div {
-        let sidebar = if self.sidebar_open { crate::SIDEBAR_OPEN } else { crate::SIDEBAR_CLOSED };
+        let sidebar =
+            if self.sidebar_open { crate::sidebar_open_width() } else { crate::SIDEBAR_CLOSED };
         let at = gpui::point(px(sidebar + 4.), px(TOP_BAR));
 
         let menu = div()
@@ -681,6 +701,15 @@ mod tests {
             Item::new("d", Act::Copy).off(),
             Item::new("e", Act::Paste),
         ]
+    }
+
+    #[test]
+    fn the_app_menu_reaches_every_panel_with_a_key() {
+        let items = right_sidebar_items();
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        for panel in ["Search everywhere", "Todo list", "Agent inbox", "Task manager", "Vault"] {
+            assert!(labels.contains(&panel), "{panel} is missing: {labels:?}");
+        }
     }
 
     #[test]

@@ -30,8 +30,8 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use gpui::{Context, Div, div, prelude::*};
-use serde_json::Value;
+use gpui::{Context, Div, div, prelude::*, px};
+use serde_json::{Value, json};
 
 use crate::{AiConsole, config, rgb, settings_file, settings_folder, shell};
 
@@ -109,9 +109,21 @@ pub fn is_offer(channel: Channel, found: &Found, current: &str, installed: &str)
 /// setting (and nothing else).
 pub fn base_for(override_url: Option<&str>) -> String {
     match override_url {
-        Some(url) if url.starts_with("http://127.0.0.1") => url.trim_end_matches('/').to_string(),
+        Some(url) if is_this_pc(url) => url.trim_end_matches('/').to_string(),
         _ => BASE.to_string(),
     }
+}
+
+/// True when the address is http on exactly 127.0.0.1 or localhost, with any port.
+fn is_this_pc(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+
+    let port_ok = port.bytes().all(|b| b.is_ascii_digit());
+    port_ok && (host == "127.0.0.1" || host == "localhost")
 }
 
 fn base() -> String {
@@ -325,6 +337,15 @@ pub fn pill() -> Pill {
     PILL.lock().map(|now| now.clone()).unwrap_or(Pill::None)
 }
 
+/// The height the pill's row takes from the panes below it: 8 above and a pill 28 high. The
+/// row has exactly this height, so the pane area can give it up.
+const PILL_ROOM: f32 = 36.;
+
+/// How much of the window's height the update pill takes, when it shows.
+pub fn room_for(showing: bool) -> f32 {
+    if showing { PILL_ROOM } else { 0. }
+}
+
 /// The words on the pill.
 pub fn pill_words(pill: &Pill) -> Option<String> {
     match pill {
@@ -337,6 +358,11 @@ pub fn pill_words(pill: &Pill) -> Option<String> {
 }
 
 impl AiConsole {
+    /// The height the pill's row takes from the pane area, none while there is no pill.
+    pub fn update_room(&self) -> f32 {
+        room_for(pill_words(&pill()).is_some() || self.update.is_some())
+    }
+
     /// The look of the check at start: ask once, a few seconds after the window opens, and
     /// show the pill when there is something to install.
     pub fn check_for_update(&mut self, cx: &mut Context<Self>) {
@@ -374,6 +400,9 @@ impl AiConsole {
                 div()
                     .px_4()
                     .pt_2()
+                    .h(px(PILL_ROOM))
+                    .flex_none()
+                    .overflow_hidden()
                     .text_color(rgb(crate::RING))
                     .child(words),
             );
@@ -382,7 +411,9 @@ impl AiConsole {
         let mut sign = div()
             .id("update-pill")
             .px_3()
-            .py_1()
+            .h(px(PILL_ROOM - 8.))
+            .flex()
+            .items_center()
             .rounded_full()
             .bg(rgb(0x1f6feb))
             .text_color(rgb(0xffffff))
@@ -398,7 +429,7 @@ impl AiConsole {
                     cx.notify();
                 }));
         }
-        Some(div().px_4().pt_2().flex().child(sign))
+        Some(div().px_4().pt_2().h(px(PILL_ROOM)).flex_none().flex().child(sign))
     }
 
     /// A click on the pill: install an offer, try a failure again, restart after an install.
@@ -436,12 +467,19 @@ impl AiConsole {
 
 /// `aiconsole update [check|install] [--channel stable|nightly]`
 pub fn command_text(args: &[String]) -> Result<String, String> {
+    command_at(&base(), args)
+}
+
+/// `command_text` against the release server at `base`.
+fn command_at(base: &str, args: &[String]) -> Result<String, String> {
     let mut what = "check";
+    let mut json = false;
     let mut chosen = channel();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         match word.as_str() {
             "check" | "install" => what = if word == "check" { "check" } else { "install" },
+            "--json" => json = true,
             "--channel" => {
                 chosen = match words.next().map(String::as_str) {
                     Some("nightly") => Channel::Nightly,
@@ -457,9 +495,16 @@ pub fn command_text(args: &[String]) -> Result<String, String> {
         }
     }
 
-    let found = fetch(&base(), chosen)?;
+    let found = fetch(base, chosen)?;
     let current = env!("CARGO_PKG_VERSION");
-    if !is_offer(chosen, &found, current, &installed_stamp()) {
+    let offered = is_offer(chosen, &found, current, &installed_stamp());
+    if json && what == "check" {
+        let said = json!({
+            "current": current, "latest": found.tag, "update": offered, "page": found.page,
+        });
+        return Ok(said.to_string());
+    }
+    if !offered {
         return Ok(format!(
             "AIConsole {current} is up to date on the {chosen:?} channel ({})",
             found.tag
@@ -606,10 +651,18 @@ mod tests {
             "http://127.0.0.1:8080/repo"
         );
         assert_eq!(base_for(Some("https://evil.example/x")), BASE);
-        assert_eq!(
-            base_for(Some("http://127.0.0.1.evil.example")),
-            "http://127.0.0.1.evil.example"
-        );
+        for bad in [
+            "http://127.0.0.1.evil.example",
+            "http://localhost.evil.example/x",
+            "http://127.0.0.1@evil.example/",
+            "http://127.0.0.1:80@evil.example/",
+            "http://127.0.0.1:x/",
+            "https://127.0.0.1/",
+        ] {
+            assert_eq!(base_for(Some(bad)), BASE, "{bad}");
+        }
+        assert_eq!(base_for(Some("http://localhost:9/x")), "http://localhost:9/x");
+        assert_eq!(base_for(Some("http://127.0.0.1")), "http://127.0.0.1");
         assert_eq!(base_for(None), BASE);
     }
 
@@ -724,6 +777,23 @@ mod tests {
         assert!(swap_in(&folder.join("missing.exe"), &exe).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the running one");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_pill_takes_room_from_the_panes_only_while_it_shows() {
+        assert_eq!(room_for(false), 0.);
+        assert_eq!(room_for(true), PILL_ROOM);
+    }
+
+    #[test]
+    fn a_check_prints_json_when_asked() {
+        let port = release_server("v99.0.0", b"x", String::new(), false);
+        let base = format!("http://127.0.0.1:{port}");
+
+        let args = ["check".to_string(), "--json".to_string()];
+        let said: Value = serde_json::from_str(&command_at(&base, &args).unwrap()).unwrap();
+        assert_eq!(said["latest"], "v99.0.0");
+        assert_eq!(said["update"], true);
     }
 
     #[test]
