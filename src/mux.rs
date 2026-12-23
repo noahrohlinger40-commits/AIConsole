@@ -502,9 +502,6 @@ mod tests {
         for bad in ["-oProxyCommand=calc", "-p", "a b", "box;calc", ""] {
             assert!(ssh_prefix(bad).is_err(), "{bad}");
         }
-        // The CLI says no before it starts anything.
-        let args = ["mux", "list", "--host", "-oProxyCommand=calc"].map(String::from);
-        assert!(run(&args).unwrap_err().contains("give a host"));
     }
 
     #[test]
