@@ -638,25 +638,19 @@ impl AiConsole {
         let Some(prompt) = &mut self.prompt else {
             return;
         };
-        let plain = !keystroke.modifiers.control && !keystroke.modifiers.alt;
         prompt.error = None;
 
         match keystroke.key.as_str() {
             "escape" => self.prompt = None,
             "enter" => self.connect_typed(cx),
-            "backspace" => {
-                prompt.typed.pop();
-            }
-            "space" if plain => prompt.typed.push(' '),
             "v" if keystroke.modifiers.control => {
                 let text = cx.read_from_clipboard().and_then(|item| item.text());
                 let line = text.and_then(|text| text.lines().next().map(str::to_string));
                 prompt.typed.push_str(line.unwrap_or_default().trim());
             }
-            _ if plain => prompt
-                .typed
-                .push_str(keystroke.key_char.as_deref().unwrap_or_default()),
-            _ => {}
+            _ => {
+                crate::dock::edit(&mut prompt.typed, keystroke);
+            }
         }
     }
 

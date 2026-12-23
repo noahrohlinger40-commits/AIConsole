@@ -884,10 +884,6 @@ impl AiConsole {
                         self.change(at, value);
                     }
                 }
-                "backspace" => {
-                    typed.pop();
-                }
-                "space" if plain => typed.push(' '),
                 "v" if keystroke.modifiers.control => {
                     let line = cx.read_from_clipboard().and_then(|item| item.text());
                     typed.push_str(
@@ -897,8 +893,9 @@ impl AiConsole {
                             .trim(),
                     );
                 }
-                _ if plain => typed.push_str(keystroke.key_char.as_deref().unwrap_or_default()),
-                _ => {}
+                _ => {
+                    crate::dock::edit(typed, keystroke);
+                }
             }
             return;
         }
@@ -1467,20 +1464,14 @@ impl AiConsole {
         let Some(find) = &mut self.set.find else {
             return;
         };
-        let plain = !keystroke.modifiers.control && !keystroke.modifiers.alt;
         match keystroke.key.as_str() {
             "escape" => self.set.find = None,
             "enter" => self.find_enter(cx),
             "up" => find.selected = find.selected.saturating_sub(1),
             "down" => find.selected = (find.selected + 1).min(find.hits.len().saturating_sub(1)),
-            "backspace" => {
-                find.typed.pop();
+            _ => {
+                crate::dock::edit(&mut find.typed, keystroke);
             }
-            "space" if plain => find.typed.push(' '),
-            _ if plain => find
-                .typed
-                .push_str(keystroke.key_char.as_deref().unwrap_or_default()),
-            _ => {}
         }
     }
 

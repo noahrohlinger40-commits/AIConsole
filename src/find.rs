@@ -155,7 +155,6 @@ impl LiveChat {
         let Some(find) = &mut self.find else {
             return false;
         };
-        let plain = !keystroke.modifiers.control && !keystroke.modifiers.alt;
         let mut query = find.query.clone();
 
         match keystroke.key.as_str() {
@@ -164,23 +163,12 @@ impl LiveChat {
                 return true;
             }
             "enter" => find.step(&self.terminal, !keystroke.modifiers.shift),
-            "backspace" => {
-                query.pop();
-                find.set_query(&self.terminal, query);
-            }
-            "space" if plain => {
-                query.push(' ');
-                find.set_query(&self.terminal, query);
-            }
-            _ if plain => {
-                let typed = keystroke.key_char.as_deref().unwrap_or_default();
-                if typed.is_empty() {
+            _ => {
+                if !crate::dock::edit(&mut query, keystroke) {
                     return false;
                 }
-                query.push_str(typed);
                 find.set_query(&self.terminal, query);
             }
-            _ => return false,
         }
 
         self.screen = self.reader.read(&self.terminal);
