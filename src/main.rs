@@ -3503,6 +3503,8 @@ struct AiConsole {
     token: String,
     /// A second secret for remote hosts' helpers: it opens notices and hook news only.
     relay_token: String,
+    /// The chats ssh gave a tunnel to; only they may use the relay token.
+    relay_chats: ssh::RelayChats,
     /// A toast rings this with its chat's id when it is clicked.
     clicked: Sender<u64>,
     /// Every notification, newest last, for the panel (see 11a).
@@ -3553,7 +3555,8 @@ impl AiConsole {
         let (clicked, clicks) = async_channel::unbounded();
         let token = cli::new_token();
         let relay_token = cli::new_token();
-        let hooks = listen_with_relay(&token, &relay_token);
+        let relay_chats = ssh::RelayChats::default();
+        let hooks = listen_with_relay(&token, &relay_token, relay_chats.clone());
         let (alerts, deliveries) = Alerts::new(window);
 
         let mut console = Self {
@@ -3581,6 +3584,7 @@ impl AiConsole {
             port: hooks.as_ref().map(|(port, ..)| *port),
             token,
             relay_token,
+            relay_chats,
             clicked,
             notes: Vec::new(),
             notes_open: false,
@@ -6100,12 +6104,12 @@ fn record_port(settings: &Path, port: u16, token: &str, window: u32) {
 /// is instead a command channel (see 14), served on its own thread.
 #[cfg(test)]
 fn listen_for_hooks(token: &str) -> Option<Listening> {
-    listen_with_relay(token, "")
+    listen_with_relay(token, "", ssh::RelayChats::default())
 }
 
 /// `listen_for_hooks`, and a second token for a remote host's helper (see ssh.rs 4). It opens
 /// only hook news and notices, never the commands, so a host never holds the full token.
-fn listen_with_relay(token: &str, relay: &str) -> Option<Listening> {
+fn listen_with_relay(token: &str, relay: &str, on_host: ssh::RelayChats) -> Option<Listening> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let port = listener.local_addr().ok()?.port();
     let (doorbell, news) = async_channel::unbounded();
@@ -6124,8 +6128,9 @@ fn listen_with_relay(token: &str, relay: &str) -> Option<Listening> {
             // Each connection gets its own thread, so one that never finishes sending
             // can't stop the ones after it.
             let (doorbell, commands) = (doorbell.clone(), commands.clone());
-            let (token, relay) = (token.clone(), relay.clone());
+            let (token, relay, on_host) = (token.clone(), relay.clone(), on_host.clone());
             std::thread::spawn(move || {
+                let on_host = |chat: u64| on_host.lock().is_ok_and(|known| known.contains(&chat));
                 let _served = served;
                 let mut reader = std::io::BufReader::new(connection);
                 let Some(first) = read_line_within(&mut reader, FIRST_LINE_WAIT) else {
@@ -6134,7 +6139,7 @@ fn listen_with_relay(token: &str, relay: &str) -> Option<Listening> {
 
                 if first.starts_with('{') {
                     // A notice from a remote host names the relay token and takes no reply.
-                    if let Some(notice) = ssh::relayed_notice(&first, &relay) {
+                    if let Some(notice) = ssh::relayed_notice(&first, &relay, &on_host) {
                         let _ = doorbell.send_blocking(notice);
                         return;
                     }
@@ -6144,7 +6149,9 @@ fn listen_with_relay(token: &str, relay: &str) -> Option<Listening> {
 
                 // Hook news must name this run's token, like a command does.
                 let named = hook_chat(&first, &token);
-                let Some(chat) = named.or_else(|| hook_chat(&first, &relay).filter(|_| !relay.is_empty())) else {
+                let relayed = hook_chat(&first, &relay);
+                let relayed = relayed.filter(|&chat| !relay.is_empty() && on_host(chat));
+                let Some(chat) = named.or(relayed) else {
                     return;
                 };
                 let mut json = String::new();
