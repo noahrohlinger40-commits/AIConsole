@@ -20,6 +20,7 @@ use gpui::{Context, Div, Keystroke, div, prelude::*, px, relative, rgb};
 use serde_json::{Value, json};
 
 use super::browser::{self, Later};
+use super::agentcli;
 use super::{
     AiConsole, CLAUDE, CODEX, Dir, MAX_CHATS, Node, Status, TOOLS, Tool, chat_command,
     settings_folder, shell_command, short,
@@ -312,6 +313,10 @@ impl AiConsole {
 
             // Workspace groups (see groups.rs).
             group if group.starts_with("workspace_group.") => self.group_call(group, params, cx),
+
+            // Agent messages, sessions, forks and resume bindings (see 30).
+            agent if agent.starts_with("agent.") || agent.starts_with("session.")
+                || agent.starts_with("surface.resume.") => self.agent_method(agent, params, cx),
 
             // Windows, the URL scheme and full screen (see 22).
             window if window.starts_with("window.") => self.window_method(window, params, cx),
@@ -742,6 +747,26 @@ const HELP: &[(&str, &str, &str)] = &[
     ("image", "FILE [--cols N] [--rows N]", "draw a picture in a pane (kitty graphics)"),
     ("preview", "FILE", "show a text file (line numbers) or a picture in a new tab"),
     ("diff", "[FOLDER]", "show the git diff of a folder, staged and unstaged, in a new tab"),
+    (
+        "agent",
+        "message --to N TEXT|inbox [--peek]|sessions",
+        "leave a message for another pane's agent, read yours, list sessions",
+    ),
+    ("sessions", "", "list every agent session by pane"),
+    (
+        "session",
+        "export FILE|import FILE|move --to N|list",
+        "save the open workspaces, open a saved file, continue a session in another pane",
+    ),
+    ("fork", "[right|down|left|up]", "continue this pane's agent session as a copy in a new split"),
+    ("handoff", "[--to AGENT]", "start another agent on this pane's work, with notes"),
+    (
+        "surface",
+        "resume set|show|clear|run [--checkpoint C --shell CMD --kind K]",
+        "what this pane starts again with after a restart",
+    ),
+    ("hooks", "setup|uninstall [AGENT]", "add the hooks that show an agent's status here"),
+    ("skills", "install|uninstall|list", "teach Claude and Codex the aiconsole commands"),
     ("completion", "powershell", "print the PowerShell tab-completion script"),
     ("help", "", "print this list"),
 ];
@@ -752,7 +777,7 @@ pub fn is_command(word: &str) -> bool {
 }
 
 /// Flags that stand alone; every other `--name` takes the next word as its value.
-const SWITCHES: [&str; 5] = ["json", "scrollback", "paste", "all", "close-workspaces"];
+const SWITCHES: [&str; 6] = ["json", "scrollback", "paste", "all", "close-workspaces", "peek"];
 
 /// The text `aiconsole --help` prints.
 pub fn help_text() -> String {
@@ -1009,6 +1034,9 @@ pub fn build_call(
         "select-workspace" => ("workspace.select", json!({ "workspace": workspace()? })),
         "close-workspace" => ("workspace.close", json!({ "workspace": workspace()? })),
         "workspace-group" => return group_call_line(&words, &flags, want_json),
+        "agent" | "sessions" | "session" | "fork" | "handoff" | "surface" => {
+            return agentcli::call_line(command, &words, &flags, chat, folder, want_json);
+        }
 
         // The windows commands that are not about all windows at once run in main (see 22).
         "new-window" => ("window.new", json!({})),
@@ -1134,7 +1162,7 @@ pub fn render(method: &str, result: &Value) -> String {
         "sidebar.list_status" => status_lines(result),
         "sidebar.list_log" => log_lines(result),
         "sidebar.state" => state_text(result),
-        _ => "ok".into(),
+        other => agentcli::render(other, result).unwrap_or_else(|| "ok".into()),
     }
 }
 
@@ -1619,12 +1647,20 @@ fn parse_color(name: &str) -> Option<u32> {
 
 /// A status pill on a pane's row: `set-status build ok --icon hammer --color green`.
 #[derive(Clone, Debug, PartialEq)]
-struct Pill {
+pub(crate) struct Pill {
     key: String,
     value: String,
     icon: String,
     color: String,
     priority: i64,
+}
+
+impl Pill {
+    /// A plain pill: a key and its words.
+    pub(crate) fn new(key: &str, value: &str) -> Self {
+        let (icon, color) = (String::new(), String::new());
+        Self { key: key.into(), value: value.into(), icon, color, priority: 0 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1650,7 +1686,7 @@ pub struct SideState {
 
 impl SideState {
     /// A pill with a key already here replaces it, so a script can keep updating one.
-    fn set_status(&mut self, pill: Pill) {
+    pub(crate) fn set_status(&mut self, pill: Pill) {
         match self.pills.iter_mut().find(|old| old.key == pill.key) {
             Some(old) => *old = pill,
             None => self.pills.push(pill),
@@ -1802,7 +1838,7 @@ impl AiConsole {
     ) -> Result<Value, String> {
         match method {
             "system.capabilities" => {
-                let methods = [METHODS, &browser::METHODS].concat();
+                let methods = [METHODS, &browser::METHODS, agentcli::METHODS].concat();
                 Ok(json!({
                     "name": "aiconsole", "protocol": 1, "transport": "tcp+token",
                     "methods": methods,
@@ -2087,7 +2123,7 @@ impl AiConsole {
 
     /// Split a pane toward `direction` and start a terminal in the new half, in whichever
     /// workspace holds the pane, without bringing that workspace on screen.
-    fn pane_split(&mut self, params: &Value, cx: &mut Context<Self>) -> Result<Value, String> {
+    pub(crate) fn pane_split(&mut self, params: &Value, cx: &mut Context<Self>) -> Result<Value, String> {
         let dir = direction_named(text_param(params, "direction")?)?;
         let target = match self.opt_chat(params)? {
             Some(chat) => chat,
@@ -2741,13 +2777,20 @@ mod tests {
                 "uninstall",
                 "check-update",
                 "default-terminal",
+                // These need a word after them; agentcli.rs tests their calls.
+                "agent",
+                "session",
+                "surface",
+                "hooks",
+                "skills",
             ];
             if matches!(*name, "help" | "completion") || local.contains(name) {
                 continue;
             }
             let built = build_call(&args, Some("1"), "");
             let (method, ..) = built.unwrap_or_else(|e| panic!("{name}: {e}"));
-            let known = METHODS.contains(&method) || browser::METHODS.contains(&method);
+            let known = METHODS.contains(&method) || browser::METHODS.contains(&method)
+                || agentcli::METHODS.contains(&method);
             assert!(known, "{name} -> {method} is not in METHODS");
             assert!(is_command(name));
         }

@@ -93,6 +93,19 @@ pub fn offset_at(total: u64, len: u64, track: f32, top: f32) -> usize {
     (share * (total - len) as f32).round() as usize
 }
 
+/// The color of a rail tick.
+const RAIL: u32 = 0xe3b341cc;
+
+/// Where on a track `track` tall each marked row of `total` goes. A row past the end (the
+/// scrollback was trimmed) has no tick.
+pub fn rail_ticks(marks: &[u64], total: u64, track: f32) -> Vec<f32> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let ticks = marks.iter().filter(|&&row| row < total);
+    ticks.map(|&row| (track * row as f32 / total as f32).min(track - 2.).max(0.)).collect()
+}
+
 impl LiveChat {
     /// The scrollbar's track in the window: its top and height in pixels.
     fn bar_track(&self) -> (f32, f32) {
@@ -147,6 +160,11 @@ impl LiveChat {
             .rounded_full()
             .bg(rgba(color));
 
+        // The turn rail: a tick where each prompt sent to an agent went in (see 30).
+        let ticks = rail_ticks(&self.agent_state.marks, bar.total, track).into_iter().map(|top| {
+            div().absolute().top(px(top)).left(px(0.)).w(px(11.)).h(px(2.)).bg(rgba(RAIL))
+        });
+
         // A wider strip than the thumb takes the mouse, so it is easy to hit.
         Some(
             div()
@@ -156,6 +174,7 @@ impl LiveChat {
                 .right(px(0.))
                 .w(px(11.))
                 .h(px(track))
+                .children(ticks)
                 .child(grip)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -872,6 +891,13 @@ mod tests {
         assert_eq!(line_span(&screen, 0), (0, 1));
         assert_eq!(line_span(&screen, 1), (0, 1));
         assert_eq!(line_span(&screen, 2), (2, 2));
+    }
+
+    #[test]
+    fn the_turn_rail_puts_a_tick_at_each_prompts_row() {
+        assert_eq!(rail_ticks(&[0, 50, 99], 100, 200.), vec![0., 100., 198.]);
+        assert_eq!(rail_ticks(&[150], 100, 200.), Vec::<f32>::new(), "trimmed away");
+        assert!(rail_ticks(&[1], 0, 200.).is_empty());
     }
 
     #[test]

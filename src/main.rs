@@ -50,6 +50,8 @@
 // it, because that is where error messages show while building.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agentcli;
+mod agentkit;
 mod agents;
 mod browser;
 mod cli;
@@ -1576,6 +1578,8 @@ struct LiveChat {
     generation: u32,
     /// Turns iTerm2's inline images into kitty ones before Ghostty reads them (see 27).
     inline_images: media::Rewriter,
+    /// Messages from other agents, resume bindings, the turn rail and retries (see 30).
+    agent_state: agentcli::AgentState,
 }
 
 impl LiveChat {
@@ -1644,6 +1648,7 @@ impl LiveChat {
             asleep: false,
             generation: 0,
             inline_images: media::Rewriter::new(),
+            agent_state: agentcli::AgentState::default(),
         }
     }
 
@@ -3474,6 +3479,7 @@ impl AiConsole {
                 while let Ok((chat, json)) = news.recv().await {
                     let _ = this.update_in(cx, |console, _window, cx| {
                         console.hook_news(chat, &json);
+                        console.agent_news(chat, &json, cx);
                         cx.notify();
                     });
                 }
@@ -4148,6 +4154,10 @@ impl AiConsole {
             ("CMUX_SURFACE_ID", id.to_string()),
             ("CMUX_WORKSPACE_ID", workspace.to_string()),
             ("TERM_PROGRAM", "aiconsole".to_string()),
+            ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION").to_string()),
+            // Ghostty draws every color, so programs may use all of them.
+            ("COLORTERM", "truecolor".to_string()),
+            ("TERM", "xterm-256color".to_string()),
         ];
         if let Some(port) = self.port {
             env.push(("AICONSOLE_PORT", port.to_string()));
@@ -7233,6 +7243,7 @@ fn main() {
             return;
         }
         Some("hooks") => std::process::exit(agents::hooks_command(&args)),
+        Some("skills") => std::process::exit(agentcli::skills_command(&args)),
 
         // An aiconsole:// link (see 22): the app that is running follows it; with none
         // running, this run starts the app and follows it there.
