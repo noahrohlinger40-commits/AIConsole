@@ -31,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 use super::{
-    AiConsole, BACKGROUND, TEXT, button, cli, config, defterm, mid_turn, note_settings,
-    settings_folder, window_hwnd,
+    ASK_OVER_PANE, AiConsole, ask_card, ask_click, button, cli, config, defterm, mid_turn,
+    note_settings, settings_folder, window_hwnd,
 };
 
 /// Whether this is the test rig (AICONSOLE_NO_TOASTS set).
@@ -306,44 +306,15 @@ impl AiConsole {
 
         let leave = button("leave-anyway", "Leave (Enter)")
             .text_color(rgb(super::CLOSE_HOVER))
-            .on_click(cx.listener(|console, _, _, cx| {
-                console.leaving_key("enter", cx);
-                cx.stop_propagation();
-                cx.notify();
+            .on_click(ask_click(cx, false, |console, cx| {
+                console.leaving_key("enter", cx)
             }));
-        let stay = button("stay-open", "Stay (Esc)").on_click(cx.listener(|console, _, _, cx| {
-            console.leaving_key("escape", cx);
-            cx.stop_propagation();
-            cx.notify();
-        }));
+        let stay =
+            button("stay-open", "Stay (Esc)").on_click(ask_click(cx, false, |console, cx| {
+                console.leaving_key("escape", cx)
+            }));
 
-        let card = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(0xf5c542))
-            .bg(rgb(0x161b22))
-            .text_color(rgb(TEXT))
-            .max_w_full()
-            .child(question)
-            .child(div().flex().flex_wrap().gap_2().child(leave).child(stay));
-
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .p_2()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui::Hsla::from(rgb(BACKGROUND)).opacity(0.85))
-                .child(card),
-        )
+        Some(ask_card(question, leave, stay, ASK_OVER_PANE))
     }
 
     /// The count the question names: this window's, or every window's when quitting.

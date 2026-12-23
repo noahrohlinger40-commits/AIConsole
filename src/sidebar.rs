@@ -24,8 +24,9 @@ use crate::cli::number_param;
 use crate::groups::{Line, sidebar_lines};
 use crate::menu::{Act, Item};
 use crate::{
-    AiConsole, CLOSE_HOVER, Face, Layout, MAX_CHATS, RING, TEXT, UI, Workspace, button, config,
-    ellipsized, home_folder, mid_turn, note_settings, reorder_target, rgb, settings,
+    AiConsole, AskShape, CLOSE_HOVER, Face, Layout, MAX_CHATS, RING, TEXT, UI, Workspace, ask_card,
+    ask_click, button, config, ellipsized, home_folder, mid_turn, note_settings, reorder_target,
+    rgb, settings,
 };
 
 // 29.1 Settings
@@ -594,47 +595,22 @@ impl AiConsole {
 
         let yes = button("ask-yes", "Close (Enter)")
             .text_color(rgb(CLOSE_HOVER))
-            .on_click(cx.listener(|console, _, window, cx| {
-                console.answer(true, cx);
-                window.focus(&console.focus);
-                cx.stop_propagation();
-                cx.notify();
-            }));
-        let no =
-            button("ask-no", "Keep it (Esc)").on_click(cx.listener(|console, _, window, cx| {
-                console.answer(false, cx);
-                window.focus(&console.focus);
-                cx.stop_propagation();
-                cx.notify();
-            }));
+            .on_click(ask_click(cx, true, |console, cx| console.answer(true, cx)));
+        let no = button("ask-no", "Keep it (Esc)")
+            .on_click(ask_click(cx, true, |console, cx| console.answer(false, cx)));
 
-        let card = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .w(px(460.))
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(0xf5c542))
-            .bg(rgb(0x161b22))
-            .text_color(rgb(TEXT))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(self.question(ask))
-            .child(div().flex().flex_wrap().gap_2().child(yes).child(no));
-
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui::Hsla::from(rgb(crate::BACKGROUND)).opacity(0.7))
-                .child(card),
-        )
+        Some(ask_card(
+            self.question(ask),
+            yes,
+            no,
+            AskShape {
+                width: Some(460.),
+                max_full: false,
+                inset: false,
+                shade: 0.7,
+                catch_clicks: true,
+            },
+        ))
     }
 }
 

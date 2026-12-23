@@ -376,6 +376,88 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
         .child(label.into())
 }
 
+/// How a yes or no card sits in its window: its width, whether it stays inside the pane,
+/// whether the shade has a margin, how dark the shade is, and whether a click on the card
+/// itself is kept from reaching what lies under it.
+struct AskShape {
+    width: Option<f32>,
+    max_full: bool,
+    inset: bool,
+    shade: f32,
+    catch_clicks: bool,
+}
+
+/// The shape of the question over one pane: it never grows past the pane.
+const ASK_OVER_PANE: AskShape = AskShape {
+    width: None,
+    max_full: true,
+    inset: true,
+    shade: 0.85,
+    catch_clicks: false,
+};
+
+/// A yes or no question over a dim window: the words, then the two buttons.
+fn ask_card(
+    question: impl IntoElement,
+    yes: Stateful<Div>,
+    no: Stateful<Div>,
+    shape: AskShape,
+) -> Div {
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(0xf5c542))
+        .bg(rgb(0x161b22))
+        .text_color(rgb(TEXT));
+    if let Some(width) = shape.width {
+        card = card.w(px(width));
+    }
+    if shape.max_full {
+        card = card.max_w_full();
+    }
+    if shape.catch_clicks {
+        card = card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+    let card = card
+        .child(question)
+        .child(div().flex().flex_wrap().gap_2().child(yes).child(no));
+
+    let mut shade = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::Hsla::from(rgb(BACKGROUND)).opacity(shape.shade));
+    if shape.inset {
+        shade = shade.p_2();
+    }
+    shade.child(card)
+}
+
+/// What a click on one of a card's buttons does: `act`, then back to the terminal when
+/// `refocus`, then the click goes no further and the window redraws.
+fn ask_click(
+    cx: &mut Context<AiConsole>,
+    refocus: bool,
+    act: impl Fn(&mut AiConsole, &mut Context<AiConsole>) + 'static,
+) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |console, _, window, cx| {
+        act(console, cx);
+        if refocus {
+            window.focus(&console.focus);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    })
+}
+
 /// A small clickable sign on a row or a box's top line, like ✎ or the split signs.
 /// It takes the `hover` color under the mouse (gpui allows only one hover look).
 fn icon(id: impl Into<ElementId>, sign: &'static str, hover: u32) -> Stateful<Div> {
@@ -8024,20 +8106,14 @@ impl AiConsole {
 
         let close = button(("close-anyway", id as usize), "Close (Enter)")
             .text_color(rgb(CLOSE_HOVER))
-            .on_click(cx.listener(move |console, _, window, cx| {
+            .on_click(ask_click(cx, true, move |console, cx| {
                 console.alerts.closing = None;
                 console.close_chat(id, cx);
-                window.focus(&console.focus);
-                cx.stop_propagation();
-                cx.notify();
             }));
-        let keep = button(("keep-open", id as usize), "Keep it (Esc)").on_click(cx.listener(
-            |console, _, window, cx| {
-                console.alerts.closing = None;
-                window.focus(&console.focus);
-                cx.stop_propagation();
-                cx.notify();
-            },
+        let keep = button(("keep-open", id as usize), "Keep it (Esc)").on_click(ask_click(
+            cx,
+            true,
+            |console, _| console.alerts.closing = None,
         ));
 
         let name = name.unwrap_or_default();
@@ -8050,33 +8126,9 @@ impl AiConsole {
         } else {
             format!("Close {name}?")
         };
-        let card = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(0xf5c542))
-            .bg(rgb(0x161b22))
-            .text_color(rgb(TEXT))
-            .max_w_full()
-            .child(question)
-            .child(div().flex().flex_wrap().gap_2().child(close).child(keep));
 
         // The card never grows past the pane: its words wrap and its buttons stack.
-        let shade = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .p_2()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::Hsla::from(rgb(BACKGROUND)).opacity(0.85))
-            .child(card);
-        Some(shade)
+        Some(ask_card(question, close, keep, ASK_OVER_PANE))
     }
 
     /// The signs a pane's top line gets from here: ○ or ● to mark it unread or read, and
