@@ -55,6 +55,10 @@ pub enum Act {
     NewIn(u64),
     Ungroup(u64),
     DeleteGroup(u64),
+    PinGroup(u64),
+    ColorGroup(u64),
+    /// A pane (by id) moves into another workspace (by id), as a new pane (see sidebar.rs).
+    JoinPane(u64, u64),
 }
 
 /// What a menu is about. Its id is a workspace's, a group's or a pane's (by its shown tab).
@@ -203,18 +207,23 @@ impl AiConsole {
     fn pane_items(&self, id: u64) -> Vec<Item> {
         let zoomed = self.workspaces.iter().any(|w| w.zoomed == Some(id));
         let zoom = if zoomed { "Unzoom pane" } else { "Zoom pane" };
-        vec![
+        let mut items = vec![
             Item::keyed("Split right", Shortcut::SplitRight),
             Item::keyed("Split down", Shortcut::SplitDown),
             Item::keyed("New tab", Shortcut::NewTab),
             Item::sep(),
             Item::keyed("Rename tab", Shortcut::RenameTab),
             Item::keyed(zoom, Shortcut::Zoom),
-            Item::sep(),
-            Item::keyed("Close tab", Shortcut::ClosePane),
-            Item::keyed("Close other tabs", Shortcut::CloseOtherTabs),
-            Item::keyed("Reopen closed tab", Shortcut::ReopenTab),
-        ]
+            Item::keyed("Swap with the next pane", Shortcut::SwapPane),
+            Item::keyed("Break pane out to a workspace", Shortcut::BreakPane),
+        ];
+        // One line for each workspace the pane can move to.
+        items.extend(self.join_items(id));
+        items.push(Item::sep());
+        items.push(Item::keyed("Close tab", Shortcut::ClosePane));
+        items.push(Item::keyed("Close other tabs", Shortcut::CloseOtherTabs));
+        items.push(Item::keyed("Reopen closed tab", Shortcut::ReopenTab));
+        items
     }
 
     fn terminal_items(&self, id: u64) -> Vec<Item> {
@@ -310,6 +319,11 @@ impl AiConsole {
             Act::SwitchTheme => self.switch_theme(),
             Act::CheckUpdates => self.check_updates(cx),
             Act::AskSsh => self.prompt = Some(Prompt::default()),
+            Act::JoinPane(pane, workspace) => {
+                if let Err(why) = self.join_pane(pane, workspace) {
+                    self.problem = Some(why.into());
+                }
+            }
             other => self.run_group_act(other, cx),
         }
     }
@@ -580,7 +594,9 @@ impl AiConsole {
         let typed = if prompt.typed.is_empty() {
             div().text_color(rgb(0x6e7681)).child("user@host  [-p PORT]  [-i KEYFILE]")
         } else {
-            div().child(format!("{}▏", prompt.typed))
+            let room = px(560. - 16. - 24. - 8.);
+            let typed = format!("{}▏", prompt.typed);
+            div().child(crate::sidebar::tail_fit(&typed, room, crate::UI, cx))
         };
         let help = match &prompt.error {
             Some(why) => div().px_3().text_color(rgb(0xf85149)).child(why.clone()),

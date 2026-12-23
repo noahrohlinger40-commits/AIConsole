@@ -58,6 +58,8 @@ pub struct Session {
 pub struct GroupSave {
     pub name: String,
     pub collapsed: bool,
+    pub pinned: bool,
+    pub color: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -371,7 +373,12 @@ impl Session {
         let workspaces: Vec<Value> = self.workspaces.iter().map(workspace_to_json).collect();
 
         let groups: Vec<Value> = (self.groups.iter())
-            .map(|group| json!({ "name": group.name, "collapsed": group.collapsed }))
+            .map(|group| {
+                json!({
+                    "name": group.name, "collapsed": group.collapsed,
+                    "pinned": group.pinned, "color": group.color,
+                })
+            })
             .collect();
 
         let session = json!({
@@ -408,6 +415,8 @@ impl Session {
                 Some(GroupSave {
                     name: group.get("name")?.as_str()?.to_string(),
                     collapsed: group.get("collapsed").and_then(Value::as_bool).unwrap_or(false),
+                    pinned: group.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                    color: group.get("color").and_then(Value::as_u64).map(|color| color as u32),
                 })
             };
             list.iter().filter_map(one).collect::<Vec<_>>()
@@ -691,7 +700,12 @@ impl AiConsole {
             saved.group = self.groups.iter().position(|group| Some(group.id) == workspace.group);
         }
         let groups = (self.groups.iter())
-            .map(|group| GroupSave { name: group.name.to_string(), collapsed: group.collapsed })
+            .map(|group| GroupSave {
+                name: group.name.to_string(),
+                collapsed: group.collapsed,
+                pinned: group.pinned,
+                color: group.color,
+            })
             .collect();
 
         Session {
@@ -1344,7 +1358,12 @@ mod tests {
                     group: Some(0),
                 },
             ],
-            groups: vec![GroupSave { name: "Work \"2\"".into(), collapsed: true }],
+            groups: vec![GroupSave {
+                name: "Work \"2\"".into(),
+                collapsed: true,
+                pinned: true,
+                color: Some(0xa371f7),
+            }],
         }
     }
 

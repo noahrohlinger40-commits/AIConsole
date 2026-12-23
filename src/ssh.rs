@@ -501,8 +501,8 @@ impl AiConsole {
         let mut workspace = Workspace::new(id, home_folder());
         workspace.name = Some(name.unwrap_or_else(|| remote.target.clone()).into());
         workspace.remote = Some(remote);
-        self.workspaces.push(workspace);
-        self.switch_to(self.workspaces.len() - 1);
+        let at = self.add_workspace(workspace);
+        self.switch_to(at);
 
         if self.open_terminal_at(None, cx).is_none() {
             let why = self.problem.as_ref().map(ToString::to_string);

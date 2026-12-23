@@ -154,6 +154,7 @@ impl AiConsole {
         acts.push(("Switch light and dark theme".to_string(), Act::SwitchTheme));
         acts.push(("Check for updates".to_string(), Act::CheckUpdates));
         acts.extend(self.group_entries());
+        acts.extend(self.join_entries());
         for (title, act) in acts {
             entries.push(Entry { title, hint: String::new(), pick: Pick::Act(act) });
         }
@@ -292,7 +293,10 @@ impl AiConsole {
         let typed = if state.query.is_empty() {
             div().text_color(rgb(0x6e7681)).child("Type an action, workspace or pane")
         } else {
-            div().child(format!("{}▏", state.query))
+            let typed = format!("{}▏", state.query);
+            let face = (".SystemUIFont", 16.);
+            let words = crate::sidebar::tail_fit(&typed, px(520.), face, cx);
+            div().child(words)
         };
         let empty = rows
             .is_empty()

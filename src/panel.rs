@@ -657,7 +657,7 @@ impl AiConsole {
         let room = place.w - 2. * BOX_PAD - 2. - super::SIGN_WIDTH * 4.;
         let words = format!("{} · {}", kind_name(panel), self.panel_detail(panel));
         let words = super::ellipsized(&words, px(room.max(0.)), super::MONO, cx);
-        let title = self.pane_title(id, place.w, words, cx);
+        let title = self.pane_title(id, place.w, words, room, cx);
 
         let header = div()
             .h(px(HEADER))

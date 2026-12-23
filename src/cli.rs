@@ -262,9 +262,19 @@ impl AiConsole {
             "workspace.list" => Ok(self.workspace_list()),
 
             // A new workspace comes on screen with one terminal, like Ctrl+Shift+N.
+            // With a `folder`, the workspace opens in it (cmux's Open folder).
             "workspace.new" => {
                 let id = self.next_id;
-                self.new_workspace(cx);
+                match given(params, "folder") {
+                    Some(_) => {
+                        let folder = PathBuf::from(text_param(params, "folder")?);
+                        if !folder.is_dir() {
+                            return Err(format!("not a folder: {}", folder.display()));
+                        }
+                        self.new_workspace_at(folder, cx);
+                    }
+                    None => self.new_workspace(cx),
+                }
                 Ok(json!({ "workspace": id }))
             }
 
@@ -312,6 +322,11 @@ impl AiConsole {
 
             // Workspace groups (see groups.rs).
             group if group.starts_with("workspace_group.") => self.group_call(group, params, cx),
+
+            // Panes between workspaces (see sidebar.rs).
+            pane if matches!(pane, "pane.break" | "pane.join" | "pane.swap") => {
+                self.pane_call(pane, params)
+            }
 
             // Windows, the URL scheme and full screen (see 22).
             window if window.starts_with("window.") => self.window_method(window, params, cx),
@@ -716,7 +731,10 @@ const HELP: &[(&str, &str, &str)] = &[
     ("sidebar-state", "[--workspace N]", "dump the sidebar: status, progress, log, git, ports"),
     ("list-workspaces", "", "list the workspaces"),
     ("current-workspace", "", "show the workspace on screen"),
-    ("new-workspace", "", "start a workspace"),
+    ("new-workspace", "[--folder F]", "start a workspace, in a folder if one is given"),
+    ("break-pane", "[--pane N]", "move a pane (with its tabs) out to a workspace of its own"),
+    ("join-pane", "--workspace N [--pane N]", "move a pane (with its tabs) into another workspace"),
+    ("swap-pane", "--with N [--pane N]", "swap two panes' places"),
     ("ssh", "USER@HOST [-p PORT] [-i KEYFILE] [--name N]", "start a workspace of ssh panes"),
     ("upload", "FILE [--chat N]", "copy a file to the host of an SSH pane"),
     ("select-workspace", "N", "bring a workspace on screen"),
@@ -982,7 +1000,16 @@ pub fn build_call(
 
         "list-workspaces" => ("workspace.list", json!({})),
         "current-workspace" => ("workspace.current", json!({})),
-        "new-workspace" => ("workspace.new", json!({})),
+        "new-workspace" => ("workspace.new", json!({ "folder": flag("folder") })),
+        "break-pane" => ("pane.break", json!({ "pane": flag("pane").or_else(own) })),
+        "join-pane" => {
+            let params = json!({ "pane": flag("pane").or_else(own), "workspace": workspace()? });
+            ("pane.join", params)
+        }
+        "swap-pane" => {
+            let with = flag("with").or_else(word).ok_or("swap with which pane? use --with N")?;
+            ("pane.swap", json!({ "pane": flag("pane").or_else(own), "with": with }))
+        }
         "ssh" => ("workspace.ssh", json!({ "args": words, "name": flag("name") })),
         "upload" => ("chat.upload", json!({ "chat": target()?, "path": said })),
         "image" => {
@@ -1181,6 +1208,13 @@ fn group_call_line(
             ("workspace_group.delete", json!({ "group": need()?, "close_workspaces": close }))
         }
         "new-workspace" => ("workspace_group.new_workspace", json!({ "group": need()? })),
+        "pin" => ("workspace_group.pin", json!({ "group": need()?, "pinned": true })),
+        "unpin" => ("workspace_group.pin", json!({ "group": need()?, "pinned": false })),
+        "color" => {
+            let color = flag("color").or_else(|| rest.get(1).map(|word| json!(word)));
+            let color = color.ok_or("which color? use #rrggbb or none")?;
+            ("workspace_group.color", json!({ "group": need()?, "color": color }))
+        }
         other => return Err(format!("unknown workspace-group command: {other}")),
     };
     Ok((call.0, compact(call.1), want_json))
@@ -1194,8 +1228,9 @@ fn group_lines(result: &Value) -> String {
         .map(|group| {
             let name = group["name"].as_str().unwrap_or_default();
             let fold = if group["collapsed"] == true { "folded" } else { "open" };
+            let pin = if group["pinned"] == true { "  pinned" } else { "" };
             let count = group["workspaces"].as_array().map_or(0, Vec::len);
-            format!("  {}  {name}  {fold}  {count} workspaces", group["id"])
+            format!("  {}  {name}  {fold}{pin}  {count} workspaces", group["id"])
         })
         .collect();
     lines.join("\n")
@@ -1528,6 +1563,7 @@ const METHODS: &[&str] = &[
     "workspace_group.collapse", "workspace_group.expand", "workspace_group.add",
     "workspace_group.remove", "workspace_group.delete", "workspace_group.new_workspace",
     "preview.open", "diff.open", "chat.image",
+    "workspace_group.pin", "workspace_group.color", "pane.break", "pane.join", "pane.swap",
     "window.info", "window.new", "window.show", "window.fullscreen", "window.url",
 ];
 
@@ -1597,7 +1633,7 @@ fn float_param(params: &Value, name: &str) -> Option<f64> {
 }
 
 /// A color word or #rrggbb, as the number gpui paints with.
-fn parse_color(name: &str) -> Option<u32> {
+pub(crate) fn parse_color(name: &str) -> Option<u32> {
     if let Some(hex) = name.strip_prefix('#') {
         return (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten();
     }
@@ -1729,9 +1765,9 @@ pub fn side_view(side: &SideState, cx: &gpui::App) -> Option<Div> {
 
     if !side.pills.is_empty() {
         let pills = side.sorted_pills().into_iter().map(|pill| {
-            // Only a short icon (an emoji or a letter) fits; icon names are left out.
-            let short_icon = pill.icon.chars().count() <= 2;
-            let icon = if short_icon { pill.icon.clone() } else { String::new() };
+            // A short icon (an emoji or a letter) shows as it is, and a known name (hammer,
+            // checkmark...) as its sign; any other name is left out.
+            let icon = super::sidebar::icon_glyph(&pill.icon);
             let shown = format!("{icon} {}: {}", pill.key, pill.value);
             let room = px(super::ROW_TEXT_WIDTH - 8.);
             let shown = super::ellipsized(shown.trim(), room, super::SMALL, cx);

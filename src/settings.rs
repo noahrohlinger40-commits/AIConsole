@@ -743,8 +743,7 @@ impl AiConsole {
 
         let id = self.next_id;
         self.next_id += 1;
-        self.workspaces.push(Workspace::new(id, base.clone()));
-        let index = self.workspaces.len() - 1;
+        let index = self.add_workspace(Workspace::new(id, base.clone()));
         self.switch_to(index);
         self.problem = None;
 

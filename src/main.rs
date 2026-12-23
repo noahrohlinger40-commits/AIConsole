@@ -45,6 +45,7 @@
 //   26. Menus and the top bar (menu.rs)
 //   27. Pictures in the terminal (media.rs)
 //   28. Preview and diff panes (panel.rs)
+//   29. Workspace and sidebar features (sidebar.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -66,6 +67,7 @@ mod panes;
 mod session;
 mod settings;
 mod shell;
+mod sidebar;
 mod sleep;
 mod ssh;
 mod termextras;
@@ -214,7 +216,7 @@ const DETAIL_WIDTH: f32 = SIDEBAR_OPEN - 16. - 12. - 8.;
 const TITLE_WIDTH: f32 = SIDEBAR_OPEN - 16. - 16. - 3. * 22. - 4. * 4. - 4.;
 
 /// The open sidebar shows each chat as a row.
-fn chat_row(chat: &LiveChat, focused: bool, cx: &App) -> Div {
+fn chat_row(chat: &LiveChat, focused: bool, pr: Option<Stateful<Div>>, cx: &App) -> Div {
     let badge = (chat.unread > 0).then(|| unread_badge(chat.unread));
     let room = ROW_NAME_WIDTH - if badge.is_some() { BADGE_WIDTH } else { 0. };
     let label = ellipsized(&chat.label(), px(room), UI, cx);
@@ -240,9 +242,16 @@ fn chat_row(chat: &LiveChat, focused: bool, cx: &App) -> Div {
         .bg(rgb(row_background(focused)))
         .text_color(rgb(0xe6edf3))
         .child(name)
-        .child(status)
+        .child(status);
+
+    // "Hide details" leaves only the name and the status (see 29).
+    if sidebar::current().hide_details {
+        return row;
+    }
+    let row = row
         .children(program_line(&chat.programs, cx))
         .children(row_details(&chat.info, cx))
+        .children(pr)
         .children(cli::side_view(&chat.side, cx));
 
     // The last thing Claude said comes from the hooks, two lines at most.
@@ -1282,6 +1291,13 @@ enum Shortcut {
     /// (see 8f).
     CloseOtherTabs,
     ReopenTab,
+    /// Open a folder as a workspace; the keys move to the sidebar; minimal mode (see 29).
+    OpenFolder,
+    FocusSidebar,
+    MinimalMode,
+    /// The focused pane breaks out into a workspace of its own, or swaps with the next one.
+    BreakPane,
+    SwapPane,
     /// Custom command number n from the settings file (see 21).
     Custom(usize),
     /// Open aiconsole.json in an editor.
@@ -1354,7 +1370,7 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::ReloadConfig, "Reload config", "ctrl-<"),
     (Shortcut::OpenSettings, "Open settings file", "ctrl-,"),
     (Shortcut::OpenBrowser, "Open browser (new tab)", "ctrl-shift-l"),
-    (Shortcut::PreviewFile, "Preview a file (new tab)", "ctrl-shift-o"),
+    (Shortcut::PreviewFile, "Preview a file (new tab)", "ctrl-alt-o"),
     (Shortcut::OpenDiff, "Show the git diff (new tab)", "ctrl-shift-g"),
     // A browser pane's own keys, caught only while it has the keys (see 20.3).
     (Shortcut::Browser(PageKey::Address), "Browser: address bar", "ctrl-l"),
@@ -1389,6 +1405,11 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::Lane, "Next workspace status lane", "ctrl-alt-shift-m"),
     (Shortcut::CloseOtherTabs, "Close other tabs", "ctrl-alt-w"),
     (Shortcut::ReopenTab, "Reopen closed tab", "ctrl-alt-shift-z"),
+    (Shortcut::OpenFolder, "Open folder as workspace", "ctrl-shift-o"),
+    (Shortcut::FocusSidebar, "Move the keys to the sidebar (J K H L)", "ctrl-alt-s"),
+    (Shortcut::MinimalMode, "Minimal mode", "ctrl-alt-m"),
+    (Shortcut::BreakPane, "Break pane out to its own workspace", "ctrl-alt-shift-b"),
+    (Shortcut::SwapPane, "Swap pane with the next one", "ctrl-alt-shift-s"),
 ];
 
 /// The app's shortcut for a key, if it is one: the settings file's keys first (see 21), then
@@ -1472,7 +1493,7 @@ fn default_shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-," => Shortcut::OpenSettings,
         "ctrl-shift-p" => Shortcut::Palette,
         "ctrl-shift-l" => Shortcut::OpenBrowser,
-        "ctrl-shift-o" => Shortcut::PreviewFile,
+        "ctrl-alt-o" => Shortcut::PreviewFile,
         "ctrl-shift-g" => Shortcut::OpenDiff,
         "ctrl-alt-shift-u" => Shortcut::ToggleUnread,
         "ctrl-shift-j" => Shortcut::LastPrompt,
@@ -1493,6 +1514,11 @@ fn default_shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
         "ctrl-alt-shift-m" => Shortcut::Lane,
         "ctrl-alt-w" => Shortcut::CloseOtherTabs,
         "ctrl-alt-shift-z" => Shortcut::ReopenTab,
+        "ctrl-shift-o" => Shortcut::OpenFolder,
+        "ctrl-alt-s" => Shortcut::FocusSidebar,
+        "ctrl-alt-m" => Shortcut::MinimalMode,
+        "ctrl-alt-shift-b" => Shortcut::BreakPane,
+        "ctrl-alt-shift-s" => Shortcut::SwapPane,
         "ctrl-alt-n" => Shortcut::NewWindow,
         "f11" => Shortcut::FullScreen,
         "ctrl-shift-q" => Shortcut::Quit,
@@ -2891,7 +2917,7 @@ impl Trail {
 impl AiConsole {
     /// Move the workspace at `from` to place `to`; the one on screen stays on screen.
     fn move_workspace(&mut self, from: usize, to: usize) {
-        let pinned: Vec<bool> = self.workspaces.iter().map(|w| w.look.pinned).collect();
+        let pinned = self.pinned_flags();
         let to = reorder_target(&pinned, from, to);
         if to == from {
             return;
@@ -3373,6 +3399,8 @@ struct AiConsole {
     /// The open menu, and the SSH host box (see menu.rs).
     menu: Option<menu::Menu>,
     prompt: Option<menu::Prompt>,
+    /// The sidebar's key mode and the close that waits for an answer (see sidebar.rs).
+    side: sidebar::State,
 }
 
 impl AiConsole {
@@ -3427,6 +3455,7 @@ impl AiConsole {
             groups: Vec::new(),
             menu: None,
             prompt: None,
+            side: sidebar::State::default(),
         };
         console.hear_deliveries(deliveries, window, cx);
 
@@ -3549,10 +3578,15 @@ impl AiConsole {
             Status::NeedsYou => (format!("{} needs you", live.label()), "needs-permission"),
             Status::Done => (format!("{} is done", live.label()), "turn-complete"),
             Status::Error => (format!("{} hit an error", live.label()), "error"),
-            _ => return,
+            _ => {
+                // An agent starting work moves its row only when asked to follow activity.
+                self.bump_for_chat(chat, true);
+                return;
+            }
         };
         let body = live.last.to_string();
         let agent = AgentNews { kind: hook_agent(json), category };
+        self.bump_for_chat(chat, true);
         self.deliver(chat, title, body, Some(agent));
     }
 
@@ -3762,18 +3796,11 @@ impl AiConsole {
         Some(id)
     }
 
-    /// A new workspace on screen, with one terminal in the folder of the one that was
-    /// (or the home folder, if that folder is gone).
+    /// A new workspace on screen, with one terminal, where and in the folder the settings say
+    /// (see 29: by default after the one on screen, in its folder).
     fn new_workspace(&mut self, cx: &mut Context<Self>) {
-        let folder = Some(self.workspaces[self.active].folder.clone())
-            .filter(|folder| folder.is_dir())
-            .unwrap_or_else(home_folder);
-
-        let id = self.next_id;
-        self.next_id += 1;
-        self.workspaces.push(Workspace::new(id, folder));
-        self.switch_to(self.workspaces.len() - 1);
-        self.open_terminal(None, cx);
+        let folder = self.new_workspace_folder();
+        self.new_workspace_at(folder, cx);
     }
 
     /// Where a workspace is in the list now.
@@ -3793,6 +3820,7 @@ impl AiConsole {
         self.renaming = None;
         self.describing = None;
         self.picking = None;
+        self.side.nav = None;
     }
 
     /// Send the keys to a chat, bringing its workspace on screen and its tab to the front. If
@@ -4007,7 +4035,10 @@ impl AiConsole {
             Shortcut::SplitBefore(across) => {
                 self.open_terminal_at(Some((across, true)), cx);
             }
-            Shortcut::CloseWorkspace => self.close_workspace(self.active, cx),
+            Shortcut::CloseWorkspace => {
+                let shown = self.workspaces[self.active].id;
+                self.ask_close_workspace(shown, cx);
+            }
             Shortcut::ReopenWorkspace => self.reopen_workspace(cx),
             Shortcut::MoveWorkspace(up) => {
                 let to = if up { self.active.saturating_sub(1) } else { self.active + 1 };
@@ -4029,6 +4060,15 @@ impl AiConsole {
             }
             Shortcut::CloseOtherTabs => self.close_other_tabs(cx),
             Shortcut::ReopenTab => self.reopen_tab(cx),
+            Shortcut::OpenFolder => self.open_folder_workspace(cx),
+            Shortcut::FocusSidebar => self.focus_sidebar(),
+            Shortcut::MinimalMode => self.toggle_minimal(),
+            Shortcut::BreakPane => {
+                if let Some(Err(why)) = self.focused.map(|pane| self.break_pane(pane)) {
+                    self.problem = Some(why.into());
+                }
+            }
+            Shortcut::SwapPane => self.swap_with_next(),
             Shortcut::Custom(index) => self.run_custom(index, cx),
             Shortcut::OpenSettings => self.open_settings_file(),
             Shortcut::NewWindow => self.new_window(cx),
@@ -4261,6 +4301,15 @@ impl AiConsole {
             self.prompt_key(keystroke, cx);
             return;
         }
+        // A close that waits for his answer, and the sidebar's own keys (see 29).
+        if self.side.ask.is_some() {
+            self.ask_key(keystroke, cx);
+            return;
+        }
+        if self.side.nav.is_some() && self.renaming.is_none() {
+            self.sidebar_key(keystroke);
+            return;
+        }
 
         // While a workspace is renamed, the keys type its name.
         if self.renaming.is_some() {
@@ -4403,8 +4452,16 @@ impl AiConsole {
         let workspaces = self.sidebar_rows(cx);
         let palette = self.palette_button(cx);
 
+        // Minimal mode has no top bar, so its ☰ sits here (see 29).
+        let menu_button = sidebar::current().minimal.then(|| self.sidebar_menu_button(cx));
+
         let top = if open {
-            let first = div().flex().gap_2().child(new_chat.flex_1()).child(toggle);
+            let first = div()
+                .flex()
+                .gap_2()
+                .child(new_chat.flex_1())
+                .child(toggle)
+                .children(menu_button);
             let second = div()
                 .flex()
                 .gap_2()
@@ -4420,6 +4477,7 @@ impl AiConsole {
                 .flex_col()
                 .gap_2()
                 .child(toggle)
+                .children(menu_button)
                 .child(new_chat)
                 .child(new_terminal.px_1())
                 .child(new_browser.px_1())
@@ -4438,7 +4496,8 @@ impl AiConsole {
             .flex_col()
             .gap_2()
             .p_2()
-            .bg(rgb(0x161b22))
+            .bg(sidebar::background())
+            .text_size(px(sidebar::current().font_size))
             .child(top)
             .child(self.notes_button(cx))
             .child(palette)
@@ -4489,7 +4548,7 @@ impl AiConsole {
             .rounded_md()
             .border_l_4()
             .border_color(rgb(rail))
-            .bg(rgb(row_background(active)))
+            .bg(sidebar::row_background(active))
             .text_color(rgb(TEXT))
             .cursor_pointer()
             .on_click(cx.listener(move |console, _, window, cx| {
@@ -4536,7 +4595,13 @@ impl AiConsole {
             let pin = workspace.look.pinned.then(|| {
                 div().flex_none().text_color(rgb(Status::NeedsYou.color())).child("★")
             });
+            // An SSH workspace says so on its row.
+            let ssh = workspace.remote.is_some().then(sidebar::ssh_tag);
+            if ssh.is_some() {
+                room -= sidebar::SSH_WIDTH;
+            }
             head.children(pin)
+                .children(ssh)
                 .child(self.workspace_title(workspace, room, cx))
                 .children(badge)
                 .children(self.equalize_icon(workspace, cx))
@@ -4552,9 +4617,7 @@ impl AiConsole {
                 )))
                 .child(icon(("close-workspace", id), "×", CLOSE_HOVER).on_click(cx.listener(
                     move |console, _, window, cx| {
-                        if let Some(index) = console.workspace_index(workspace_id) {
-                            console.close_workspace(index, cx);
-                        }
+                        console.ask_close_workspace(workspace_id, cx);
                         window.focus(&console.focus);
                         cx.stop_propagation();
                         cx.notify();
@@ -4572,7 +4635,10 @@ impl AiConsole {
                 let focused = self.focused == Some(pane);
                 let chat = self.chats.iter().find(|chat| chat.id == pane);
                 let look = match (chat, self.web.get(pane)) {
-                    (Some(chat), _) if open => chat_row(chat, focused, cx).ml_3(),
+                    (Some(chat), _) if open => {
+                        let pr = self.pr_chip(pane, cx);
+                        chat_row(chat, focused, pr, cx).ml_3()
+                    }
                     (Some(chat), _) => chat_dot(chat, focused),
                     (None, Some(browser)) if open => self.browser_row(browser, open, cx).ml_3(),
                     (None, Some(browser)) => self.browser_row(browser, open, cx),
@@ -4604,6 +4670,9 @@ impl AiConsole {
         if look.note.is_empty() && look.lane.is_none() && typing.is_none() {
             return None;
         }
+        if sidebar::current().hide_details && typing.is_none() {
+            return None;
+        }
 
         let tag = look.lane.map(|lane| {
             div().flex_none().text_color(rgb(lane.color())).child(lane.label())
@@ -4617,7 +4686,7 @@ impl AiConsole {
                 .border_1()
                 .border_color(rgb(0x388bfd))
                 .text_color(rgb(TEXT))
-                .child(format!("{typed}▏")),
+                .child(sidebar::tail_fit(&format!("{typed}▏"), px(room - 10.), SMALL, cx)),
             None => {
                 let note = ellipsized(&look.note, px(room), SMALL, cx);
                 div().flex_1().text_color(rgb(0x8b949e)).child(note)
@@ -4631,23 +4700,26 @@ impl AiConsole {
     /// A workspace's title. While it is renamed, the name typed so far in a blue frame,
     /// with the old name faint until typing starts.
     fn workspace_title(&self, workspace: &Workspace, room: f32, cx: &App) -> Div {
-        let title = ellipsized(&workspace.title(), px(room), UI, cx);
-        self.name_field(workspace.id, title)
+        let face = sidebar::ui_face();
+        let title = ellipsized(&workspace.title(), px(room), face, cx);
+        self.name_field(workspace.id, title, room, face, cx)
     }
 
     /// A workspace's or a tab's name (`now`), or while it is renamed, the new name typed so
     /// far in a blue frame.
-    fn name_field(&self, id: u64, now: String) -> Div {
+    fn name_field(&self, id: u64, now: String, room: f32, face: Face, cx: &App) -> Div {
         let title = div().flex_1().truncate();
         let typed = match &self.renaming {
             Some((renaming, typed)) if *renaming == id => typed,
             _ => return title.child(now),
         };
 
+        // What is typed shows its end, where the caret is, behind a "…" (see 29).
         let (words, color) = if typed.is_empty() {
             (now, 0x484f58)
         } else {
-            (format!("{typed}▏"), TEXT)
+            let fitted = sidebar::tail_fit(&format!("{typed}▏"), px(room - 10.), face, cx);
+            (fitted, TEXT)
         };
         title
             .px_1()
@@ -4798,7 +4870,7 @@ impl AiConsole {
         let signs = self.alert_signs(chat, cx);
         let room = place.w - 2. * BOX_PAD - 2. - SIGN_WIDTH * (5 + signs.len()) as f32;
         let words = ellipsized(&words, px(room.max(0.)), MONO, cx);
-        let title = self.pane_title(id, place.w, words, cx);
+        let title = self.pane_title(id, place.w, words, room, cx);
 
         let header = div()
             .h(px(HEADER))
@@ -5119,7 +5191,7 @@ impl Render for AiConsole {
         let viewport = window.viewport_size();
         let sidebar_w = if self.sidebar_open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED };
         let (w, h) = (f32::from(viewport.width) - sidebar_w, f32::from(viewport.height));
-        let h = h - menu::TOP_BAR;
+        let h = h - self.top_bar_height();
         self.area = (w, h);
 
         // The chat that has the keys, in a window in front, is being looked at.
@@ -5142,6 +5214,7 @@ impl Render for AiConsole {
             || self.term.palette.is_some()
             || self.menu.is_some()
             || self.prompt.is_some()
+            || self.side.ask.is_some()
             || self.leaving.is_some();
         let covered = overlays || cx.has_active_drag();
         let shown: Vec<u64> = drawn.iter().map(|&(id, _)| id).filter(|_| !covered).collect();
@@ -5181,7 +5254,7 @@ impl Render for AiConsole {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .child(self.top_bar(w, cx))
+            .children((self.top_bar_height() > 0.).then(|| self.top_bar(w, cx)))
             .children(problem)
             .children(self.update_line())
             .child(right);
@@ -5198,6 +5271,7 @@ impl Render for AiConsole {
             .children(self.palette_view(cx))
             .children(self.prompt_view(cx))
             .children(self.leaving_prompt(cx))
+            .children(self.ask_view(cx))
             .children(self.menu_view(cx))
     }
 }
@@ -5385,6 +5459,7 @@ impl AiConsole {
         id: u64,
         width: f32,
         words: String,
+        room: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let tabs = self.workspaces[self.active].tabs_of(id);
@@ -5395,7 +5470,7 @@ impl AiConsole {
             panes::TabBar::Hidden => false,
         };
         if !strip {
-            let name = self.name_field(id, words);
+            let name = self.name_field(id, words, room, MONO, cx);
             return self.tab_handle(id, name, cx).flex_1().min_w(px(0.));
         }
 
@@ -5461,7 +5536,13 @@ impl AiConsole {
             .bg(rgb(background))
             .text_color(rgb(color))
             .children(dot)
-            .child(self.name_field(id, ellipsized(&self.tab_label(id), TAB_NAME_WIDTH, MONO, cx)))
+            .child(self.name_field(
+                id,
+                ellipsized(&self.tab_label(id), TAB_NAME_WIDTH, MONO, cx),
+                f32::from(TAB_NAME_WIDTH),
+                MONO,
+                cx,
+            ))
             .children(close);
 
         self.tab_handle(id, look, cx).flex_none()
@@ -5522,6 +5603,15 @@ impl AiConsole {
                 .drag_over::<DraggedTab>(|style, _, _, _| style.bg(gpui::rgba(0x58a6ff40)))
                 .on_drop(cx.listener(move |console, dragged: &DraggedTab, window, cx| {
                     console.drop_tab(dragged.chat, pane, place);
+                    window.focus(&console.focus);
+                    cx.notify();
+                }))
+                // A workspace row let go here brings all its tabs into this pane (see 29).
+                .drag_over::<DraggedWorkspace>(|style, _, _, _| {
+                    style.bg(gpui::rgba(0x58a6ff40))
+                })
+                .on_drop(cx.listener(move |console, dragged: &DraggedWorkspace, window, cx| {
+                    console.merge_workspace(dragged.id, pane);
                     window.focus(&console.focus);
                     cx.notify();
                 }))
@@ -6781,6 +6871,9 @@ impl AiConsole {
         if effects.command && !delivery.settings.command.is_empty() {
             run_note_command(&delivery);
         }
+        if effects.mark_unread {
+            self.bump_for_chat(delivery.chat, false);
+        }
     }
 
     /// Claude's idle reminder: the chat finished a while ago and he hasn't typed since.
@@ -7409,6 +7502,8 @@ struct RowInfo {
     ports: Vec<u16>,
     /// The pull request of its branch, like "#12 open" (see 12c).
     pr: Option<String>,
+    /// Where that pull request is on the web, for a click on its label.
+    pr_url: Option<String>,
 }
 
 impl RowInfo {
@@ -7426,6 +7521,7 @@ impl RowInfo {
         // Another branch has another pull request.
         if self.branch != branch {
             self.pr = None;
+            self.pr_url = None;
         }
         self.branch = branch;
         self.dirty = dirty;
@@ -7445,9 +7541,7 @@ fn row_details(info: &RowInfo, cx: &App) -> Option<Div> {
     if let Some(branch) = &info.branch {
         parts.push(format!("{branch}{}", if info.dirty { "*" } else { "" }));
     }
-    if let Some(pr) = &info.pr {
-        parts.push(format!("PR {pr}"));
-    }
+    // The pull request has its own clickable label under the row (see 29).
     if !info.ports.is_empty() {
         let ports: Vec<String> = info.ports.iter().map(|port| format!(":{port}")).collect();
         parts.push(ports.join(" "));
@@ -7456,8 +7550,10 @@ fn row_details(info: &RowInfo, cx: &App) -> Option<Div> {
         return None;
     }
 
-    let text = ellipsized(&parts.join("  "), px(ROW_TEXT_WIDTH), SMALL, cx);
-    Some(div().text_xs().text_color(rgb(0x6e7681)).child(text))
+    // Vertical layout puts each part on a line of its own.
+    let lines = if sidebar::current().branch_vertical { parts } else { vec![parts.join("  ")] };
+    let lines = lines.iter().map(|line| ellipsized(line, px(ROW_TEXT_WIDTH), SMALL, cx));
+    Some(div().text_xs().text_color(rgb(0x6e7681)).children(lines.map(|line| div().child(line))))
 }
 
 // 12c. Pull request status
@@ -7482,17 +7578,26 @@ fn pr_label(json: &str) -> Option<String> {
 
 /// The pull request of the branch checked out in `folder`. None with no pull request, or
 /// when gh could not say. The window must never flash, so gh runs with no console.
-fn pull_request(gh: &Path, folder: &Path) -> Option<String> {
+fn pull_request(gh: &Path, folder: &Path) -> Option<(String, Option<String>)> {
     use std::os::windows::process::CommandExt;
 
     let output = std::process::Command::new(gh)
-        .args(["pr", "view", "--json", "number,state,isDraft"])
+        .args(["pr", "view", "--json", "number,state,isDraft,url"])
         .current_dir(folder)
         .creation_flags(0x0800_0000)
         .output()
         .ok()?;
 
-    output.status.success().then(|| pr_label(&String::from_utf8_lossy(&output.stdout)))?
+    let text = String::from_utf8_lossy(&output.stdout);
+    let found = output.status.success().then(|| pr_label(&text))??;
+    Some((found, pr_url(&text)))
+}
+
+/// The pull request's web address from the same answer, when it is a web address.
+fn pr_url(json: &str) -> Option<String> {
+    let found: serde_json::Value = serde_json::from_str(json).ok()?;
+    let url = found.get("url")?.as_str()?;
+    url.starts_with("https://").then(|| url.to_string())
 }
 
 impl AiConsole {
@@ -7538,7 +7643,8 @@ impl AiConsole {
                             let same = chat.info.folder == folder
                                 && chat.info.branch.as_deref() == Some(&branch);
                             if same {
-                                chat.info.pr = label.clone();
+                                chat.info.pr = label.clone().map(|(label, _)| label);
+                                chat.info.pr_url = label.clone().and_then(|(_, url)| url);
                             }
                         }
                     }
@@ -8675,6 +8781,23 @@ mod tests {
         let merged = r#"{"isDraft":false,"number":3,"state":"MERGED"}"#;
         assert_eq!(pr_label(merged).as_deref(), Some("#3 merged"));
         assert_eq!(pr_label("no pull requests found for branch"), None);
+    }
+
+    #[test]
+    fn a_pull_request_link_is_kept_only_when_it_is_a_web_address() {
+        let found = r#"{"isDraft":false,"number":12,"state":"OPEN","url":"https://github.com/o/r/pull/12"}"#;
+        assert_eq!(pr_url(found).as_deref(), Some("https://github.com/o/r/pull/12"));
+        assert_eq!(pr_url(r#"{"number":12,"url":"file:///C:/x"}"#), None);
+        assert_eq!(pr_url(r#"{"number":12}"#), None);
+        assert_eq!(pr_url("not json"), None);
+    }
+
+    #[test]
+    fn a_workspace_that_asks_to_be_closed_counts_only_a_turn_in_progress() {
+        // The question comes up for an agent mid-turn and not for a finished or idle one.
+        assert!(mid_turn(Status::Working));
+        assert!(!mid_turn(Status::Done));
+        assert!(!mid_turn(Status::Idle));
     }
 
     #[test]

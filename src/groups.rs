@@ -6,20 +6,24 @@
 // together in the list, under the header, so Ctrl+Tab walks them in the order they show.
 //
 // Picks that differ from cmux: a group has no anchor workspace (the header is not a
-// workspace), an empty group stays until it is deleted, and "Delete group" asks nothing
-// because its menu line already says how many workspaces it closes. The session keeps the
-// groups with their folded state (see 19), and `aiconsole workspace-group` drives them (see 14).
+// workspace), an empty group stays until it is deleted, and "Delete group and close its
+// workspaces" asks only when an agent in one of them is in the middle of a turn (see 29). A
+// group has a pin and a color like a workspace: a pinned group goes up with all its members,
+// and a folded group still shows the workspace on screen. The session keeps the groups with
+// their folded state, pin and color (see 19), and `aiconsole workspace-group` drives them
+// (see 14).
 
 use gpui::{Context, Div, ParentElement, SharedString, Styled, div, px};
 use gpui::{InteractiveElement, MouseButton, StatefulInteractiveElement};
 use serde_json::{Value, json};
 
-use crate::menu::{Act, Target};
-use crate::{
-    AiConsole, DraggedWorkspace, SELECTED, SIDEBAR_OPEN, TEXT, UI, Workspace, ellipsized, icon,
-    rgb,
-};
 use crate::cli::{number_param, text_param};
+use crate::menu::{Act, Target};
+use crate::sidebar::{Mark, ui_face};
+use crate::{
+    AiConsole, DraggedWorkspace, SELECTED, SIDEBAR_OPEN, TEXT, Workspace, color_after, ellipsized,
+    icon, rgb,
+};
 
 /// A group of workspaces in the sidebar.
 #[derive(Clone, PartialEq, Debug)]
@@ -28,6 +32,9 @@ pub struct Group {
     pub id: u64,
     pub name: SharedString,
     pub collapsed: bool,
+    /// A pinned group goes above the others with all its members.
+    pub pinned: bool,
+    pub color: Option<u32>,
 }
 
 /// The list order that keeps each group's members together, where the group's first member
@@ -45,6 +52,14 @@ pub fn gathered(members: &[Option<u64>]) -> Vec<usize> {
             }
         }
     }
+    order
+}
+
+/// The list order after gathering each group and putting pinned ones first (`pinned` is each
+/// workspace's flag, in list order). Each kind keeps its order.
+pub fn arranged(members: &[Option<u64>], pinned: &[bool]) -> Vec<usize> {
+    let mut order = gathered(members);
+    order.sort_by_key(|&at| !pinned[at]);
     order
 }
 
@@ -80,8 +95,12 @@ pub enum Line {
 }
 
 /// The sidebar's lines: a header where a group starts, then its workspaces unless it is
-/// folded; groups with no workspace come last.
-pub fn sidebar_lines(members: &[Option<u64>], groups: &[(u64, bool)]) -> Vec<Line> {
+/// folded (the one on screen, `active`, shows anyway); groups with no workspace come last.
+pub fn sidebar_lines(
+    members: &[Option<u64>],
+    groups: &[(u64, bool)],
+    active: Option<usize>,
+) -> Vec<Line> {
     let mut lines = Vec::new();
     let mut shown: Option<u64> = None;
 
@@ -94,7 +113,7 @@ pub fn sidebar_lines(members: &[Option<u64>], groups: &[(u64, bool)]) -> Vec<Lin
         shown = *member;
 
         let folded = member.is_some_and(|group| groups.iter().any(|&(id, c)| id == group && c));
-        if !folded {
+        if !folded || active == Some(at) {
             lines.push(Line::Row(at));
         }
     }
@@ -119,7 +138,7 @@ impl AiConsole {
     /// a restore.
     pub fn tidy_groups(&mut self) {
         let members: Vec<Option<u64>> = self.workspaces.iter().map(|w| w.group).collect();
-        let order = gathered(&members);
+        let order = arranged(&members, &self.pinned_flags());
         if order.iter().enumerate().all(|(place, &at)| place == at) {
             return;
         }
@@ -141,7 +160,8 @@ impl AiConsole {
             let id = self.next_id;
             self.next_id += 1;
             let (name, collapsed) = (saved.name.clone().into(), saved.collapsed);
-            self.groups.push(Group { id, name, collapsed });
+            let (pinned, color) = (saved.pinned, saved.color);
+            self.groups.push(Group { id, name, collapsed, pinned, color });
         }
         if self.workspaces.len() != session.workspaces.len() {
             return;
@@ -159,7 +179,8 @@ impl AiConsole {
         self.next_id += 1;
 
         let name = next_name(self.groups.iter().map(|group| group.name.as_ref()));
-        self.groups.push(Group { id, name: name.into(), collapsed: false });
+        let group = Group { id, name: name.into(), collapsed: false, pinned: false, color: None };
+        self.groups.push(group);
         id
     }
 
@@ -200,6 +221,20 @@ impl AiConsole {
     pub fn toggle_group(&mut self, id: u64) {
         if let Some(group) = self.groups.iter_mut().find(|group| group.id == id) {
             group.collapsed = !group.collapsed;
+        }
+    }
+
+    /// Pin a group, or unpin it. The list puts it first on the next draw.
+    pub fn toggle_group_pin(&mut self, id: u64) {
+        if let Some(group) = self.groups.iter_mut().find(|group| group.id == id) {
+            group.pinned = !group.pinned;
+        }
+    }
+
+    /// The group's next color, as a workspace's color cycles (none after the last).
+    pub fn next_group_color(&mut self, id: u64) {
+        if let Some(group) = self.groups.iter_mut().find(|group| group.id == id) {
+            group.color = color_after(group.color);
         }
     }
 
@@ -252,11 +287,17 @@ impl AiConsole {
         let members: Vec<Option<u64>> = self.workspaces.iter().map(|w| w.group).collect();
         let groups: Vec<(u64, bool)> = self.groups.iter().map(|g| (g.id, g.collapsed)).collect();
 
-        sidebar_lines(&members, &groups)
+        // Each line sits in a thin frame that lights up while the keys are on it (see 29).
+        sidebar_lines(&members, &groups, Some(self.active))
             .into_iter()
             .filter_map(|line| match line {
-                Line::Row(at) => Some(self.member_row(at, cx)),
-                Line::Header(id) => self.group_header(id, cx),
+                Line::Row(at) => {
+                    Some((Mark::Workspace(self.workspaces[at].id), self.member_row(at, cx)))
+                }
+                Line::Header(id) => self.group_header(id, cx).map(|row| (Mark::Group(id), row)),
+            })
+            .map(|(mark, row)| {
+                div().p_px().rounded_md().bg(self.nav_ring(mark)).child(row)
             })
             .collect()
     }
@@ -281,15 +322,19 @@ impl AiConsole {
         // A folded group that holds the workspace on screen shows it in the accent color.
         let here = self.workspaces[self.active].group == Some(id);
         let color = if group.collapsed && here { 0x388bfd } else { 0x8b949e };
+        let rail = group.color.map_or_else(gpui::transparent_black, |color| rgb(color).into());
 
         let head = div()
             .id(("group", id as usize))
             .flex()
             .items_center()
             .gap_1()
-            .px_2()
+            .pl_1()
+            .pr_2()
             .py_1()
             .rounded_md()
+            .border_l_4()
+            .border_color(rail)
             .text_color(rgb(color))
             .cursor_pointer()
             .hover(hover)
@@ -311,10 +356,14 @@ impl AiConsole {
             return Some(div().child(head.justify_center().child(chevron)));
         }
 
-        // The name's room: the sidebar less its padding, the chevron, the count and the +.
-        let room = SIDEBAR_OPEN - 16. - 16. - 16. - 40. - 24. - 12.;
+        // The name's room: the sidebar less its padding, the chevron, the count, the + and
+        // the pin.
+        let pin = group.pinned.then(|| div().flex_none().text_color(rgb(0xf5c542)).child("★"));
+        let star = if pin.is_some() { 20. } else { 0. };
+        let room = SIDEBAR_OPEN - 16. - 16. - 16. - 40. - 24. - 12. - 4. - star;
         let count = format!("{}", self.group_size(id));
-        let name = self.name_field(id, ellipsized(&group.name, px(room), UI, cx));
+        let face = ui_face();
+        let name = self.name_field(id, ellipsized(&group.name, px(room), face, cx), room, face, cx);
 
         let add = icon(("group-new", id as usize), "+", TEXT).on_click(cx.listener(
             move |console, _, window, cx| {
@@ -325,7 +374,7 @@ impl AiConsole {
             },
         ));
         let count = div().flex_none().text_xs().child(count);
-        Some(div().child(head.child(chevron).child(name).child(count).child(add)))
+        Some(div().child(head.child(chevron).children(pin).child(name).child(count).child(add)))
     }
 
     /// The menu of a group's header.
@@ -336,6 +385,7 @@ impl AiConsole {
         };
         let fold = if group.collapsed { "Expand group" } else { "Collapse group" };
         let size = self.group_size(id);
+        let pin = if group.pinned { "Unpin group" } else { "Pin group" };
         let close = match size {
             0 => "Delete group".to_string(),
             1 => "Delete group and close its workspace".to_string(),
@@ -346,6 +396,8 @@ impl AiConsole {
             Item::new("Rename group", Act::RenameGroup(id)),
             Item::new(fold, Act::ToggleGroup(id)),
             Item::new("New workspace in group", Act::NewIn(id)),
+            Item::new(pin, Act::PinGroup(id)),
+            Item::new("Change group color", Act::ColorGroup(id)),
             Item::sep(),
             Item::new("Ungroup workspaces", Act::Ungroup(id)),
             Item::new(close, Act::DeleteGroup(id)),
@@ -380,7 +432,10 @@ impl AiConsole {
         for group in &self.groups {
             let (name, id) = (&group.name, group.id);
             let fold = if group.collapsed { "expand" } else { "collapse" };
+            let pin = if group.pinned { "unpin" } else { "pin" };
             entries.extend([
+                (format!("Group: {pin} {name}"), Act::PinGroup(id)),
+                (format!("Group: change color of {name}"), Act::ColorGroup(id)),
                 (format!("Group: add this workspace to {name}"), Act::JoinGroup(ws, id)),
                 (format!("Group: rename {name}"), Act::RenameGroup(id)),
                 (format!("Group: {fold} {name}"), Act::ToggleGroup(id)),
@@ -406,7 +461,9 @@ impl AiConsole {
             Act::ToggleGroup(id) => self.toggle_group(id),
             Act::NewIn(id) => self.new_workspace_in(id, cx),
             Act::Ungroup(id) => self.delete_group(id, false, cx),
-            Act::DeleteGroup(id) => self.delete_group(id, true, cx),
+            Act::DeleteGroup(id) => self.ask_delete_group(id, cx),
+            Act::PinGroup(id) => self.toggle_group_pin(id),
+            Act::ColorGroup(id) => self.next_group_color(id),
             _ => {}
         }
     }
@@ -468,6 +525,27 @@ impl AiConsole {
                 self.delete_group(id, close, cx);
                 Ok(json!({}))
             }
+            // `pinned` false unpins; left off, it pins.
+            "workspace_group.pin" => {
+                let id = group(self)?;
+                let pinned = params.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+                if let Some(found) = self.groups.iter_mut().find(|group| group.id == id) {
+                    found.pinned = pinned;
+                }
+                Ok(json!({}))
+            }
+            // A #rrggbb color, or `none` to take it off.
+            "workspace_group.color" => {
+                let id = group(self)?;
+                let color = match text_param(params, "color")? {
+                    "none" => None,
+                    text => Some(crate::cli::parse_color(text).ok_or("use #rrggbb or none")?),
+                };
+                if let Some(found) = self.groups.iter_mut().find(|group| group.id == id) {
+                    found.color = color;
+                }
+                Ok(json!({}))
+            }
             "workspace_group.new_workspace" => {
                 let id = group(self)?;
                 let new = self.next_id;
@@ -490,6 +568,8 @@ impl AiConsole {
                 "id": group.id,
                 "name": group.name.as_ref(),
                 "collapsed": group.collapsed,
+                "pinned": group.pinned,
+                "color": group.color.map(|color| format!("#{color:06x}")),
                 "workspaces": members,
             })
         });
@@ -512,6 +592,15 @@ mod tests {
     }
 
     #[test]
+    fn pinned_workspaces_and_groups_go_first_with_each_group_together() {
+        // List: a, b(g1, pinned group), c, d(g1), e(pinned).
+        let members = [None, Some(1), None, Some(1), None];
+        let pinned = [false, true, false, true, true];
+        assert_eq!(arranged(&members, &pinned), [1, 3, 4, 0, 2]);
+        assert_eq!(arranged(&members, &[false; 5]), [0, 1, 3, 2, 4], "nothing pinned: gathered");
+    }
+
+    #[test]
     fn a_workspace_joins_after_the_last_member_or_stays_for_the_first() {
         let members = [None, Some(1), None, Some(1), None];
         assert_eq!(join_place(&members, 0, 1), 3, "from above: its place shifts up by one");
@@ -530,15 +619,19 @@ mod tests {
     #[test]
     fn the_sidebar_shows_a_header_then_its_members_unless_folded() {
         let members = [None, Some(7), Some(7), None];
-        let open = sidebar_lines(&members, &[(7, false)]);
+        let open = sidebar_lines(&members, &[(7, false)], None);
         let rows = [Line::Row(0), Line::Header(7), Line::Row(1), Line::Row(2), Line::Row(3)];
         assert_eq!(open, rows);
 
-        let folded = sidebar_lines(&members, &[(7, true)]);
+        let folded = sidebar_lines(&members, &[(7, true)], None);
         assert_eq!(folded, [Line::Row(0), Line::Header(7), Line::Row(3)]);
 
+        // The workspace on screen stays in the list even when its group is folded.
+        let shown = sidebar_lines(&members, &[(7, true)], Some(2));
+        assert_eq!(shown, [Line::Row(0), Line::Header(7), Line::Row(2), Line::Row(3)]);
+
         // A group with nobody in it still shows, last.
-        let empty = sidebar_lines(&[None], &[(9, false)]);
+        let empty = sidebar_lines(&[None], &[(9, false)], Some(0));
         assert_eq!(empty, [Line::Row(0), Line::Header(9)]);
     }
 }
