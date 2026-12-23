@@ -3,9 +3,9 @@
 // cmux's canvas: a workspace's panes float as free boxes that overlap, move and resize by
 // hand, instead of tiling. Ctrl+Alt+C turns it on and off; the splits or grid underneath are
 // kept, so turning it off puts every pane back. In canvas mode each box has a ✥ handle at its
-// top left (drag to move) and a ◢ handle at its bottom right (drag to resize). Ctrl+Alt+Y is
+// top left (drag to move) and a ◢ handle at its bottom right (drag to resize). Ctrl+Alt+Q is
 // the overview: every pane of the workspace at once, scaled to fit, as a card with its name
-// and the end of its screen; a click on a card brings that pane up. Ctrl+Alt+I tidies: in a
+// and the end of its screen; a click on a card brings that pane up. Ctrl+Alt+U tidies: in a
 // canvas the boxes go back into the grid, and in tiling the splits become the grid.
 //
 // This file also holds the state shared by the three surfaces of this part (see 41 and 42):

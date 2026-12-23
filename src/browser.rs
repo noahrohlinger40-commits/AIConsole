@@ -668,8 +668,8 @@ pub fn page_key_for(keystroke: &Keystroke) -> Option<PageKey> {
         "f12" => Some(PageKey::DevTools),
         "ctrl-f5" => Some(PageKey::HardReload),
         "ctrl-alt-enter" => Some(PageKey::FocusMode),
-        "ctrl-alt-d" => Some(PageKey::Design),
-        "ctrl-alt-g" => Some(PageKey::Grab),
+        "ctrl-alt-shift-i" => Some(PageKey::Design),
+        "ctrl-alt-shift-g" => Some(PageKey::Grab),
         _ => None,
     }
 }
@@ -2495,8 +2495,8 @@ mod tests {
         let key = |text: &str| page_key_for(&Keystroke::parse(text).unwrap());
         assert_eq!(key("ctrl-f5"), Some(PageKey::HardReload));
         assert_eq!(key("ctrl-alt-enter"), Some(PageKey::FocusMode));
-        assert_eq!(key("ctrl-alt-d"), Some(PageKey::Design));
-        assert_eq!(key("ctrl-alt-g"), Some(PageKey::Grab));
+        assert_eq!(key("ctrl-alt-shift-i"), Some(PageKey::Design));
+        assert_eq!(key("ctrl-alt-shift-g"), Some(PageKey::Grab));
         // Escape is named, so focus mode can count it.
         assert_eq!(keystroke_for(0x1b, false, false, false).unwrap().key, "escape");
     }
