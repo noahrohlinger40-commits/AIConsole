@@ -98,20 +98,16 @@ pub enum Leaving {
 
 /// The question over the window while agents are mid-turn.
 pub fn leave_question(leaving: Leaving, busy: usize) -> String {
-    if busy == 0 {
-        return match leaving {
-            Leaving::Window => "Close this window?".to_string(),
-            Leaving::App => "Quit AIConsole?".to_string(),
-        };
-    }
+    let ask = match leaving {
+        Leaving::Window => "Close this window",
+        Leaving::App => "Quit AIConsole",
+    };
     let who = match busy {
+        0 => return format!("{ask}?"),
         1 => "1 chat is still working".to_string(),
         n => format!("{n} chats are still working"),
     };
-    match leaving {
-        Leaving::Window => format!("{who}. Close this window anyway?"),
-        Leaving::App => format!("{who}. Quit AIConsole anyway?"),
-    }
+    format!("{who}. {ask} anyway?")
 }
 
 /// Whether leaving needs an answer first: agents are mid-turn and the warning is on (the
