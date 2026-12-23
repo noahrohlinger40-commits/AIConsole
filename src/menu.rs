@@ -181,6 +181,10 @@ impl AiConsole {
             Item::new(theme, Act::SwitchTheme),
             Item::keyed("Full screen", Shortcut::FullScreen),
             Item::sep(),
+            Item::keyed("Right sidebar", Shortcut::Dock(None)),
+            Item::keyed("Task manager", Shortcut::Dock(Some(crate::dock::Panel::Tasks))),
+            Item::keyed("Vault", Shortcut::Dock(Some(crate::dock::Panel::Vault))),
+            Item::sep(),
             Item::new("Check for updates", Act::CheckUpdates),
             Item::keyed("Quit", Shortcut::Quit),
         ]
