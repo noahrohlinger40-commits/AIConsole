@@ -439,8 +439,13 @@ impl Drop for AiConsole {
     /// A closed window leaves the list of windows the command line can reach.
     fn drop(&mut self) {
         cli::remove_window_port_file(&settings_folder(), self.number);
-        if note_closed() && !separate() {
+        let deliberate = note_closed();
+        if deliberate && !separate() {
             let _ = std::fs::remove_file(super::session::session_file_for(self.number));
+        }
+        // The last window or a quit lets the background host keep every program (see 44).
+        if !deliberate {
+            super::host::leaving();
         }
     }
 }

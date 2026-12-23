@@ -55,6 +55,9 @@
 //   35. Agent commands: messages, sessions, fork, handoff, resume bindings (agentcli.rs)
 //   36. The right sidebar: files, find, sessions, feed, tasks, vault, todo, inbox (dock.rs)
 //   37. Drawing the right sidebar (dockview.rs)
+//   44. The background session host (host.rs)
+//   45. The relay and attach (relay.rs)
+//   46. tmux and zellij (mux.rs)
 
 // Release builds open no black console window next to the app. Debug builds keep
 // it, because that is where error messages show while building.
@@ -74,12 +77,15 @@ mod dock;
 mod dockview;
 mod find;
 mod groups;
+mod host;
 mod links;
 mod media;
 mod menu;
+mod mux;
 mod palette;
 mod panel;
 mod panes;
+mod relay;
 mod session;
 mod settings;
 mod settings_ui;
@@ -633,29 +639,13 @@ enum Ring {
     Ended(Option<u32>),
 }
 
-/// Start a program in a hidden terminal, plus a thread that reads everything it prints
-/// and a thread that waits for it to end. Both ring the doorbell (the channel).
-/// `env` is extra settings for the program, like which chat it is (see 10).
-fn start_hidden_terminal(
+/// The command that starts `words` in `folder` with `env`, and the program's name. Shared by
+/// a pane's own terminal and the background host (see 44).
+fn pty_command(
     words: &[String],
     folder: &Path,
     env: &[(&str, String)],
-) -> Result<(Hidden, Receiver<Ring>), String> {
-    // A folder in the list may have been moved or deleted since. The hidden terminal
-    // would quietly start in the home folder instead, so Claude could edit the wrong files.
-    if !folder.is_dir() {
-        return Err(format!("{} isn't a folder any more.", folder.display()));
-    }
-
-    let pty_size = PtySize {
-        rows: ROWS,
-        cols: COLS,
-        ..Default::default()
-    };
-    let pair = native_pty_system()
-        .openpty(pty_size)
-        .map_err(|err| format!("Could not open a hidden terminal: {err}"))?;
-
+) -> Result<(CommandBuilder, String), String> {
     let Some((name, args)) = words.split_first() else {
         return Err("There is no program to start.".into());
     };
@@ -698,6 +688,41 @@ fn start_hidden_terminal(
     for (name, value) in env {
         command.env(name, value);
     }
+
+    Ok((command, name.clone()))
+}
+
+/// Start a program in a hidden terminal, plus a thread that reads everything it prints
+/// and a thread that waits for it to end. Both ring the doorbell (the channel).
+/// `env` is extra settings for the program, like which chat it is (see 10).
+fn start_hidden_terminal(
+    words: &[String],
+    folder: &Path,
+    env: &[(&str, String)],
+) -> Result<(Hidden, Receiver<Ring>), String> {
+    // A folder in the list may have been moved or deleted since. The hidden terminal
+    // would quietly start in the home folder instead, so Claude could edit the wrong files.
+    if !folder.is_dir() {
+        return Err(format!("{} isn't a folder any more.", folder.display()));
+    }
+
+    // A pane that keeps its session in the background host (see 44) lives there instead.
+    if let Some(key) = host::take_offer() {
+        match host::start(words, folder, env, &key) {
+            Ok(started) => return Ok(started),
+            Err(problem) => eprintln!("aiconsole: session host: {problem}"),
+        }
+    }
+
+    let pty_size = PtySize {
+        rows: ROWS,
+        cols: COLS,
+        ..Default::default()
+    };
+    let pair = native_pty_system()
+        .openpty(pty_size)
+        .map_err(|err| format!("Could not open a hidden terminal: {err}"))?;
+    let (command, name) = pty_command(words, folder, env)?;
 
     let mut program = pair
         .slave
@@ -4254,6 +4279,8 @@ impl AiConsole {
             env.push(("AICONSOLE_HISTORY", file.display().to_string()));
         }
 
+        // With the session host on, this pane's program is kept by key (see 44).
+        host::offer(format!("w{}:{name}", self.number));
         let (hidden, output) = match start_hidden_terminal(words, folder, &env) {
             Ok(started) => started,
             Err(problem) => {
@@ -7501,6 +7528,10 @@ fn main() {
         }
         Some("hooks") => std::process::exit(agents::hooks_command(&args)),
         Some("skills") => std::process::exit(agentcli::skills_command(&args)),
+        Some("host") => std::process::exit(host::command(&args)),
+        Some("relay") => std::process::exit(relay::relay_command()),
+        Some("attach") => std::process::exit(relay::attach_command(&args)),
+        Some("mux") => std::process::exit(mux::command(&args)),
 
         // An aiconsole:// link (see 22): the app that is running follows it; with none
         // running, this run starts the app and follows it there.

@@ -336,6 +336,9 @@ impl AiConsole {
             // wake are cmds.rs's (see 33).
             agent if agentcli::METHODS.contains(&agent) => self.agent_method(agent, params, cx),
 
+            // tmux and zellij sessions as workspaces (see 46).
+            mux if mux.starts_with("mux.") => self.mux_method(mux, params, cx),
+
             // Windows, the URL scheme and full screen (see 22).
             window if window.starts_with("window.") => self.window_method(window, params, cx),
 
