@@ -53,6 +53,7 @@
 
 mod agents;
 mod browser;
+mod browsercfg;
 mod cli;
 mod cmds;
 mod config;
@@ -1379,6 +1380,14 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::Browser(PageKey::Forward), "Browser: forward", "ctrl-]"),
     (Shortcut::Browser(PageKey::Reload), "Browser: reload", "ctrl-r"),
     (Shortcut::Browser(PageKey::DevTools), "Browser: developer tools", "f12"),
+    // The font zoom keys zoom a page when a browser pane has the keys (see 20.6).
+    (Shortcut::Browser(PageKey::ZoomIn), "Browser: zoom in", ""),
+    (Shortcut::Browser(PageKey::ZoomOut), "Browser: zoom out", ""),
+    (Shortcut::Browser(PageKey::ZoomReset), "Browser: actual size", ""),
+    (Shortcut::Browser(PageKey::HardReload), "Browser: reload without the cache", "ctrl-f5"),
+    (Shortcut::Browser(PageKey::FocusMode), "Browser: focus mode (Esc twice)", "ctrl-alt-enter"),
+    (Shortcut::Browser(PageKey::Design), "Browser: design mode", "ctrl-alt-d"),
+    (Shortcut::Browser(PageKey::Grab), "Browser: grab an element (React Grab)", "ctrl-alt-g"),
     // Panes and workspaces (see 8e).
     (Shortcut::FocusPane(0), "Focus pane 1", "alt-1"),
     (Shortcut::FocusPane(1), "Focus pane 2", "alt-2"),
@@ -3982,6 +3991,9 @@ impl AiConsole {
             Shortcut::Find => self.toggle_find(),
             Shortcut::Clear => self.clear_focused(),
             Shortcut::CopyMode => self.toggle_copy_mode(),
+            Shortcut::ZoomIn if self.browser_zoom(PageKey::ZoomIn) => {}
+            Shortcut::ZoomOut if self.browser_zoom(PageKey::ZoomOut) => {}
+            Shortcut::ZoomReset if self.browser_zoom(PageKey::ZoomReset) => {}
             Shortcut::ZoomIn => self.zoom(Some(1.)),
             Shortcut::ZoomOut => self.zoom(Some(-1.)),
             Shortcut::ZoomReset => self.zoom(None),

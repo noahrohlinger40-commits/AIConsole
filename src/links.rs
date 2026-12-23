@@ -71,7 +71,7 @@ pub fn is_web(url: &str) -> bool {
 
 /// Whether this is the test rig (AICONSOLE_NO_TOASTS set), where nothing may open on the
 /// screen outside the window.
-fn on_rig() -> bool {
+pub fn on_rig() -> bool {
     std::env::var_os("AICONSOLE_NO_TOASTS").is_some()
 }
 

@@ -470,6 +470,7 @@ pub struct Loaded {
     pub commands: Vec<Command>,
     pub theme: Theme,
     pub panes: crate::panes::PaneSettings,
+    pub browser: crate::browsercfg::BrowserSettings,
     pub problems: Vec<String>,
 }
 
@@ -505,6 +506,7 @@ impl Loaded {
         loaded.keys = parse_keys(&all, &keys, &mut problems);
         loaded.theme = parse_theme(&all, &mut problems);
         loaded.panes = crate::panes::parse(&all, &mut problems);
+        loaded.browser = crate::browsercfg::parse(&all, &mut problems);
         loaded.problems.extend(problems);
         loaded
     }
@@ -517,6 +519,7 @@ static LIVE: RwLock<Loaded> = RwLock::new(Loaded {
     commands: Vec::new(),
     theme: Theme { colors: Vec::new() },
     panes: crate::panes::PaneSettings::DEFAULT,
+    browser: crate::browsercfg::BrowserSettings::new(),
     problems: Vec::new(),
 });
 
@@ -532,6 +535,11 @@ pub fn reload() -> Vec<String> {
 /// The pane and tab settings in use (see panes.rs).
 pub fn panes() -> crate::panes::PaneSettings {
     LIVE.read().unwrap().panes
+}
+
+/// The browser settings in use (see browsercfg.rs).
+pub fn browser() -> crate::browsercfg::BrowserSettings {
+    LIVE.read().unwrap().browser.clone()
 }
 
 /// Whether the settings file's theme is the light one.
