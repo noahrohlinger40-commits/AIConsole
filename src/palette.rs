@@ -163,6 +163,8 @@ impl AiConsole {
         acts.push(("Switch light and dark theme".to_string(), Act::SwitchTheme));
         acts.push(("Check for updates".to_string(), Act::CheckUpdates));
         acts.extend(self.group_entries());
+        acts.extend(self.layout_entries());
+        acts.extend(self.sidebar_entries());
         acts.extend(self.join_entries());
         for (title, act) in acts {
             entries.push(Entry { title, hint: String::new(), pick: Pick::Act(act) });

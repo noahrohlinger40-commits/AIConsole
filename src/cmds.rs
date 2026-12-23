@@ -155,6 +155,27 @@ pub const HELP: &[crate::cli::Entry] = &[
         "",
         "for each pane: programs, threads, CPU time and memory",
     ),
+    (
+        "canvas",
+        "on|off|toggle|overview|tidy",
+        "the canvas layout: free boxes, an overview of every pane, tidy back into a grid",
+    ),
+    (
+        "save-layout",
+        "NAME",
+        "save this workspace's panes and splits as a layout template (the same name replaces it)",
+    ),
+    (
+        "select-layout",
+        "NAME",
+        "start a saved layout as a workspace (an empty workspace takes it in place)",
+    ),
+    ("layouts", "", "list the saved layouts"),
+    (
+        "sidebar",
+        "templates|list|new NAME [--from T] [--force]|validate NAME|select NAME|default",
+        "custom sidebars: JSON files in the sidebars folder that replace the workspace list",
+    ),
 ];
 
 /// The methods the app answers here, for `capabilities`.
@@ -183,6 +204,11 @@ pub const METHODS: &[&str] = &[
     "system.top",
     "agent.sleep",
     "agent.wake",
+    "workspace.canvas",
+    "layout.save",
+    "layout.select",
+    "layout.list",
+    "sidebar.call",
 ];
 
 /// The commands that run on the command line's side (see `cli_side`).
@@ -339,6 +365,25 @@ pub fn build(
         "ports" => Ok(("system.ports", json!({}))),
         "proc" => Ok(("system.processes", json!({ "chat": named() }))),
         "top" => Ok(("system.top", json!({}))),
+
+        // The canvas, layout templates and custom sidebars (see 40 to 42).
+        "canvas" => {
+            let action = flag("action").or_else(|| first.map(|word| json!(word)));
+            Ok(("workspace.canvas", json!({ "action": action.unwrap_or_else(|| json!("toggle")) })))
+        }
+        "save-layout" | "select-layout" => {
+            let name = flag("name").unwrap_or_else(|| json!(words.join(" ")));
+            let method = if command == "save-layout" { "layout.save" } else { "layout.select" };
+            Ok((method, json!({ "name": name })))
+        }
+        "layouts" => Ok(("layout.list", json!({}))),
+        "sidebar" => {
+            let name = flag("name").or_else(|| words.get(1).map(|word| json!(word)));
+            let params = json!({
+                "action": first, "name": name, "from": flag("from"), "force": flag("force"),
+            });
+            Ok(("sidebar.call", params))
+        }
 
         // Only sleep and wake: agent message, inbox and sessions are agentcli.rs's (see 35).
         "agent" if matches!(first, Some("sleep" | "wake")) => {
@@ -780,6 +825,12 @@ impl AiConsole {
                         .map_or("could not wake it".into(), |p| p.to_string())),
                 }
             }
+
+            "workspace.canvas" => self.canvas_method(params),
+            "layout.save" | "layout.select" | "layout.list" => {
+                self.layout_method(method, params, cx)
+            }
+            "sidebar.call" => self.sidebar_method(params),
 
             _ => Err(format!("unknown method: {method}")),
         }
