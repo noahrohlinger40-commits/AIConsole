@@ -5,11 +5,11 @@
 use std::ops::Range;
 
 use ghostty_vt::terminal::ScrollViewport;
-use gpui::{
-    Context, Div, Keystroke, MouseButton, MouseDownEvent, ParentElement, Pixels, Stateful,
-    Styled, div, px, rgb, rgba,
-};
 use gpui::InteractiveElement;
+use gpui::{
+    Context, Div, Keystroke, MouseButton, MouseDownEvent, ParentElement, Pixels, Stateful, Styled,
+    div, px, rgb, rgba,
+};
 
 use crate::{AiConsole, LiveChat, Look, ScreenRow, Selection, config, restyle, selected_bytes};
 use crate::{highlight, selected_text};
@@ -103,14 +103,19 @@ pub fn rail_ticks(marks: &[u64], total: u64, track: f32) -> Vec<f32> {
         return Vec::new();
     }
     let ticks = marks.iter().filter(|&&row| row < total);
-    ticks.map(|&row| (track * row as f32 / total as f32).min(track - 2.).max(0.)).collect()
+    ticks
+        .map(|&row| (track * row as f32 / total as f32).min(track - 2.).max(0.))
+        .collect()
 }
 
 impl LiveChat {
     /// The scrollbar's track in the window: its top and height in pixels.
     fn bar_track(&self) -> (f32, f32) {
         let rows = f32::from(self.terminal.rows().unwrap_or(crate::ROWS));
-        (f32::from(self.screen_at.get().y) + config::now().pad_y, rows * config::row_height())
+        (
+            f32::from(self.screen_at.get().y) + config::now().pad_y,
+            rows * config::row_height(),
+        )
     }
 
     /// The mouse went down on the bar: grab the thumb where it is, or move it to the click.
@@ -150,7 +155,11 @@ impl LiveChat {
         let (top, height) = thumb(bar.total, bar.offset, bar.len, track)?;
         let id = self.id;
 
-        let color = if self.bar_grab.is_some() { 0x8b949ecc } else { 0x8b949e66 };
+        let color = if self.bar_grab.is_some() {
+            0x8b949ecc
+        } else {
+            0x8b949e66
+        };
         let grip = div()
             .absolute()
             .top(px(top))
@@ -161,9 +170,17 @@ impl LiveChat {
             .bg(rgba(color));
 
         // The turn rail: a tick where each prompt sent to an agent went in (see 35).
-        let ticks = rail_ticks(&self.agent_state.marks, bar.total, track).into_iter().map(|top| {
-            div().absolute().top(px(top)).left(px(0.)).w(px(11.)).h(px(2.)).bg(rgba(RAIL))
-        });
+        let ticks = rail_ticks(&self.agent_state.marks, bar.total, track)
+            .into_iter()
+            .map(|top| {
+                div()
+                    .absolute()
+                    .top(px(top))
+                    .left(px(0.))
+                    .w(px(11.))
+                    .h(px(2.))
+                    .bg(rgba(RAIL))
+            });
 
         // A wider strip than the thumb takes the mouse, so it is easy to hit.
         Some(
@@ -302,10 +319,7 @@ pub fn next_start(
 
 /// Where the word before `at` starts (vim's b), looking on earlier rows when this one has
 /// no more. A row with nothing in it counts as a word. At the top it stays where it is.
-pub fn prev_start(
-    at: (usize, usize),
-    get: &mut dyn FnMut(usize) -> Vec<u8>,
-) -> (usize, usize) {
+pub fn prev_start(at: (usize, usize), get: &mut dyn FnMut(usize) -> Vec<u8>) -> (usize, usize) {
     let (mut col, mut row) = at;
     let mut cls = get(row);
     col = col.min(cls.len());
@@ -378,7 +392,10 @@ fn first_letter(row: &ScreenRow) -> usize {
 /// The last column with a letter in it (0 for a blank row).
 pub fn last_letter(row: &ScreenRow) -> usize {
     let cols = row.starts.len().saturating_sub(1);
-    (0..cols).rev().find(|&col| kind(row, col) != 0).unwrap_or(0)
+    (0..cols)
+        .rev()
+        .find(|&col| kind(row, col) != 0)
+        .unwrap_or(0)
 }
 
 /// Where `query` is found, as (column, row), in reading order. A query with no capital
@@ -388,13 +405,25 @@ pub fn matches_of(rows: &[ScreenRow], query: &str) -> Vec<(usize, usize)> {
         return Vec::new();
     }
     let exact = query.chars().any(char::is_uppercase);
-    let needle = if exact { query.to_string() } else { query.to_ascii_lowercase() };
+    let needle = if exact {
+        query.to_string()
+    } else {
+        query.to_ascii_lowercase()
+    };
 
     let mut found = Vec::new();
     for (y, row) in rows.iter().enumerate() {
-        let text = if exact { row.text.to_string() } else { row.text.to_ascii_lowercase() };
+        let text = if exact {
+            row.text.to_string()
+        } else {
+            row.text.to_ascii_lowercase()
+        };
         for (byte, _) in text.match_indices(&needle) {
-            let col = row.starts.iter().position(|&start| start == byte).unwrap_or(0);
+            let col = row
+                .starts
+                .iter()
+                .position(|&start| start == byte)
+                .unwrap_or(0);
             found.push((col, y));
         }
     }
@@ -453,7 +482,9 @@ enum Then {
     Stay,
     Leave,
     /// Leave, and copy: the whole logical line under the cursor (Y), or the pick (y).
-    Copy { line: bool },
+    Copy {
+        line: bool,
+    },
 }
 
 impl LiveChat {
@@ -501,11 +532,16 @@ impl LiveChat {
         let (mut top, rows) = (bar.offset as usize, bar.len as usize);
 
         if row < top || row >= top + rows {
-            top = row.saturating_sub(rows / 2).min((bar.total as usize).saturating_sub(rows));
+            top = row
+                .saturating_sub(rows / 2)
+                .min((bar.total as usize).saturating_sub(rows));
             self.terminal.scroll_viewport(ScrollViewport::Row(top));
             self.refresh_screen();
         }
-        self.screen.get(row - top).map(|row| classes(row, big)).unwrap_or_default()
+        self.screen
+            .get(row - top)
+            .map(|row| classes(row, big))
+            .unwrap_or_default()
     }
 
     /// A key while copy mode is on. None when it is off. Otherwise the key is used up, and
@@ -547,7 +583,10 @@ impl LiveChat {
             "escape" => return Then::Stay,
             "enter" => {
                 let query = if typed.is_empty() {
-                    mode.search.as_ref().map(|(last, _)| last.clone()).unwrap_or_default()
+                    mode.search
+                        .as_ref()
+                        .map(|(last, _)| last.clone())
+                        .unwrap_or_default()
                 } else {
                     typed
                 };
@@ -625,7 +664,10 @@ impl LiveChat {
             "ctrl-y" | "ctrl-e" => {
                 let delta = if name == "ctrl-y" { -1 } else { 1 };
                 self.terminal.scroll_viewport(ScrollViewport::Delta(delta));
-                let now = self.terminal.scrollbar().map_or(top, |bar| bar.offset as usize);
+                let now = self
+                    .terminal
+                    .scrollbar()
+                    .map_or(top, |bar| bar.offset as usize);
                 mode.row = mode.row.clamp(now, (now + rows - 1).min(total - 1));
             }
 
@@ -707,7 +749,9 @@ impl LiveChat {
                 Shape::Block => {
                     let (a, b) = (anchor.0.min(cursor.0), anchor.0.max(cursor.0));
                     let inside = (first..=last).contains(&at);
-                    inside.then(|| selected_bytes(row, at, (a, at), (b, at))).flatten()
+                    inside
+                        .then(|| selected_bytes(row, at, (a, at), (b, at)))
+                        .flatten()
                 }
             };
             if let Some(range) = range {
@@ -717,7 +761,11 @@ impl LiveChat {
         if at == mode.row {
             let cell = (mode.col, at);
             let range: Option<Range<usize>> = selected_bytes(row, at, cell, cell);
-            let paint = |look: Look| Look { bg: Some(COPY_CURSOR), fg: Some(0x0d1117), ..look };
+            let paint = |look: Look| Look {
+                bg: Some(COPY_CURSOR),
+                fg: Some(0x0d1117),
+                ..look
+            };
             if let Some(range) = range {
                 pieces = restyle(&pieces, range, paint);
             }
@@ -786,7 +834,9 @@ pub fn path_at(text: &str, byte: usize) -> Option<String> {
     let byte = byte.min(text.len());
     let after = |at: usize| at + text[at..].chars().next().map_or(1, char::len_utf8);
     let start = text[..byte].rfind(ends_path).map_or(0, after);
-    let end = text[byte..].find(ends_path).map_or(text.len(), |at| byte + at);
+    let end = text[byte..]
+        .find(ends_path)
+        .map_or(text.len(), |at| byte + at);
     let mut path = text.get(start..end)?.trim_end_matches(['.', ':']);
 
     // "src\\main.rs:12:5" is the file at a line and column.
@@ -841,10 +891,16 @@ impl LiveChat {
 pub fn copy_bar(chat: &LiveChat, pane_width: f32, cx: &gpui::App) -> Option<Div> {
     let mode = chat.copy.as_ref()?;
     let help = match (&mode.prompt, mode.anchor, mode.shape) {
-        (Some((typed, forward)), _, _) => format!("{}{typed}\u{258f}", if *forward { '/' } else { '?' }),
+        (Some((typed, forward)), _, _) => {
+            format!("{}{typed}\u{258f}", if *forward { '/' } else { '?' })
+        }
         (None, Some(_), Shape::Letters) => "PICK  v V ^v shape  o ends  y copy  Esc quit".into(),
-        (None, Some(_), Shape::Lines) => "PICK LINES  v V ^v shape  o ends  y copy  Esc quit".into(),
-        (None, Some(_), Shape::Block) => "PICK BLOCK  v V ^v shape  o ends  y copy  Esc quit".into(),
+        (None, Some(_), Shape::Lines) => {
+            "PICK LINES  v V ^v shape  o ends  y copy  Esc quit".into()
+        }
+        (None, Some(_), Shape::Block) => {
+            "PICK BLOCK  v V ^v shape  o ends  y copy  Esc quit".into()
+        }
         _ => "COPY  hjkl w b e  0 ^ $  g G H M L  / ? n N  v V ^v pick  y Y copy  q quit".into(),
     };
 
@@ -864,7 +920,15 @@ pub fn copy_bar(chat: &LiveChat, pane_width: f32, cx: &gpui::App) -> Option<Div>
         .truncate()
         .child(help);
 
-    Some(div().absolute().bottom(px(14.)).left(px(14.)).right(px(14.)).flex().child(bar))
+    Some(
+        div()
+            .absolute()
+            .bottom(px(14.))
+            .left(px(14.))
+            .right(px(14.))
+            .flex()
+            .child(bar),
+    )
 }
 
 #[cfg(test)]
@@ -874,7 +938,11 @@ mod tests {
     use ghostty_vt::{Terminal, TerminalOptions};
 
     fn rows(bytes: &[u8]) -> Vec<ScreenRow> {
-        let size = TerminalOptions { cols: 30, rows: 3, max_scrollback: 0 };
+        let size = TerminalOptions {
+            cols: 30,
+            rows: 3,
+            max_scrollback: 0,
+        };
         let mut terminal = Terminal::new(size).unwrap();
         terminal.vt_write(bytes);
         ScreenReader::new().read(&terminal)
@@ -905,7 +973,11 @@ mod tests {
     #[test]
     fn the_turn_rail_puts_a_tick_at_each_prompts_row() {
         assert_eq!(rail_ticks(&[0, 50, 99], 100, 200.), vec![0., 100., 198.]);
-        assert_eq!(rail_ticks(&[150], 100, 200.), Vec::<f32>::new(), "trimmed away");
+        assert_eq!(
+            rail_ticks(&[150], 100, 200.),
+            Vec::<f32>::new(),
+            "trimmed away"
+        );
         assert!(rail_ticks(&[1], 0, 200.).is_empty());
     }
 
@@ -943,7 +1015,12 @@ mod tests {
 
     /// The rows of a screen as the word motions see them.
     fn classes_of(screen: &[ScreenRow], big: bool) -> impl FnMut(usize) -> Vec<u8> + '_ {
-        move |row| screen.get(row).map(|row| classes(row, big)).unwrap_or_default()
+        move |row| {
+            screen
+                .get(row)
+                .map(|row| classes(row, big))
+                .unwrap_or_default()
+        }
     }
 
     #[test]
@@ -1007,9 +1084,17 @@ mod tests {
         let bars = matches_of(&screen, "bar");
         assert_eq!(bars, [(4, 0), (0, 1), (0, 2)]);
         assert_eq!(match_from(&bars, (4, 0), true), Some((0, 1)));
-        assert_eq!(match_from(&bars, (0, 2), true), Some((4, 0)), "wraps to the first");
+        assert_eq!(
+            match_from(&bars, (0, 2), true),
+            Some((4, 0)),
+            "wraps to the first"
+        );
         assert_eq!(match_from(&bars, (0, 1), false), Some((4, 0)));
-        assert_eq!(match_from(&bars, (4, 0), false), Some((0, 2)), "wraps to the last");
+        assert_eq!(
+            match_from(&bars, (4, 0), false),
+            Some((0, 2)),
+            "wraps to the last"
+        );
         assert_eq!(match_from(&[], (0, 0), true), None);
     }
 
@@ -1056,10 +1141,16 @@ mod tests {
     #[test]
     fn a_path_is_found_under_the_click() {
         let at = |text: &str, find: &str| path_at(text, text.find(find).unwrap());
-        assert_eq!(at("  --> src\\main.rs:12:5", "main"), Some("src\\main.rs".into()));
+        assert_eq!(
+            at("  --> src\\main.rs:12:5", "main"),
+            Some("src\\main.rs".into())
+        );
         let whole = at("see C:\\Users\\NoahR\\a.txt.", "Users");
         assert_eq!(whole, Some("C:\\Users\\NoahR\\a.txt".into()));
-        assert_eq!(at("open (./docs/readme.md)", "docs"), Some("./docs/readme.md".into()));
+        assert_eq!(
+            at("open (./docs/readme.md)", "docs"),
+            Some("./docs/readme.md".into())
+        );
         assert_eq!(at("plain words only", "words"), None);
         assert_eq!(at("see https://a.b/c", "a.b"), None);
         assert_eq!(at("time 12:30", "12"), None);

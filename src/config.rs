@@ -186,7 +186,9 @@ fn set_number(value: &str, least: f32, most: f32, into: &mut f32) -> bool {
 }
 
 fn set_color(value: &str, into: &mut Option<u32>) -> bool {
-    parse_color(value).map(|color| *into = Some(color)).is_some()
+    parse_color(value)
+        .map(|color| *into = Some(color))
+        .is_some()
 }
 
 /// aiconsole.json read the way cmux reads its own file: // comment lines and trailing
@@ -274,7 +276,11 @@ pub fn ghostty_config_path() -> Option<PathBuf> {
 
 fn json_path() -> Option<PathBuf> {
     let app_data = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(app_data).join("AIConsole").join("aiconsole.json"))
+    Some(
+        PathBuf::from(app_data)
+            .join("AIConsole")
+            .join("aiconsole.json"),
+    )
 }
 
 /// The two files' modified times, to see whether either changed.
@@ -360,11 +366,15 @@ pub fn row_height() -> f32 {
 }
 
 pub fn text_color() -> u32 {
-    now().fg.unwrap_or_else(|| crate::settings::remap(crate::TEXT))
+    now()
+        .fg
+        .unwrap_or_else(|| crate::settings::remap(crate::TEXT))
 }
 
 pub fn background() -> u32 {
-    now().bg.unwrap_or_else(|| crate::settings::remap(crate::BACKGROUND))
+    now()
+        .bg
+        .unwrap_or_else(|| crate::settings::remap(crate::BACKGROUND))
 }
 
 /// The zoom after Ctrl+=, Ctrl+- (a step of 1 point) or Ctrl+0 (`None`), kept inside the limits.
@@ -377,7 +387,11 @@ pub fn zoom_step(base: f32, zoom: f32, step: Option<f32>) -> f32 {
 
 /// Give a terminal the config's colors, cursor and scrollback size.
 pub fn apply(terminal: &mut Terminal, cfg: &Config) {
-    let color = |c: u32| RgbColor { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 };
+    let color = |c: u32| RgbColor {
+        r: (c >> 16) as u8,
+        g: (c >> 8) as u8,
+        b: c as u8,
+    };
 
     let mut palette = Palette::default();
     for &(index, c) in &cfg.palette {
@@ -463,7 +477,11 @@ some-unknown-key = whatever
         let (cfg, problems) = from_text("theme = night\nforeground = #ffffff\n", Some(&folder));
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(cfg.bg, Some(0x101010));
-        assert_eq!(cfg.fg, Some(0xffffff), "the config's own line beats the theme");
+        assert_eq!(
+            cfg.fg,
+            Some(0xffffff),
+            "the config's own line beats the theme"
+        );
 
         let (_, problems) = from_text("theme = missing\n", Some(&folder));
         assert_eq!(problems.len(), 1);

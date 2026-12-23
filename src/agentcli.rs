@@ -83,8 +83,9 @@ const MARKS_KEPT: usize = 200;
 
 impl Binding {
     pub fn to_json(&self) -> Value {
-        let env: Map<String, Value> =
-            (self.env.iter()).map(|(key, value)| (key.clone(), json!(value))).collect();
+        let env: Map<String, Value> = (self.env.iter())
+            .map(|(key, value)| (key.clone(), json!(value)))
+            .collect();
         json!({
             "kind": self.kind, "checkpoint": self.checkpoint, "shell": self.shell,
             "cwd": self.cwd, "env": env,
@@ -97,7 +98,9 @@ impl Binding {
             let pairs = env
                 .iter()
                 .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())));
-            pairs.filter(|(key, value)| clean_env(key, value)).collect::<Vec<_>>()
+            pairs
+                .filter(|(key, value)| clean_env(key, value))
+                .collect::<Vec<_>>()
         });
         Some(Binding {
             kind: text("kind").unwrap_or_default(),
@@ -120,7 +123,9 @@ impl Binding {
                 .filter_map(|prefix| self.shell.strip_prefix(prefix))
                 .any(|rest| !chains_commands(rest))
         });
-        let here = Path::new(&self.cwd).as_os_str().eq_ignore_ascii_case(folder.as_os_str());
+        let here = Path::new(&self.cwd)
+            .as_os_str()
+            .eq_ignore_ascii_case(folder.as_os_str());
         approved && here
     }
 
@@ -146,16 +151,27 @@ fn plain_line(text: &str) -> bool {
 /// Names that hold secrets: a resume binding never stores them.
 pub fn sensitive(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
-    ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL", "AUTH", "COOKIE"]
-        .iter()
-        .any(|word| key.contains(word))
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "KEY",
+        "CREDENTIAL",
+        "AUTH",
+        "COOKIE",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
 }
 
 /// An environment pair that may be stored and typed: a plain name, and a value that can't
 /// end its quote or the line.
 fn clean_env(key: &str, value: &str) -> bool {
     let name = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    let quiet = !value.chars().any(|c| c.is_control() || matches!(c, '\'' | '"' | '&' | '|' | '^'));
+    let quiet = !value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\'' | '"' | '&' | '|' | '^'));
     name && quiet && !sensitive(key)
 }
 
@@ -172,7 +188,14 @@ pub fn parse_env(text: &str) -> Vec<(String, String)> {
 /// dropped. A refusal, a missing sign-in or a spent quota is not.
 pub fn retryable(error: &str) -> bool {
     let error = error.to_lowercase();
-    let no = ["unauthorized", "invalid api key", "credit", "quota", "billing", "not logged in"];
+    let no = [
+        "unauthorized",
+        "invalid api key",
+        "credit",
+        "quota",
+        "billing",
+        "not logged in",
+    ];
     let yes = [
         "overloaded",
         "capacity",
@@ -200,7 +223,10 @@ pub fn retry_delay(attempt: u32) -> Duration {
 /// A workspace's name from the first prompt: its first line, cut short. None for a slash
 /// command or a few letters.
 pub fn prompt_name(prompt: &str) -> Option<String> {
-    let line = prompt.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
     if line.starts_with('/') {
         return None;
     }
@@ -302,7 +328,9 @@ pub fn call_line(
     let sub = words.first().copied().unwrap_or_default();
     let rest = &words[words.len().min(1)..];
     let file = |what: &str| -> Result<String, String> {
-        let name = rest.first().ok_or_else(|| format!("which file? give the path to {what}"))?;
+        let name = rest
+            .first()
+            .ok_or_else(|| format!("which file? give the path to {what}"))?;
         Ok(match Path::new(name).is_absolute() {
             true => (*name).to_string(),
             false => Path::new(folder).join(name).display().to_string(),
@@ -314,26 +342,39 @@ pub fn call_line(
         ("agent", "message") => {
             let to = flag("to").or_else(|| rest.first().map(|word| json!(word)));
             let skip = usize::from(flag("to").is_none());
-            let text = rest.iter().skip(skip).copied().collect::<Vec<_>>().join(" ");
+            let text = rest
+                .iter()
+                .skip(skip)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" ");
             let to = to.ok_or("to which pane? use --to N")?;
             if text.is_empty() {
                 return Err("what should it say? give the message".into());
             }
-            ("agent.message", json!({ "chat": chat()?, "to": to, "text": text }))
+            (
+                "agent.message",
+                json!({ "chat": chat()?, "to": to, "text": text }),
+            )
         }
-        ("agent", "inbox") => ("agent.inbox", json!({ "chat": chat()?, "peek": flag("peek") })),
+        ("agent", "inbox") => (
+            "agent.inbox",
+            json!({ "chat": chat()?, "peek": flag("peek") }),
+        ),
         ("agent", _) => {
             return Err(
                 "usage: aiconsole agent message --to N TEXT | inbox [--peek] | sessions | sleep | wake"
                     .into()
             );
         }
-        ("session", "export") => {
-            ("session.export", json!({ "path": file("save the session to")? }))
-        }
-        ("session", "import") => {
-            ("session.import", json!({ "path": file("read the session from")? }))
-        }
+        ("session", "export") => (
+            "session.export",
+            json!({ "path": file("save the session to")? }),
+        ),
+        ("session", "import") => (
+            "session.import",
+            json!({ "path": file("read the session from")? }),
+        ),
         ("session", "move") => {
             let to = flag("to").or_else(|| rest.first().map(|word| json!(word)));
             (
@@ -346,7 +387,7 @@ pub fn call_line(
         ("session", "list") => ("agent.sessions", json!({})),
         ("session", _) => {
             return Err(
-                "usage: aiconsole session export FILE | import FILE | move --to N | list".into()
+                "usage: aiconsole session export FILE | import FILE | move --to N | list".into(),
             );
         }
         ("fork", _) => {
@@ -374,7 +415,7 @@ pub fn call_line(
                 "run" => ("surface.resume.run", params),
                 _ => {
                     return Err(
-                        "usage: aiconsole surface resume set|show|clear|run [options]".into()
+                        "usage: aiconsole surface resume set|show|clear|run [options]".into(),
                     );
                 }
             }
@@ -415,13 +456,20 @@ pub fn render(method: &str, result: &Value) -> Option<String> {
                 .map(|row| {
                     let text = |name: &str| row[name].as_str().unwrap_or_default().to_string();
                     let (agent, session, name) = (text("agent"), text("session"), text("name"));
-                    format!("{}  {name}  {agent}  {session}  {}", row["chat"], text("status"))
+                    format!(
+                        "{}  {name}  {agent}  {session}  {}",
+                        row["chat"],
+                        text("status")
+                    )
                 })
                 .collect();
             lines.join("\n")
         }
         "agent.inbox" => {
-            let messages = result["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let messages = result["messages"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if messages.is_empty() {
                 return Some("no messages".into());
             }
@@ -446,10 +494,21 @@ pub fn render(method: &str, result: &Value) -> Option<String> {
         "surface.resume.show" => {
             let mut lines = Vec::new();
             if let Some(agent) = result["agent"].as_object() {
-                lines.push(format!("agent {} session {}", agent["agent"], agent["session"]));
+                lines.push(format!(
+                    "agent {} session {}",
+                    agent["agent"], agent["session"]
+                ));
             }
-            for one in result["bindings"].as_array().map(Vec::as_slice).unwrap_or_default() {
-                let trust = if one["trusted"] == true { "trusted" } else { "not trusted" };
+            for one in result["bindings"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                let trust = if one["trusted"] == true {
+                    "trusted"
+                } else {
+                    "not trusted"
+                };
                 let (kind, checkpoint) = (one["kind"].as_str(), one["checkpoint"].as_str());
                 let shell = one["shell"].as_str().unwrap_or_default();
                 lines.push(format!(
@@ -458,7 +517,11 @@ pub fn render(method: &str, result: &Value) -> Option<String> {
                     checkpoint.unwrap_or("")
                 ));
             }
-            if lines.is_empty() { "nothing to resume".into() } else { lines.join("\n") }
+            if lines.is_empty() {
+                "nothing to resume".into()
+            } else {
+                lines.join("\n")
+            }
         }
         "surface.resume.set" | "surface.resume.clear" | "surface.resume.run" => "ok".into(),
         _ => return None,
@@ -524,19 +587,32 @@ impl AiConsole {
     /// A pane that is a terminal (a shell or a chat), by the number in `name`.
     fn terminal_mut(&mut self, params: &Value, name: &str) -> Result<&mut LiveChat, String> {
         let id = number_param(params, name)?;
-        self.chats.iter_mut().find(|chat| chat.id == id).ok_or_else(|| format!("no terminal {id}"))
+        self.chats
+            .iter_mut()
+            .find(|chat| chat.id == id)
+            .ok_or_else(|| format!("no terminal {id}"))
     }
 
     fn agent_message(&mut self, params: &Value) -> Result<Value, String> {
         let from = number_param(params, "chat")?;
         let to = number_param(params, "to")?;
-        let text: String = text_param(params, "text")?.chars().take(MESSAGE_CHARS).collect();
-        let name =
-            self.chats.iter().find(|chat| chat.id == from).map(|chat| chat.label().to_string());
+        let text: String = text_param(params, "text")?
+            .chars()
+            .take(MESSAGE_CHARS)
+            .collect();
+        let name = self
+            .chats
+            .iter()
+            .find(|chat| chat.id == from)
+            .map(|chat| chat.label().to_string());
 
         let target = self.terminal_mut(params, "to")?;
         let name = name.unwrap_or_else(|| format!("pane {from}"));
-        target.agent_state.inbox.push(Message { from, name: name.clone(), text: text.clone() });
+        target.agent_state.inbox.push(Message {
+            from,
+            name: name.clone(),
+            text: text.clone(),
+        });
         let extra = target.agent_state.inbox.len().saturating_sub(INBOX_KEPT);
         target.agent_state.inbox.drain(..extra);
 
@@ -547,7 +623,10 @@ impl AiConsole {
     fn agent_sessions(&self) -> Value {
         let rows = self.chats.iter().filter_map(|chat| {
             let (tool, id) = chat.agent.as_ref()?;
-            let workspace = self.workspaces.iter().find(|w| w.chats().contains(&chat.id));
+            let workspace = self
+                .workspaces
+                .iter()
+                .find(|w| w.chats().contains(&chat.id));
             Some(json!({
                 "chat": chat.id, "name": chat.name.to_string(), "agent": tool.program,
                 "session": id, "folder": chat.info.folder.display().to_string(),
@@ -609,12 +688,18 @@ impl AiConsole {
     fn session_handoff(&mut self, params: &Value, cx: &mut Context<Self>) -> Result<Value, String> {
         let from = number_param(params, "chat")?;
         let chat = self.terminal_mut(params, "chat")?;
-        let from_agent = chat.agent.as_ref().map(|(tool, id)| (tool.name, id.clone()));
+        let from_agent = chat
+            .agent
+            .as_ref()
+            .map(|(tool, id)| (tool.name, id.clone()));
         let rows = chat.screen.iter().rev().map(|row| row.text.trim_end());
         let mut screen: Vec<&str> = rows.skip_while(|row| row.is_empty()).take(60).collect();
         screen.reverse();
         let screen = screen.join("\n");
-        let (folder, last) = (chat.info.folder.display().to_string(), chat.last.to_string());
+        let (folder, last) = (
+            chat.info.folder.display().to_string(),
+            chat.last.to_string(),
+        );
 
         let wanted = params["to"].as_str().map(str::to_lowercase);
         let to = wanted.unwrap_or_else(|| match from_agent.as_ref().map(|(name, _)| *name) {
@@ -682,8 +767,10 @@ impl AiConsole {
                 json
             })
             .collect();
-        let agent =
-            chat.agent.as_ref().map(|(tool, id)| json!({ "agent": tool.program, "session": id }));
+        let agent = chat
+            .agent
+            .as_ref()
+            .map(|(tool, id)| json!({ "agent": tool.program, "session": id }));
         Ok(json!({ "agent": agent, "bindings": bindings }))
     }
 
@@ -691,7 +778,10 @@ impl AiConsole {
         let checkpoint = params["checkpoint"].as_str().map(String::from);
         let chat = self.terminal_mut(params, "chat")?;
         match checkpoint {
-            Some(name) => chat.agent_state.bindings.retain(|one| one.checkpoint != name),
+            Some(name) => chat
+                .agent_state
+                .bindings
+                .retain(|one| one.checkpoint != name),
             None => {
                 chat.agent_state.bindings.clear();
                 chat.agent = None;
@@ -706,7 +796,11 @@ impl AiConsole {
         let chat = self.terminal_mut(params, "chat")?;
         let powershell = chat.model.contains("pwsh");
         let lines: Vec<String> = (chat.agent_state.bindings.iter())
-            .filter(|one| checkpoint.as_ref().is_none_or(|name| &one.checkpoint == name))
+            .filter(|one| {
+                checkpoint
+                    .as_ref()
+                    .is_none_or(|name| &one.checkpoint == name)
+            })
             .map(|one| one.line(powershell))
             .collect();
         if lines.is_empty() {
@@ -777,7 +871,9 @@ impl AiConsole {
         let Ok(news) = serde_json::from_str::<Value>(json) else {
             return;
         };
-        let event = news["hook_event_name"].as_str().or_else(|| news["type"].as_str());
+        let event = news["hook_event_name"]
+            .as_str()
+            .or_else(|| news["type"].as_str());
 
         match event {
             Some("UserPromptSubmit") => {
@@ -796,8 +892,9 @@ impl AiConsole {
                 }
             }
             Some("StopFailure") => {
-                let text =
-                    news["error"].as_str().or_else(|| news["last_assistant_message"].as_str());
+                let text = news["error"]
+                    .as_str()
+                    .or_else(|| news["last_assistant_message"].as_str());
                 self.retry_later(chat, text.unwrap_or_default(), cx);
             }
             _ => {}
@@ -835,7 +932,10 @@ impl AiConsole {
         {
             live.renamed = Some(shared.clone());
         }
-        if let Some(workspace) = self.workspaces.iter_mut().find(|w| w.chats().contains(&chat))
+        if let Some(workspace) = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.chats().contains(&chat))
             && workspace.name.is_none()
         {
             workspace.name = Some(shared);
@@ -869,7 +969,10 @@ impl AiConsole {
             return;
         }
         live.agent_state.retry_token += 1;
-        let (token, wait) = (live.agent_state.retry_token, retry_delay(live.agent_state.retries));
+        let (token, wait) = (
+            live.agent_state.retry_token,
+            retry_delay(live.agent_state.retries),
+        );
 
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
@@ -930,21 +1033,34 @@ pub fn skill_text() -> String {
 
 /// Where the skill goes, for Claude and for Codex, under `home`.
 fn skill_files(home: &Path) -> [PathBuf; 2] {
-    [".claude", ".codex"]
-        .map(|folder| home.join(folder).join("skills").join("aiconsole").join("SKILL.md"))
+    [".claude", ".codex"].map(|folder| {
+        home.join(folder)
+            .join("skills")
+            .join("aiconsole")
+            .join("SKILL.md")
+    })
 }
 
 /// One line per skill file, saying whether it is installed, or with --json the same as a list.
 fn skills_list(files: &[PathBuf], json: bool) -> String {
-    let rows: Vec<(bool, String)> =
-        files.iter().map(|file| (file.is_file(), file.display().to_string())).collect();
+    let rows: Vec<(bool, String)> = files
+        .iter()
+        .map(|file| (file.is_file(), file.display().to_string()))
+        .collect();
     if json {
-        let rows = rows.iter().map(|(on, file)| json!({ "file": file, "installed": on }));
+        let rows = rows
+            .iter()
+            .map(|(on, file)| json!({ "file": file, "installed": on }));
         return Value::Array(rows.collect()).to_string();
     }
     let lines: Vec<String> = rows
         .iter()
-        .map(|(on, file)| format!("{}  {file}", if *on { "installed" } else { "not installed" }))
+        .map(|(on, file)| {
+            format!(
+                "{}  {file}",
+                if *on { "installed" } else { "not installed" }
+            )
+        })
         .collect();
     lines.join("\n")
 }
@@ -955,7 +1071,11 @@ pub fn skills_command(args: &[String]) -> i32 {
     let home = home_folder();
     let files = skill_files(&home);
 
-    match args.get(1).map(String::as_str).filter(|word| !word.starts_with("--")) {
+    match args
+        .get(1)
+        .map(String::as_str)
+        .filter(|word| !word.starts_with("--"))
+    {
         Some("install") => {
             for file in &files {
                 let made = std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))
@@ -1000,7 +1120,10 @@ mod tests {
     use super::*;
 
     fn flags(pairs: &[(&str, &str)]) -> Map<String, Value> {
-        pairs.iter().map(|(key, value)| (key.to_string(), json!(value))).collect()
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), json!(value)))
+            .collect()
     }
 
     fn call(command: &str, words: &[&str], pairs: &[(&str, &str)]) -> (&'static str, Value) {
@@ -1011,7 +1134,9 @@ mod tests {
 
     #[test]
     fn the_skills_list_is_json_when_asked() {
-        let file = std::env::temp_dir().join("aic-no-such-skill").join("SKILL.md");
+        let file = std::env::temp_dir()
+            .join("aic-no-such-skill")
+            .join("SKILL.md");
         let files = [file.clone()];
         assert_eq!(
             skills_list(&files, false),
@@ -1019,7 +1144,10 @@ mod tests {
         );
 
         let said: Value = serde_json::from_str(&skills_list(&files, true)).unwrap();
-        assert_eq!(said, json!([{ "file": file.display().to_string(), "installed": false }]));
+        assert_eq!(
+            said,
+            json!([{ "file": file.display().to_string(), "installed": false }])
+        );
     }
 
     #[test]
@@ -1049,7 +1177,10 @@ mod tests {
             prompt_name("fix the login bug\nand the tests").as_deref(),
             Some("fix the login bug")
         );
-        assert_eq!(prompt_name("\n\n  add   dark mode  ").as_deref(), Some("add dark mode"));
+        assert_eq!(
+            prompt_name("\n\n  add   dark mode  ").as_deref(),
+            Some("add dark mode")
+        );
         assert_eq!(prompt_name("/compact"), None);
         assert_eq!(prompt_name("ok"), None);
         let long = "x".repeat(80);
@@ -1068,7 +1199,10 @@ mod tests {
             r#"{"type":"summary"}"#,
         ]
         .join("\n");
-        assert_eq!(transcript_usage(&text).as_deref(), Some("opus-4-5 · 55k tokens used"));
+        assert_eq!(
+            transcript_usage(&text).as_deref(),
+            Some("opus-4-5 · 55k tokens used")
+        );
         assert_eq!(transcript_usage("{}"), None);
         assert_eq!(model_name("claude-sonnet-4-5"), "sonnet-4-5");
         assert_eq!(tokens(640), "640 tokens");
@@ -1087,7 +1221,13 @@ mod tests {
         assert!(sensitive("DB_PASSWORD"));
         assert!(!sensitive("TMUX_SESSION_NAME"));
         let env = parse_env("A=1, GITHUB_TOKEN=abc ,B=two,C='x',bad name=1,D=a&b");
-        assert_eq!(env, [("A".to_string(), "1".to_string()), ("B".to_string(), "two".to_string())]);
+        assert_eq!(
+            env,
+            [
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "two".to_string())
+            ]
+        );
     }
 
     #[test]
@@ -1099,7 +1239,10 @@ mod tests {
             cwd: "C:/work".into(),
             env: vec![("A".into(), "1".into())],
         };
-        assert_eq!(Binding::from_json(&binding.to_json()), Some(binding.clone()));
+        assert_eq!(
+            Binding::from_json(&binding.to_json()),
+            Some(binding.clone())
+        );
         assert_eq!(binding.line(true), "$env:A='1'; tmux attach -t work\r");
         assert_eq!(binding.line(false), "set \"A=1\"&& tmux attach -t work\r");
 
@@ -1121,7 +1264,10 @@ mod tests {
         let approved = r#"{"terminal":{"trustedResumeCommands":["tmux attach"]}}"#;
         let work = Path::new("c:/work");
         assert!(binding.trusted(approved, work));
-        assert!(!binding.trusted(approved, Path::new("C:/other")), "bound to its folder");
+        assert!(
+            !binding.trusted(approved, Path::new("C:/other")),
+            "bound to its folder"
+        );
         assert!(!binding.trusted("{}", work), "nothing approved");
         assert!(!binding.trusted(r#"{"terminal":{"trustedResumeCommands":[""]}}"#, work));
         assert!(!binding.trusted(r#"{"terminal":{"trustedResumeCommands":["ssh"]}}"#, work));
@@ -1166,17 +1312,36 @@ mod tests {
         assert_eq!(params["chat"], "7");
 
         let (_, params) = call("agent", &["message", "hello"], &[("to", "9")]);
-        assert_eq!((params["to"].as_str(), params["text"].as_str()), (Some("9"), Some("hello")));
-        assert!(call_line("agent", &["message", "4"], &flags(&[]), Some("7"), "", false).is_err());
+        assert_eq!(
+            (params["to"].as_str(), params["text"].as_str()),
+            (Some("9"), Some("hello"))
+        );
+        assert!(
+            call_line(
+                "agent",
+                &["message", "4"],
+                &flags(&[]),
+                Some("7"),
+                "",
+                false
+            )
+            .is_err()
+        );
         assert!(call_line("agent", &["message"], &flags(&[]), None, "", false).is_err());
 
-        assert_eq!(call("agent", &["inbox"], &[("peek", "true")]).0, "agent.inbox");
+        assert_eq!(
+            call("agent", &["inbox"], &[("peek", "true")]).0,
+            "agent.inbox"
+        );
         assert_eq!(call("sessions", &[], &[]).0, "agent.sessions");
         assert_eq!(call("fork", &["down"], &[]).1["direction"], "down");
         assert_eq!(call("fork", &[], &[]).1["direction"], "right");
         assert_eq!(call("handoff", &["codex"], &[]).1["to"], "codex");
         assert_eq!(call("session", &["fork"], &[]).0, "session.fork");
-        assert_eq!(call("session", &["move", "--to"], &[("to", "3")]).1["to"], "3");
+        assert_eq!(
+            call("session", &["move", "--to"], &[("to", "3")]).1["to"],
+            "3"
+        );
     }
 
     #[test]
@@ -1184,7 +1349,11 @@ mod tests {
         let (method, params) = call("session", &["export", "out/s.json"], &[]);
         assert_eq!(method, "session.export");
         assert!(
-            params["path"].as_str().unwrap().replace('\\', "/").ends_with("C:/work/out/s.json")
+            params["path"]
+                .as_str()
+                .unwrap()
+                .replace('\\', "/")
+                .ends_with("C:/work/out/s.json")
         );
         let (_, params) = call("session", &["import", "C:/abs/s.json"], &[]);
         assert_eq!(params["path"], "C:/abs/s.json");
@@ -1196,7 +1365,11 @@ mod tests {
         let (method, params) = call(
             "surface",
             &["resume", "set"],
-            &[("kind", "tmux"), ("checkpoint", "work"), ("shell", "tmux attach -t work")],
+            &[
+                ("kind", "tmux"),
+                ("checkpoint", "work"),
+                ("shell", "tmux attach -t work"),
+            ],
         );
         assert_eq!(method, "surface.resume.set");
         assert_eq!(params["shell"], "tmux attach -t work");
@@ -1205,9 +1378,20 @@ mod tests {
             call("surface", &["resume", "clear"], &[("checkpoint", "w")]).0,
             "surface.resume.clear"
         );
-        assert_eq!(call("surface", &["resume", "run"], &[]).0, "surface.resume.run");
+        assert_eq!(
+            call("surface", &["resume", "run"], &[]).0,
+            "surface.resume.run"
+        );
         assert!(
-            call_line("surface", &["resume", "bogus"], &flags(&[]), Some("1"), "", false).is_err()
+            call_line(
+                "surface",
+                &["resume", "bogus"],
+                &flags(&[]),
+                Some("1"),
+                "",
+                false
+            )
+            .is_err()
         );
     }
 
@@ -1216,10 +1400,15 @@ mod tests {
         for method in METHODS {
             assert!(render(method, &json!({})).is_some(), "{method}");
         }
-        let text =
-            render("agent.inbox", &json!({"messages":[{"from":3,"name":"api","text":"done"}]}));
+        let text = render(
+            "agent.inbox",
+            &json!({"messages":[{"from":3,"name":"api","text":"done"}]}),
+        );
         assert_eq!(text.as_deref(), Some("from api (3): done"));
-        assert_eq!(render("agent.sessions", &json!([])).as_deref(), Some("no agent sessions"));
+        assert_eq!(
+            render("agent.sessions", &json!([])).as_deref(),
+            Some("no agent sessions")
+        );
         assert!(render("chat.list", &json!([])).is_none());
     }
 
@@ -1234,7 +1423,12 @@ mod tests {
         assert!(handoff_command("gemini", file).starts_with("gemini -i \""));
         assert!(handoff_command("grok", file).contains("handoff notes: C:/Users/me"));
 
-        let text = handoff_text(Some(&("Claude", "s-1".into())), "C:/p", "All done", "$ ls\nfile");
+        let text = handoff_text(
+            Some(&("Claude", "s-1".into())),
+            "C:/p",
+            "All done",
+            "$ ls\nfile",
+        );
         assert!(text.contains("Claude (session s-1) was working in `C:/p`"));
         assert!(text.contains("All done") && text.contains("$ ls\nfile"));
     }
@@ -1255,7 +1449,10 @@ mod tests {
 
         let text = skill_text();
         assert!(text.starts_with("---\nname: aiconsole\n"));
-        assert!(text.contains("agent message"), "the commands come from the help text");
+        assert!(
+            text.contains("agent message"),
+            "the commands come from the help text"
+        );
         assert!(text.contains("new-split"));
         let _ = std::fs::remove_dir_all(&home);
     }

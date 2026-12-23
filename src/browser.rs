@@ -20,21 +20,19 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use async_channel::Sender;
 use crate::rgb;
+use async_channel::Sender;
 use gpui::{
     Bounds, ClipboardItem, Context, Div, Keystroke, MouseButton, Pixels, SharedString, Stateful,
-    Window, canvas,
-    div, fill, prelude::*, px,
+    Window, canvas, div, fill, prelude::*, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{Value, json};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
-    DocumentTitleChangedEventHandler,
+    AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
     FocusChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
 };
@@ -43,12 +41,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VIRTUAL
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
-use crate::browsercfg::{self, BrowserSettings, Visit};
-use crate::ssh::Remote;
 use super::{
     AiConsole, CLOSE_HOVER, HEADER, MAX_CHATS, Rect, TEXT, config, icon, row_background,
     settings_folder,
 };
+use crate::browsercfg::{self, BrowserSettings, Visit};
+use crate::ssh::Remote;
 
 // 20.1 Pages
 
@@ -153,7 +151,13 @@ impl Browser {
         start_page(&page, id, window, folder, news, history, via.as_ref());
 
         let typing = url.is_empty().then(String::new);
-        let browser = Self { id, page, typing, via: label, tunnel };
+        let browser = Self {
+            id,
+            page,
+            typing,
+            via: label,
+            tunnel,
+        };
         if !url.is_empty() {
             browser.navigate(url);
         }
@@ -172,7 +176,9 @@ impl Browser {
     /// Its tab's name: the page's title, else its address, else "New tab".
     pub fn label(&self) -> SharedString {
         let page = self.page.borrow();
-        let name = [&page.title, &page.url].into_iter().find(|text| !text.is_empty());
+        let name = [&page.title, &page.url]
+            .into_iter()
+            .find(|text| !text.is_empty());
         name.map_or_else(|| "New tab".into(), |name| name.clone().into())
     }
 
@@ -247,7 +253,12 @@ impl Browser {
     pub fn hard_reload(&self) {
         self.when_ready(|ready| {
             if let Ok(ready) = ready {
-                cdp(ready, "Page.reload", &json!({ "ignoreCache": true }), |_| {});
+                cdp(
+                    ready,
+                    "Page.reload",
+                    &json!({ "ignoreCache": true }),
+                    |_| {},
+                );
             }
         });
     }
@@ -301,8 +312,16 @@ impl Browser {
     /// The modes that are on, for the pane's top line.
     pub fn modes(&self) -> String {
         let page = self.page.borrow();
-        let on = [(page.focus_mode, "focus"), (page.design, "design"), (page.grab, "grab")];
-        on.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect::<Vec<_>>().join(" ")
+        let on = [
+            (page.focus_mode, "focus"),
+            (page.design, "design"),
+            (page.grab, "grab"),
+        ];
+        on.iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, name)| *name)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Give the page the keys.
@@ -409,7 +428,9 @@ fn start_page(
 
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(on_environment);
     let folder = HSTRING::from(folder.as_os_str());
-    let arguments = via.map(|via| engine_arguments(&via.server, via.loopback)).unwrap_or_default();
+    let arguments = via
+        .map(|via| engine_arguments(&via.server, via.loopback))
+        .unwrap_or_default();
     let options: ICoreWebView2EnvironmentOptions = CoreWebView2EnvironmentOptions::default().into();
     let arguments = HSTRING::from(arguments);
     let asked = unsafe {
@@ -453,7 +474,10 @@ fn ready(
         let _ = unsafe { controller.SetZoomFactor(zoom) };
     }
 
-    let ready = Ready { controller, webview };
+    let ready = Ready {
+        controller,
+        webview,
+    };
     let waiting = {
         let mut page = page.borrow_mut();
         page.ready = Some(ready.clone());
@@ -551,7 +575,11 @@ fn listen(
             let (waiting, url, title) = {
                 let mut page = page.borrow_mut();
                 page.loading = false;
-                (std::mem::take(&mut page.on_load), page.url.clone(), page.title.clone())
+                (
+                    std::mem::take(&mut page.on_load),
+                    page.url.clone(),
+                    page.title.clone(),
+                )
             };
             let mut seen = history.borrow_mut();
             browsercfg::visit(&mut seen, &url, &title, 1);
@@ -678,8 +706,13 @@ pub fn page_key_for(keystroke: &Keystroke) -> Option<PageKey> {
 /// key no app shortcut uses. Like gpui, Shift with a sign key gives the shifted sign and no
 /// "shift-": Ctrl+Shift+] is "ctrl-}".
 fn keystroke_for(vk: u32, ctrl: bool, alt: bool, shift: bool) -> Option<Keystroke> {
-    let signs =
-        [(0xdb, "[", "{"), (0xdd, "]", "}"), (0xbb, "=", "+"), (0xbd, "-", "_"), (0xbc, ",", "<")];
+    let signs = [
+        (0xdb, "[", "{"),
+        (0xdd, "]", "}"),
+        (0xbb, "=", "+"),
+        (0xbd, "-", "_"),
+        (0xbc, ",", "<"),
+    ];
     if let Some((_, plain, shifted)) = signs.into_iter().find(|&(key, ..)| key == vk) {
         let name = if shift { shifted } else { plain };
         return keystroke_for_name(name, ctrl, alt, false);
@@ -735,14 +768,16 @@ fn page_key(
         args.KeyEventKind(&mut kind)?;
         args.VirtualKey(&mut vk)?;
     }
-    let down = [COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN];
+    let down = [
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    ];
     if !down.contains(&kind) {
         return Ok(());
     }
 
     let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
-    let Some(keystroke) = keystroke_for(vk, held(VK_CONTROL), held(VK_MENU), held(VK_SHIFT))
-    else {
+    let Some(keystroke) = keystroke_for(vk, held(VK_CONTROL), held(VK_MENU), held(VK_SHIFT)) else {
         return Ok(());
     };
     let key = page_key_for(&keystroke);
@@ -771,12 +806,16 @@ fn page_key(
     let pane_key = matches!(
         key,
         Some(
-            PageKey::Address | PageKey::Back | PageKey::Forward | PageKey::FocusMode
-                | PageKey::Design | PageKey::Grab
+            PageKey::Address
+                | PageKey::Back
+                | PageKey::Forward
+                | PageKey::FocusMode
+                | PageKey::Design
+                | PageKey::Grab
         )
     );
-    let apps = super::shortcut(&keystroke).is_some()
-        || super::termui::page_key_is_the_apps(&keystroke);
+    let apps =
+        super::shortcut(&keystroke).is_some() || super::termui::page_key_is_the_apps(&keystroke);
     if apps || pane_key {
         unsafe { args.SetHandled(true)? };
         let _ = news.try_send(News::Key(keystroke));
@@ -831,7 +870,15 @@ pub fn address_for(typed: &str) -> Option<String> {
     }
 
     // A known scheme stays as typed. "localhost:3000" has a colon but no scheme.
-    let schemes = ["http:", "https:", "file:", "about:", "data:", "view-source:", "edge:"];
+    let schemes = [
+        "http:",
+        "https:",
+        "file:",
+        "about:",
+        "data:",
+        "view-source:",
+        "edge:",
+    ];
     let lower = typed.to_ascii_lowercase();
     if schemes.iter().any(|scheme| lower.starts_with(scheme)) {
         return Some(typed.to_string());
@@ -851,7 +898,11 @@ pub fn address_for(typed: &str) -> Option<String> {
     // One word with a dot, a port or "localhost" is a host. Local ones get plain http.
     let host = typed.split(['/', '?', '#']).next().unwrap_or_default();
     let name = host.rsplit_once(':').map_or(host, |(name, port)| {
-        if port.chars().all(|c| c.is_ascii_digit()) { name } else { host }
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            name
+        } else {
+            host
+        }
     });
     let one_word = !typed.contains(char::is_whitespace);
     let looks_like_host = name.contains('.') || name == "localhost" || name != host;
@@ -901,7 +952,11 @@ fn navigation_rule(set: &BrowserSettings, url: &str) -> Rule {
 
 /// The command line the page engine starts with to reach the web through `server`.
 fn engine_arguments(server: &str, loopback: bool) -> String {
-    let bypass = if loopback { " --proxy-bypass-list=<-loopback>" } else { "" };
+    let bypass = if loopback {
+        " --proxy-bypass-list=<-loopback>"
+    } else {
+        ""
+    };
     format!("--proxy-server={server}{bypass}")
 }
 
@@ -931,19 +986,34 @@ fn fill_around(area: Rect, holes: &[Rect]) -> Vec<Rect> {
         let mut spans: Vec<(f32, f32)> = holes
             .iter()
             .filter(|hole| hole.y < end && hole.y + hole.h > y)
-            .map(|hole| (hole.x.clamp(left, right), (hole.x + hole.w).clamp(left, right)))
+            .map(|hole| {
+                (
+                    hole.x.clamp(left, right),
+                    (hole.x + hole.w).clamp(left, right),
+                )
+            })
             .collect();
         spans.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         let mut x = left;
         for (from, to) in spans {
             if from > x {
-                out.push(Rect { x, y, w: from - x, h: end - y });
+                out.push(Rect {
+                    x,
+                    y,
+                    w: from - x,
+                    h: end - y,
+                });
             }
             x = x.max(to);
         }
         if right > x {
-            out.push(Rect { x, y, w: right - x, h: end - y });
+            out.push(Rect {
+                x,
+                y,
+                w: right - x,
+                h: end - y,
+            });
         }
     }
     out
@@ -1056,7 +1126,10 @@ impl Browsers {
         }
 
         // Any other page that still has them gives them back to the window.
-        let stray = self.list.iter().any(|b| b.has_keys() && Some(b.id) != wanted);
+        let stray = self
+            .list
+            .iter()
+            .any(|b| b.has_keys() && Some(b.id) != wanted);
         if stray && let Some(window) = self.window {
             let _ = unsafe { SetFocus(Some(window)) };
         }
@@ -1093,7 +1166,11 @@ impl AiConsole {
         let tab_of = self.opening_tab.take();
         let window = self.web.window.ok_or("the window is not ready yet")?;
         let holds = |w: &super::Workspace| beside.is_some_and(|pane| w.chats().contains(&pane));
-        let index = self.workspaces.iter().position(holds).unwrap_or(self.active);
+        let index = self
+            .workspaces
+            .iter()
+            .position(holds)
+            .unwrap_or(self.active);
         if tab_of.is_none() && self.workspaces[index].panes().len() >= MAX_CHATS {
             return Err(format!("this workspace already has {MAX_CHATS} panes"));
         }
@@ -1102,7 +1179,15 @@ impl AiConsole {
         self.next_id += 1;
         let (via, folder) = self.route_for(index)?;
         let news = self.web.news.clone();
-        let browser = Browser::open(id, window, url, &folder, news, self.web.history.clone(), via);
+        let browser = Browser::open(
+            id,
+            window,
+            url,
+            &folder,
+            news,
+            self.web.history.clone(),
+            via,
+        );
         self.web.list.push(browser);
 
         // `beside` may be a hidden tab: its pane is named by the tab it shows.
@@ -1128,21 +1213,41 @@ impl AiConsole {
     fn route_for(&mut self, index: usize) -> Result<(Routed, std::path::PathBuf), String> {
         let set = crate::settings::browser();
         let direct = settings_folder().join("webview");
-        let remote = self.workspaces[index].remote.clone().filter(|_| set.via_ssh);
+        let remote = self.workspaces[index]
+            .remote
+            .clone()
+            .filter(|_| set.via_ssh);
 
         if let Some(remote) = remote {
             let (tunnel, port) = start_tunnel(&remote)?;
             let folder = settings_folder().join(format!("webview-ssh-{port}"));
-            let tunnel = Tunnel { child: tunnel, folder: folder.clone() };
+            let tunnel = Tunnel {
+                child: tunnel,
+                folder: folder.clone(),
+            };
             let label = format!("via {}", remote.target);
             let server = format!("socks5://127.0.0.1:{port}");
-            return Ok((Some((Via { server, label, loopback: true }, Some(tunnel))), folder));
+            return Ok((
+                Some((
+                    Via {
+                        server,
+                        label,
+                        loopback: true,
+                    },
+                    Some(tunnel),
+                )),
+                folder,
+            ));
         }
         if let Some(proxy) = set.proxy {
             // A page engine takes one proxy per cookie folder, so each proxy has its own.
             let tag: String = proxy.chars().filter(char::is_ascii_alphanumeric).collect();
             let folder = settings_folder().join(format!("webview-{tag}"));
-            let via = Via { server: proxy, label: "via proxy".into(), loopback: false };
+            let via = Via {
+                server: proxy,
+                label: "via proxy".into(),
+                loopback: false,
+            };
             return Ok((Some((via, None)), folder));
         }
         Ok((None, direct))
@@ -1204,7 +1309,9 @@ impl AiConsole {
     /// typing, or the pane's own keys. Says whether the key was a browser pane's.
     pub(crate) fn browser_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
         let paste = keystroke.modifiers.control && keystroke.key == "v";
-        let paste = paste.then(|| cx.read_from_clipboard().and_then(|item| item.text())).flatten();
+        let paste = paste
+            .then(|| cx.read_from_clipboard().and_then(|item| item.text()))
+            .flatten();
         let history = self.web.history.clone();
         let Some(browser) = self.focused.and_then(|id| self.web.get_mut(id)) else {
             return false;
@@ -1342,7 +1449,10 @@ impl AiConsole {
             .border_b_1()
             .border_color(rgb(0x30363d))
             .text_color(rgb(0x8b949e))
-            .on_mouse_down(MouseButton::Right, Self::right_click(crate::menu::Target::Pane(id), cx))
+            .on_mouse_down(
+                MouseButton::Right,
+                Self::right_click(crate::menu::Target::Pane(id), cx),
+            )
             .child(back)
             .child(forward)
             .child(reload)
@@ -1432,7 +1542,10 @@ impl AiConsole {
             },
         };
         let hint = hint.map(|hint| {
-            div().ml_2().text_color(rgb(0x484f58)).child(format!("Tab: {hint}"))
+            div()
+                .ml_2()
+                .text_color(rgb(0x484f58))
+                .child(format!("Tab: {hint}"))
         });
 
         div()
@@ -1549,7 +1662,9 @@ fn pick_browser(
 ) -> Result<u64, String> {
     if let Some(asked) = asked {
         let known = browsers.iter().any(|&(id, _)| id == asked);
-        return known.then_some(asked).ok_or_else(|| format!("no browser pane {asked}"));
+        return known
+            .then_some(asked)
+            .ok_or_else(|| format!("no browser pane {asked}"));
     }
     let here: Vec<u64> = browsers
         .iter()
@@ -1562,13 +1677,18 @@ fn pick_browser(
     let newest = browsers.last().map(|&(id, _)| id);
 
     let none = "no browser pane is open; start one with `aiconsole browser open <url>`";
-    focused_here.or(newest_here).or(newest).ok_or_else(|| none.to_string())
+    focused_here
+        .or(newest_here)
+        .or(newest)
+        .ok_or_else(|| none.to_string())
 }
 
 /// A number a request gives as a number or as text.
 fn number(params: &Value, name: &str) -> Option<u64> {
     let value = params.get(name)?;
-    value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
 }
 
 fn text<'a>(params: &'a Value, name: &str) -> Option<&'a str> {
@@ -1590,7 +1710,9 @@ impl AiConsole {
 
         match name {
             "open" | "open_split" => {
-                let url = text(params, "url").and_then(address_for).unwrap_or_default();
+                let url = text(params, "url")
+                    .and_then(address_for)
+                    .unwrap_or_default();
                 let id = self.open_browser(caller.or(self.focused), &url)?;
                 if url.is_empty() {
                     return Ok(json!({ "surface": id }));
@@ -1615,7 +1737,10 @@ impl AiConsole {
     /// Every browser pane, for `browser identify`.
     fn browser_list(&self) -> Value {
         let rows = self.web.list.iter().map(|browser| {
-            let workspace = self.workspaces.iter().find(|w| w.chats().contains(&browser.id));
+            let workspace = self
+                .workspaces
+                .iter()
+                .find(|w| w.chats().contains(&browser.id));
             json!({
                 "surface": browser.id,
                 "url": browser.url(),
@@ -1629,15 +1754,20 @@ impl AiConsole {
     }
 
     fn pane_exists(&self, id: u64) -> bool {
-        self.workspaces.iter().any(|workspace| workspace.chats().contains(&id))
+        self.workspaces
+            .iter()
+            .any(|workspace| workspace.chats().contains(&id))
     }
 
     /// The browser a request is about (see pick_browser).
     fn browser_target(&self, params: &Value, caller: Option<u64>) -> Result<u64, String> {
-        let workspace_of =
-            |id: u64| self.workspaces.iter().position(|w| w.chats().contains(&id));
-        let browsers: Vec<_> =
-            self.web.list.iter().map(|browser| (browser.id, workspace_of(browser.id))).collect();
+        let workspace_of = |id: u64| self.workspaces.iter().position(|w| w.chats().contains(&id));
+        let browsers: Vec<_> = self
+            .web
+            .list
+            .iter()
+            .map(|browser| (browser.id, workspace_of(browser.id)))
+            .collect();
         let home = caller.and_then(workspace_of).unwrap_or(self.active);
         pick_browser(&browsers, number(params, "surface"), self.focused, home)
     }
@@ -1673,7 +1803,9 @@ impl AiConsole {
         later: &mut Option<Later>,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
-        let wait_ms = number(params, "timeout_ms").unwrap_or(PAGE_WAIT_MS).min(MOST_WAIT_MS);
+        let wait_ms = number(params, "timeout_ms")
+            .unwrap_or(PAGE_WAIT_MS)
+            .min(MOST_WAIT_MS);
         let browser = self.web.get(id).ok_or("the browser closed")?;
 
         // Answers the app already has.
@@ -1685,7 +1817,11 @@ impl AiConsole {
             "is_webview_focused" => return Ok(json!({ "focused": browser.has_keys() })),
             "console" | "errors" => {
                 let mut page = browser.page.borrow_mut();
-                let kept = if name == "console" { &mut page.console } else { &mut page.errors };
+                let kept = if name == "console" {
+                    &mut page.console
+                } else {
+                    &mut page.errors
+                };
                 if text(params, "action") == Some("clear") {
                     kept.clear();
                 }
@@ -1772,7 +1908,10 @@ impl AiConsole {
                 let what = text(params, "what").unwrap_or_default();
                 let file = text(params, "file").unwrap_or_default().to_string();
                 if what != "cookies" || file.is_empty() {
-                    refused(&shared, "import what? `import cookies FILE` or `import history FILE`");
+                    refused(
+                        &shared,
+                        "import what? `import cookies FILE` or `import history FILE`",
+                    );
                     return Ok(Value::Null);
                 }
                 let read = std::fs::read_to_string(&file).map_err(|err| format!("{file}: {err}"));
@@ -1785,8 +1924,10 @@ impl AiConsole {
 
             "upload" => {
                 let listed = params["files"].as_array().cloned().unwrap_or_default();
-                let files: Vec<String> =
-                    listed.iter().filter_map(|f| f.as_str().map(String::from)).collect();
+                let files: Vec<String> = listed
+                    .iter()
+                    .filter_map(|f| f.as_str().map(String::from))
+                    .collect();
                 if let Some(missing) = files.iter().find(|file| !Path::new(file).is_file()) {
                     refused(&shared, &format!("{missing} is not a file"));
                     return Ok(Value::Null);
@@ -1802,7 +1943,9 @@ impl AiConsole {
             }
 
             "zoom" => browser.when_ready(move |ready| {
-                let zoomed = ready.map_err(str::to_string).and_then(|ready| zoom(ready, &call));
+                let zoomed = ready
+                    .map_err(str::to_string)
+                    .and_then(|ready| zoom(ready, &call));
                 answer_once(&shared, zoomed);
             }),
 
@@ -1865,7 +2008,11 @@ fn needs_a_page(name: &str, url: &str) -> bool {
 
 /// The request's params with the command's name added, for the page helper.
 fn with_op(params: &Value, name: &str) -> Value {
-    let mut call = if params.is_object() { params.clone() } else { json!({}) };
+    let mut call = if params.is_object() {
+        params.clone()
+    } else {
+        json!({})
+    };
     call["op"] = json!(name);
     call
 }
@@ -1889,7 +2036,9 @@ fn go(ready: &Ready, name: &str, url: Option<&str>) -> Result<(), String> {
                 webview.GoBack()
             }
             "forward" => {
-                webview.CanGoForward(&mut can).map_err(|err| err.message())?;
+                webview
+                    .CanGoForward(&mut can)
+                    .map_err(|err| err.message())?;
                 if !can.as_bool() {
                     return Err("there is no page to go forward to".into());
                 }
@@ -1924,8 +2073,8 @@ fn cdp(
     params: &Value,
     done: impl FnOnce(Result<Value, String>) + 'static,
 ) {
-    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-        move |result, json| {
+    let handler =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
             let answer = match result {
                 Ok(()) => serde_json::from_str(&json).map_err(|err| err.to_string()),
                 Err(err) if json.is_empty() => Err(err.message()),
@@ -1933,10 +2082,13 @@ fn cdp(
             };
             done(answer);
             Ok(())
-        },
-    ));
+        }));
     let (method, params) = (HSTRING::from(method), HSTRING::from(params.to_string()));
-    let _ = unsafe { ready.webview.CallDevToolsProtocolMethod(&method, &params, &handler) };
+    let _ = unsafe {
+        ready
+            .webview
+            .CallDevToolsProtocolMethod(&method, &params, &handler)
+    };
 }
 
 /// Run JavaScript in the page and wait for it, promises too. A throw becomes the error.
@@ -1947,18 +2099,25 @@ fn evaluate(ready: &Ready, script: String, done: impl FnOnce(Result<Value, Strin
         "returnByValue": true,
         "userGesture": true,
     });
-    cdp(ready, "Runtime.evaluate", &params, move |answer| done(answer.and_then(evaluated)));
+    cdp(ready, "Runtime.evaluate", &params, move |answer| {
+        done(answer.and_then(evaluated))
+    });
 }
 
 /// What Runtime.evaluate answered: the value, or the first line of what was thrown.
 fn evaluated(answer: Value) -> Result<Value, String> {
     if let Some(details) = answer.get("exceptionDetails") {
         let description = details["exception"]["description"].as_str();
-        let thrown = description.or(details["text"].as_str()).unwrap_or("the script threw");
+        let thrown = description
+            .or(details["text"].as_str())
+            .unwrap_or("the script threw");
         let first = thrown.lines().next().unwrap_or(thrown);
         return Err(first.trim_start_matches("Error: ").to_string());
     }
-    Ok(answer["result"].get("value").cloned().unwrap_or(Value::Null))
+    Ok(answer["result"]
+        .get("value")
+        .cloned()
+        .unwrap_or(Value::Null))
 }
 
 /// Run one of the page helper's commands (see AGENT_SCRIPT) with `call` as its input.
@@ -1981,13 +2140,18 @@ fn type_text(ready: &Ready, call: Value, shared: Shared) {
         }
         let insert = json!({ "text": call["text"].as_str().unwrap_or_default() });
 
-        cdp(&ready.clone(), "Input.insertText", &insert, move |inserted| {
-            if let Err(why) = inserted {
-                return answer_once(&shared, Err(why));
-            }
-            let after = json!({ "op": "after", "snapshot_after": call["snapshot_after"] });
-            run_agent(&ready, &after, move |value| answer_once(&shared, value));
-        });
+        cdp(
+            &ready.clone(),
+            "Input.insertText",
+            &insert,
+            move |inserted| {
+                if let Err(why) = inserted {
+                    return answer_once(&shared, Err(why));
+                }
+                let after = json!({ "op": "after", "snapshot_after": call["snapshot_after"] });
+                run_agent(&ready, &after, move |value| answer_once(&shared, value));
+            },
+        );
     });
 }
 
@@ -2055,10 +2219,14 @@ fn press(ready: &Ready, call: &Value, shared: Shared) {
         "keyup" => send(ready, &up, finish(shared)),
         _ => {
             let ready_too = ready.clone();
-            send(ready, &down, Box::new(move |done| match done {
-                Ok(_) => send(&ready_too, &up, finish(shared)),
-                Err(why) => answer_once(&shared, Err(why)),
-            }));
+            send(
+                ready,
+                &down,
+                Box::new(move |done| match done {
+                    Ok(_) => send(&ready_too, &up, finish(shared)),
+                    Err(why) => answer_once(&shared, Err(why)),
+                }),
+            );
         }
     }
 }
@@ -2090,23 +2258,28 @@ fn upload(ready: &Ready, call: &Value, files: Vec<String>, shared: Shared) {
             return answer_once(&shared, Err(why));
         }
         let get = json!({ "expression": "window.__aicFileInput", "returnByValue": false });
-        cdp(&ready_too.clone(), "Runtime.evaluate", &get, move |answer| {
-            let object = answer.map(|answer| answer["result"]["objectId"].clone());
-            let Some(object) = object.ok().filter(Value::is_string) else {
-                return answer_once(&shared, Err("could not reach the file input".into()));
-            };
-            let set = json!({ "files": files, "objectId": object });
-            let ready_last = ready_too.clone();
-            cdp(&ready_too, "DOM.setFileInputFiles", &set, move |done| {
-                if let Err(why) = done {
-                    return answer_once(&shared, Err(why));
-                }
-                let announce = json!({ "op": "announce_file_input" });
-                run_agent(&ready_last, &announce, move |count| {
-                    answer_once(&shared, count.map(|count| json!({ "uploaded": count })));
+        cdp(
+            &ready_too.clone(),
+            "Runtime.evaluate",
+            &get,
+            move |answer| {
+                let object = answer.map(|answer| answer["result"]["objectId"].clone());
+                let Some(object) = object.ok().filter(Value::is_string) else {
+                    return answer_once(&shared, Err("could not reach the file input".into()));
+                };
+                let set = json!({ "files": files, "objectId": object });
+                let ready_last = ready_too.clone();
+                cdp(&ready_too, "DOM.setFileInputFiles", &set, move |done| {
+                    if let Err(why) = done {
+                        return answer_once(&shared, Err(why));
+                    }
+                    let announce = json!({ "op": "announce_file_input" });
+                    run_agent(&ready_last, &announce, move |count| {
+                        answer_once(&shared, count.map(|count| json!({ "uploaded": count })));
+                    });
                 });
-            });
-        });
+            },
+        );
     });
 }
 
@@ -2121,7 +2294,10 @@ fn import_cookies(ready: &Ready, text: &str, shared: Shared) {
     let count = list.len();
     let params = json!({ "cookies": list });
     cdp(ready, "Network.setCookies", &params, move |done| {
-        answer_once(&shared, done.map(|_| json!({ "imported": count, "skipped": skipped })));
+        answer_once(
+            &shared,
+            done.map(|_| json!({ "imported": count, "skipped": skipped })),
+        );
     });
 }
 
@@ -2186,16 +2362,48 @@ const GRAB_SCRIPT: &str = include_str!("browser_grab.js");
 
 /// Every browser command the app answers, as its request method.
 pub const METHODS: [&str; 42] = [
-    "browser.open", "browser.open_split", "browser.identify", "browser.navigate",
-    "browser.back", "browser.forward", "browser.reload", "browser.url", "browser.focus_webview",
-    "browser.is_webview_focused", "browser.devtools", "browser.zoom", "browser.wait",
-    "browser.click", "browser.dblclick", "browser.hover", "browser.focus", "browser.check",
-    "browser.uncheck", "browser.scroll_into_view", "browser.type", "browser.fill",
-    "browser.press", "browser.keydown", "browser.keyup", "browser.select", "browser.scroll",
-    "browser.snapshot", "browser.screenshot", "browser.get", "browser.is", "browser.eval",
-    "browser.console", "browser.errors", "browser.addinitscript", "browser.addscript",
-    "browser.addstyle", "browser.upload", "browser.import", "browser.focus_mode",
-    "browser.design", "browser.react_grab",
+    "browser.open",
+    "browser.open_split",
+    "browser.identify",
+    "browser.navigate",
+    "browser.back",
+    "browser.forward",
+    "browser.reload",
+    "browser.url",
+    "browser.focus_webview",
+    "browser.is_webview_focused",
+    "browser.devtools",
+    "browser.zoom",
+    "browser.wait",
+    "browser.click",
+    "browser.dblclick",
+    "browser.hover",
+    "browser.focus",
+    "browser.check",
+    "browser.uncheck",
+    "browser.scroll_into_view",
+    "browser.type",
+    "browser.fill",
+    "browser.press",
+    "browser.keydown",
+    "browser.keyup",
+    "browser.select",
+    "browser.scroll",
+    "browser.snapshot",
+    "browser.screenshot",
+    "browser.get",
+    "browser.is",
+    "browser.eval",
+    "browser.console",
+    "browser.errors",
+    "browser.addinitscript",
+    "browser.addscript",
+    "browser.addstyle",
+    "browser.upload",
+    "browser.import",
+    "browser.focus_mode",
+    "browser.design",
+    "browser.react_grab",
 ];
 
 /// Flags that stand alone; every other `--name` takes the next word as its value.
@@ -2219,7 +2427,9 @@ pub fn build_call(
                 params.insert(name.replace('-', "_"), json!(true));
             }
             Some(name) => {
-                let value = rest.next().ok_or_else(|| format!("--{name} needs a value"))?;
+                let value = rest
+                    .next()
+                    .ok_or_else(|| format!("--{name} needs a value"))?;
                 params.insert(name.replace('-', "_"), json!(value));
             }
             None => words.push(arg),
@@ -2292,7 +2502,10 @@ pub fn build_call(
         *file = json!(here.join(name).display().to_string());
     }
     if let Some(url) = params.get_mut("url")
-        && let Some(file) = url.as_str().map(|name| here.join(name)).filter(|file| file.is_file())
+        && let Some(file) = url
+            .as_str()
+            .map(|name| here.join(name))
+            .filter(|file| file.is_file())
     {
         *url = json!(file.display().to_string());
     }
@@ -2312,9 +2525,8 @@ pub fn render(method: &str, result: &Value) -> String {
         other => other.to_string(),
     };
     let rows = result.as_array().map(Vec::as_slice).unwrap_or_default();
-    let lines = |line: &dyn Fn(&Value) -> String| {
-        rows.iter().map(line).collect::<Vec<_>>().join("\n")
-    };
+    let lines =
+        |line: &dyn Fn(&Value) -> String| rows.iter().map(line).collect::<Vec<_>>().join("\n");
 
     match method {
         "browser.open" | "browser.open_split" if result.get("surface").is_some() => {
@@ -2415,7 +2627,13 @@ mod tests {
         for ok in ["http://a.b", "https://a.b/c", " HTTPS://A.B", "about:blank"] {
             assert!(is_web_address(ok), "{ok}");
         }
-        for bad in ["javascript:alert(1)", "file:///C:/x", "data:text/html,x", "about:srcdoc", ""] {
+        for bad in [
+            "javascript:alert(1)",
+            "file:///C:/x",
+            "data:text/html,x",
+            "about:srcdoc",
+            "",
+        ] {
             assert!(!is_web_address(bad), "{bad}");
         }
     }
@@ -2430,7 +2648,10 @@ mod tests {
         assert_eq!(go("localhost:3000"), "http://localhost:3000");
         assert_eq!(go("127.0.0.1:8080/x"), "http://127.0.0.1:8080/x");
         assert_eq!(go("about:blank"), "about:blank");
-        assert_eq!(go(r"C:\site\my page.html"), "file:///C:/site/my%20page.html");
+        assert_eq!(
+            go(r"C:\site\my page.html"),
+            "file:///C:/site/my%20page.html"
+        );
         assert_eq!(go(r"\\server\share\a.html"), "file:///server/share/a.html");
 
         // Words, or one word with no dot or port, are a search.
@@ -2443,14 +2664,24 @@ mod tests {
 
     #[test]
     fn the_background_leaves_holes_for_pages() {
-        let area = Rect { x: 0., y: 0., w: 100., h: 50. };
+        let area = Rect {
+            x: 0.,
+            y: 0.,
+            w: 100.,
+            h: 50.,
+        };
         let area_of = |parts: &[Rect]| parts.iter().map(|part| part.w * part.h).sum::<f32>();
 
         // No page: one rectangle, the whole area.
         assert_eq!(fill_around(area, &[]), vec![area]);
 
         // One page in the middle: the area minus the page, and nothing over the page.
-        let page = Rect { x: 20., y: 10., w: 30., h: 20. };
+        let page = Rect {
+            x: 20.,
+            y: 10.,
+            w: 30.,
+            h: 20.,
+        };
         let parts = fill_around(area, &[page]);
         assert_eq!(area_of(&parts), 100. * 50. - 30. * 20.);
         let covers = |part: &Rect, x: f32, y: f32| {
@@ -2461,19 +2692,40 @@ mod tests {
         assert!(parts.iter().any(|part| covers(part, 60., 40.)));
 
         // Two pages side by side, one sticking out of the area: only the area is painted.
-        let left = Rect { x: 0., y: 0., w: 40., h: 50. };
-        let out = Rect { x: 60., y: 30., w: 80., h: 40. };
+        let left = Rect {
+            x: 0.,
+            y: 0.,
+            w: 40.,
+            h: 50.,
+        };
+        let out = Rect {
+            x: 60.,
+            y: 30.,
+            w: 80.,
+            h: 40.,
+        };
         let parts = fill_around(area, &[left, out]);
         assert_eq!(area_of(&parts), 100. * 50. - 40. * 50. - 40. * 20.);
     }
 
     #[test]
     fn pages_are_placed_in_physical_pixels() {
-        let place = Rect { x: 10.2, y: 20., w: 100., h: 50.5 };
+        let place = Rect {
+            x: 10.2,
+            y: 20.,
+            w: 100.,
+            h: 50.5,
+        };
         let rect = physical(place, 1.25);
-        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (13, 25, 138, 88));
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (13, 25, 138, 88)
+        );
         let same = physical(place, 1.);
-        assert_eq!((same.left, same.top, same.right, same.bottom), (10, 20, 110, 71));
+        assert_eq!(
+            (same.left, same.top, same.right, same.bottom),
+            (10, 20, 110, 71)
+        );
     }
 
     #[test]
@@ -2504,10 +2756,22 @@ mod tests {
             super::super::shortcut(&keystroke)
         };
         assert_eq!(named(0xdd, true, false, true), "ctrl-}");
-        assert_eq!(app(0xdd, true, false, true), Some(super::super::Shortcut::NextWorkspace));
-        assert_eq!(app(0xbb, true, true, true), Some(super::super::Shortcut::Equalize));
-        assert_eq!(app(0xbb, true, false, false), Some(super::super::Shortcut::ZoomIn));
-        assert_eq!(app(0xbc, true, false, true), Some(super::super::Shortcut::ReloadConfig));
+        assert_eq!(
+            app(0xdd, true, false, true),
+            Some(super::super::Shortcut::NextWorkspace)
+        );
+        assert_eq!(
+            app(0xbb, true, true, true),
+            Some(super::super::Shortcut::Equalize)
+        );
+        assert_eq!(
+            app(0xbb, true, false, false),
+            Some(super::super::Shortcut::ZoomIn)
+        );
+        assert_eq!(
+            app(0xbc, true, false, true),
+            Some(super::super::Shortcut::ReloadConfig)
+        );
         assert_eq!(named(0xdb, true, false, false), "ctrl-[");
     }
 
@@ -2519,7 +2783,10 @@ mod tests {
         assert_eq!(key("ctrl-alt-shift-i"), Some(PageKey::Design));
         assert_eq!(key("ctrl-alt-shift-g"), Some(PageKey::Grab));
         // Escape is named, so focus mode can count it.
-        assert_eq!(keystroke_for(0x1b, false, false, false).unwrap().key, "escape");
+        assert_eq!(
+            keystroke_for(0x1b, false, false, false).unwrap().key,
+            "escape"
+        );
     }
 
     #[test]
@@ -2545,12 +2812,18 @@ mod tests {
         };
         assert_eq!(navigation_rule(&set, "http://localhost:3000/"), Rule::Open);
         assert_eq!(navigation_rule(&set, "about:blank"), Rule::Open);
-        assert_eq!(navigation_rule(&set, "https://pay.ok.com/x"), Rule::External);
+        assert_eq!(
+            navigation_rule(&set, "https://pay.ok.com/x"),
+            Rule::External
+        );
         let Rule::Blocked(why) = navigation_rule(&set, "https://evil.org/x") else {
             panic!("not blocked");
         };
         assert!(why.contains("evil.org"), "{why}");
-        assert_eq!(navigation_rule(&BrowserSettings::new(), "https://evil.org/"), Rule::Open);
+        assert_eq!(
+            navigation_rule(&BrowserSettings::new(), "https://evil.org/"),
+            Rule::Open
+        );
     }
 
     #[test]
@@ -2565,11 +2838,17 @@ mod tests {
 
     #[test]
     fn a_grabbed_element_is_kept_and_passed_on() {
-        let mut page = Page { grab: true, ..Page::default() };
+        let mut page = Page {
+            grab: true,
+            ..Page::default()
+        };
         let grabbed = heard(&mut page, r##"{"aic":"grab","text":"#go\nhtml: <b>"}"##);
         assert_eq!(grabbed.as_deref(), Some("#go\nhtml: <b>"));
         assert_eq!(page.last_grab, "#go\nhtml: <b>");
-        assert_eq!(heard(&mut page, r#"{"aic":"console","level":"log","text":"x"}"#), None);
+        assert_eq!(
+            heard(&mut page, r#"{"aic":"console","level":"log","text":"x"}"#),
+            None
+        );
     }
 
     #[test]
@@ -2593,12 +2872,21 @@ mod tests {
 
         let import = words("import cookies c.txt");
         let (method, params, _) = build_call(&import, None, r"C:\work").unwrap();
-        assert_eq!((method, &params["what"]), ("browser.import", &json!("cookies")));
+        assert_eq!(
+            (method, &params["what"]),
+            ("browser.import", &json!("cookies"))
+        );
         assert!(params["file"].as_str().unwrap().ends_with("c.txt"));
 
         let (method, params, _) = build_call(&words("react-grab on"), None, "").unwrap();
-        assert_eq!((method, &params["how"]), ("browser.react_grab", &json!("on")));
-        assert_eq!(build_call(&words("focus-mode"), None, "").unwrap().0, "browser.focus_mode");
+        assert_eq!(
+            (method, &params["how"]),
+            ("browser.react_grab", &json!("on"))
+        );
+        assert_eq!(
+            build_call(&words("focus-mode"), None, "").unwrap().0,
+            "browser.focus_mode"
+        );
     }
 
     #[test]
@@ -2617,14 +2905,20 @@ mod tests {
         type_address(&mut typed, &key("backspace"), None);
         assert_eq!(typed, "e x.co");
         assert_eq!(type_address(&mut typed, &key("enter"), None), Typed::Done);
-        assert_eq!(type_address(&mut typed, &key("escape"), None), Typed::Dropped);
+        assert_eq!(
+            type_address(&mut typed, &key("escape"), None),
+            Typed::Dropped
+        );
     }
 
     #[test]
     fn only_the_app_s_own_messages_are_kept() {
         let mut page = Page::default();
         heard(&mut page, r#"{"aic":"console","level":"log","text":"hi"}"#);
-        heard(&mut page, r#"{"aic":"error","level":"error","text":"boom"}"#);
+        heard(
+            &mut page,
+            r#"{"aic":"error","level":"error","text":"boom"}"#,
+        );
         heard(&mut page, r#"{"other":1}"#);
         heard(&mut page, "not json");
         assert_eq!(page.console.len(), 1);
@@ -2648,7 +2942,11 @@ mod tests {
 
         // A workspace with none falls back to the newest anywhere; none at all says so.
         assert_eq!(pick(None, None, 3), Ok(9));
-        assert!(pick_browser(&[], None, None, 0).unwrap_err().contains("browser open"));
+        assert!(
+            pick_browser(&[], None, None, 0)
+                .unwrap_err()
+                .contains("browser open")
+        );
     }
 
     #[test]
@@ -2663,13 +2961,22 @@ mod tests {
         // The pane can be named either way, and a flag beats a plain word.
         let (method, params, _) = build("surface:5 click #go --snapshot-after", None).unwrap();
         assert_eq!(method, "browser.click");
-        assert_eq!(params, json!({ "surface": "5", "selector": "#go", "snapshot_after": true }));
+        assert_eq!(
+            params,
+            json!({ "surface": "5", "selector": "#go", "snapshot_after": true })
+        );
         let (_, params, _) = build("--surface 5 fill #name --text Ada", None).unwrap();
-        assert_eq!(params, json!({ "surface": "5", "selector": "#name", "text": "Ada" }));
+        assert_eq!(
+            params,
+            json!({ "surface": "5", "selector": "#name", "text": "Ada" })
+        );
 
         let (method, params, _) = build("type #name Ada Lovelace", None).unwrap();
         assert_eq!(method, "browser.type");
-        assert_eq!(params, json!({ "selector": "#name", "text": "Ada Lovelace" }));
+        assert_eq!(
+            params,
+            json!({ "selector": "#name", "text": "Ada Lovelace" })
+        );
 
         let (method, params, _) = build("wait --text Done --timeout-ms 500", None).unwrap();
         assert_eq!(method, "browser.wait");
@@ -2682,7 +2989,10 @@ mod tests {
         let (method, params, json) = build("scroll-into-view #a --json", None).unwrap();
         assert_eq!((method, json), ("browser.scroll_into_view", true));
         assert_eq!(params, json!({ "selector": "#a" }));
-        assert_eq!(build("eval document.title", None).unwrap().1["script"], "document.title");
+        assert_eq!(
+            build("eval document.title", None).unwrap().1["script"],
+            "document.title"
+        );
 
         // A picture's name is saved in the folder the command was typed in, and a file
         // there opens by its name.
@@ -2693,22 +3003,37 @@ mod tests {
         std::fs::write(folder.join("page.html"), "<title>x</title>").unwrap();
         let words = line("open page.html");
         let (_, params, _) = build_call(&words, None, &folder.display().to_string()).unwrap();
-        assert_eq!(params["url"], folder.join("page.html").display().to_string());
+        assert_eq!(
+            params["url"],
+            folder.join("page.html").display().to_string()
+        );
         let (_, params, _) = build("navigate example.com", None).unwrap();
         assert_eq!(params["url"], "example.com");
         let _ = std::fs::remove_dir_all(&folder);
 
-        assert_eq!(build("fly", None).unwrap_err(), "unknown browser command: fly");
+        assert_eq!(
+            build("fly", None).unwrap_err(),
+            "unknown browser command: fly"
+        );
         assert!(build("", None).is_err());
-        assert_eq!(build("wait --text", None).unwrap_err(), "--text needs a value");
+        assert_eq!(
+            build("wait --text", None).unwrap_err(),
+            "--text needs a value"
+        );
     }
 
     #[test]
     fn browser_answers_read_as_plain_text() {
-        assert_eq!(render("browser.open", &json!({ "surface": 4 })), "surface:4");
+        assert_eq!(
+            render("browser.open", &json!({ "surface": 4 })),
+            "surface:4"
+        );
         let loaded = json!({ "url": "file:///a.html", "title": "A" });
         assert_eq!(render("browser.navigate", &loaded), "file:///a.html  A");
-        assert_eq!(render("browser.get", &json!("Clicked 1 time(s)")), "Clicked 1 time(s)");
+        assert_eq!(
+            render("browser.get", &json!("Clicked 1 time(s)")),
+            "Clicked 1 time(s)"
+        );
         assert_eq!(render("browser.eval", &json!({ "n": 2 })), r#"{"n":2}"#);
         assert_eq!(render("browser.is", &json!(true)), "true");
         assert_eq!(render("browser.click", &json!(true)), "ok");
@@ -2725,7 +3050,10 @@ mod tests {
     fn page_answers_are_read() {
         let value = json!({ "result": { "type": "string", "value": "AIC Test Page" } });
         assert_eq!(evaluated(value), Ok(json!("AIC Test Page")));
-        assert_eq!(evaluated(json!({ "result": { "type": "undefined" } })), Ok(Value::Null));
+        assert_eq!(
+            evaluated(json!({ "result": { "type": "undefined" } })),
+            Ok(Value::Null)
+        );
 
         let thrown = json!({ "exceptionDetails": { "text": "Uncaught",
             "exception": { "description": "Error: nothing matches #x\n    at find" } } });
@@ -2740,7 +3068,10 @@ mod tests {
     #[test]
     fn keys_are_named_for_devtools() {
         let enter = key_event("Enter").unwrap();
-        assert_eq!(enter, json!({ "key": "Enter", "windowsVirtualKeyCode": 13, "text": "\r" }));
+        assert_eq!(
+            enter,
+            json!({ "key": "Enter", "windowsVirtualKeyCode": 13, "text": "\r" })
+        );
         assert_eq!(key_event("down").unwrap()["key"], "ArrowDown");
         assert_eq!(key_event("a").unwrap()["windowsVirtualKeyCode"], 65);
         assert!(key_event("NotAKey").is_err());

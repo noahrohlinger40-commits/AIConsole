@@ -39,7 +39,13 @@ pub struct Find {
 impl Find {
     pub fn new(terminal: &Terminal) -> Option<Self> {
         let search = Search::new(terminal).ok()?;
-        Some(Self { query: String::new(), search, total: 0, current: 0, hits: Vec::new() })
+        Some(Self {
+            query: String::new(),
+            search,
+            total: 0,
+            current: 0,
+            hits: Vec::new(),
+        })
     }
 
     /// Search again for what is typed, and select the newest match.
@@ -84,7 +90,12 @@ impl Find {
                 .as_ref()
                 .is_some_and(|selected| selected.equals(terminal, found).unwrap_or(false));
             for (row, from, to) in rows_of(terminal, found, cols) {
-                self.hits.push(Hit { row, from, to, current });
+                self.hits.push(Hit {
+                    row,
+                    from,
+                    to,
+                    current,
+                });
             }
         }
     }
@@ -102,7 +113,12 @@ impl Find {
 /// The screen rows a match covers, as (row, first column, column after the last).
 /// A match that starts above the screen is left out (its end is drawn on a later look).
 fn rows_of(terminal: &Terminal, found: &Selection<'_>, cols: usize) -> Vec<(usize, usize, usize)> {
-    let point = |at| terminal.point_from_grid_ref(&at, PointSpace::Viewport).ok().flatten();
+    let point = |at| {
+        terminal
+            .point_from_grid_ref(&at, PointSpace::Viewport)
+            .ok()
+            .flatten()
+    };
     let (Some(start), Some(end)) = (point(found.start()), point(found.end())) else {
         return Vec::new();
     };
@@ -198,13 +214,21 @@ impl AiConsole {
         // In a narrow pane the typed words shrink (and end in "…"); the rest keeps its size, so
         // the bar stays inside the pane.
         let typed = if find.query.is_empty() {
-            div().w(px(150.)).min_w_0().truncate().text_color(rgb(0x6e7681)).child("Find")
+            div()
+                .w(px(150.))
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(0x6e7681))
+                .child("Find")
         } else {
             let typed = format!("{}▏", find.query);
             let words = crate::sidebar::tail_fit(&typed, px(146.), crate::MONO, cx);
             div().w(px(150.)).min_w_0().truncate().child(words)
         };
-        let count = div().flex_none().text_color(rgb(0x8b949e)).child(find.count());
+        let count = div()
+            .flex_none()
+            .text_color(rgb(0x8b949e))
+            .child(find.count());
 
         let bar = div()
             .min_w_0()
@@ -258,7 +282,10 @@ impl LiveChat {
                 let last = row.starts.len().saturating_sub(1);
                 let (from, to) = (hit.from.min(last), hit.to.min(last));
                 let color = if hit.current { CURRENT } else { MATCH };
-                let paint = |look: crate::Look| crate::Look { bg: Some(color), ..look };
+                let paint = |look: crate::Look| crate::Look {
+                    bg: Some(color),
+                    ..look
+                };
                 pieces = crate::restyle(&pieces, row.starts[from]..row.starts[to], paint);
             }
         }
@@ -266,7 +293,10 @@ impl LiveChat {
         if let Some((link_row, bytes)) = &self.link
             && *link_row == y
         {
-            let line = |look: crate::Look| crate::Look { underline: true, ..look };
+            let line = |look: crate::Look| crate::Look {
+                underline: true,
+                ..look
+            };
             pieces = crate::restyle(&pieces, bytes.clone(), line);
         }
         pieces
@@ -288,7 +318,11 @@ mod tests {
 
     /// A 3 row terminal where "two" is printed on four lines and the first ones scrolled away.
     fn scrolled() -> Terminal {
-        let size = TerminalOptions { cols: 20, rows: 3, max_scrollback: 100_000 };
+        let size = TerminalOptions {
+            cols: 20,
+            rows: 3,
+            max_scrollback: 100_000,
+        };
         let mut terminal = Terminal::new(size).unwrap();
         terminal.vt_write(b"one two\r\nthree two\r\nfour\r\nfive two\r\nsix two\r\n");
         terminal
@@ -297,7 +331,10 @@ mod tests {
     #[test]
     fn finds_matches_in_scrollback_and_on_screen() {
         let terminal = scrolled();
-        assert!(terminal.scrollback_rows().unwrap() > 0, "something must have scrolled off");
+        assert!(
+            terminal.scrollback_rows().unwrap() > 0,
+            "something must have scrolled off"
+        );
 
         let mut find = Find::new(&terminal).unwrap();
         find.set_query(&terminal, "two".into());
@@ -306,7 +343,11 @@ mod tests {
         assert_eq!(find.total, 4);
         assert_eq!(find.count(), format!("{}/4", find.current));
         assert!(find.current >= 1);
-        let on_screen = find.hits.iter().filter(|hit| hit.to - hit.from == 3).count();
+        let on_screen = find
+            .hits
+            .iter()
+            .filter(|hit| hit.to - hit.from == 3)
+            .count();
         assert!((1..4).contains(&on_screen), "{:?}", find.hits);
 
         find.set_query(&terminal, "nothing here".into());
@@ -344,7 +385,11 @@ mod props {
     use proptest::prelude::*;
 
     fn lines(count: usize) -> Terminal {
-        let size = TerminalOptions { cols: 20, rows: 3, max_scrollback: 100_000 };
+        let size = TerminalOptions {
+            cols: 20,
+            rows: 3,
+            max_scrollback: 100_000,
+        };
         let mut terminal = Terminal::new(size).unwrap();
         for i in 0..count {
             terminal.vt_write(format!("row {i} two\r\n").as_bytes());

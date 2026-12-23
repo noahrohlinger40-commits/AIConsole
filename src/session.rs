@@ -265,7 +265,10 @@ fn tabs_to_json(pane: &TabsSave) -> Value {
 fn tabs_from_json(json: &Value) -> Option<TabsSave> {
     let Some(list) = json.get("tabs").and_then(Value::as_array) else {
         let tab = pane_from_json(json)?;
-        return Some(TabsSave { tabs: vec![tab], shown: 0 });
+        return Some(TabsSave {
+            tabs: vec![tab],
+            shown: 0,
+        });
     };
 
     let read: Vec<Option<PaneSave>> = list.iter().map(pane_from_json).collect();
@@ -362,17 +365,32 @@ pub(crate) fn workspace_from_json(json: &Value) -> Option<WorkspaceSave> {
         remote: json
             .get("remote")
             .and_then(Value::as_array)
-            .map(|words| words.iter().filter_map(|w| w.as_str().map(String::from)).collect())
+            .map(|words| {
+                words
+                    .iter()
+                    .filter_map(|w| w.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default(),
         layout,
         zoomed: index("zoomed"),
         focused: index("focused"),
         zoom: json.get("zoom").and_then(Value::as_f64).unwrap_or(0.) as f32,
         look: crate::RowLook {
-            color: json.get("color").and_then(Value::as_u64).map(|color| color as u32),
+            color: json
+                .get("color")
+                .and_then(Value::as_u64)
+                .map(|color| color as u32),
             pinned: json.get("pinned").and_then(Value::as_bool).unwrap_or(false),
-            note: json.get("note").and_then(Value::as_str).unwrap_or_default().to_string(),
-            lane: json.get("lane").and_then(Value::as_str).and_then(crate::Lane::from_label),
+            note: json
+                .get("note")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            lane: json
+                .get("lane")
+                .and_then(Value::as_str)
+                .and_then(crate::Lane::from_label),
         },
         group: index("group"),
     })
@@ -428,9 +446,18 @@ impl Session {
             let one = |group: &Value| {
                 Some(GroupSave {
                     name: group.get("name")?.as_str()?.to_string(),
-                    collapsed: group.get("collapsed").and_then(Value::as_bool).unwrap_or(false),
-                    pinned: group.get("pinned").and_then(Value::as_bool).unwrap_or(false),
-                    color: group.get("color").and_then(Value::as_u64).map(|color| color as u32),
+                    collapsed: group
+                        .get("collapsed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    pinned: group
+                        .get("pinned")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    color: group
+                        .get("color")
+                        .and_then(Value::as_u64)
+                        .map(|color| color as u32),
                 })
             };
             list.iter().filter_map(one).collect::<Vec<_>>()
@@ -717,7 +744,10 @@ impl AiConsole {
 
         // A workspace names its group by its place in the saved list of groups.
         for (saved, workspace) in workspaces.iter_mut().zip(&self.workspaces) {
-            saved.group = self.groups.iter().position(|group| Some(group.id) == workspace.group);
+            saved.group = self
+                .groups
+                .iter()
+                .position(|group| Some(group.id) == workspace.group);
         }
         let groups = (self.groups.iter())
             .map(|group| GroupSave {
@@ -780,7 +810,11 @@ impl AiConsole {
         WorkspaceSave {
             name: workspace.saved_name().map(|name| name.to_string()),
             folder: workspace.folder.display().to_string(),
-            remote: workspace.remote.as_ref().map(Remote::to_words).unwrap_or_default(),
+            remote: workspace
+                .remote
+                .as_ref()
+                .map(Remote::to_words)
+                .unwrap_or_default(),
             layout,
             zoomed: place(kept.zoomed),
             focused: place(focused),
@@ -948,7 +982,12 @@ impl AiConsole {
             title: chat.title.as_ref().map(ToString::to_string),
             renamed: chat.renamed.as_ref().map(ToString::to_string),
             url: None,
-            resume: chat.agent_state.bindings.iter().map(Binding::to_json).collect(),
+            resume: chat
+                .agent_state
+                .bindings
+                .iter()
+                .map(Binding::to_json)
+                .collect(),
         })
     }
 
@@ -962,7 +1001,10 @@ impl AiConsole {
         // A browser opens its address again, as a tab where `opening_tab` says. Only a web
         // address does: a tampered file must not load javascript: or file: pages.
         if pane.kind == Kind::Browser {
-            let url = pane.url.as_deref().filter(|url| crate::browser::is_web_address(url));
+            let url = pane
+                .url
+                .as_deref()
+                .filter(|url| crate::browser::is_web_address(url));
             return self.open_browser(None, url.unwrap_or_default()).ok();
         }
 
@@ -1164,7 +1206,10 @@ impl AiConsole {
             Err(err) => {
                 let err = err.to_string();
                 if is_news(&mut self.last_save_error, Some(&err)) {
-                    log(&settings_folder(), &format!("could not save the session: {err}"));
+                    log(
+                        &settings_folder(),
+                        &format!("could not save the session: {err}"),
+                    );
                 }
             }
         }
@@ -1271,7 +1316,10 @@ mod tests {
     fn a_repeated_save_error_is_logged_once() {
         let mut last = None;
         let answers = [Some("A"), Some("A"), Some("B"), None, None, Some("A")];
-        let news: Vec<bool> = answers.iter().map(|now| super::is_news(&mut last, *now)).collect();
+        let news: Vec<bool> = answers
+            .iter()
+            .map(|now| super::is_news(&mut last, *now))
+            .collect();
         assert_eq!(news, [true, false, true, true, false, true]);
     }
 
@@ -1334,7 +1382,10 @@ mod tests {
 
     /// A pane with one tab.
     fn one(tab: PaneSave) -> TabsSave {
-        TabsSave { tabs: vec![tab], shown: 0 }
+        TabsSave {
+            tabs: vec![tab],
+            shown: 0,
+        }
     }
 
     /// A pane with four tabs, the second one shown: a Claude chat, a shell its program
@@ -1345,7 +1396,10 @@ mod tests {
         let mut renamed = shell("C:\\a", "");
         renamed.renamed = Some("logs".into());
         let page = browser("https://example.com/");
-        TabsSave { tabs: vec![claude("C:\\a", "z"), titled, renamed, page], shown: 1 }
+        TabsSave {
+            tabs: vec![claude("C:\\a", "z"), titled, renamed, page],
+            shown: 1,
+        }
     }
 
     /// Two workspaces: a grid of two, and splits (a right split, then the right half split
@@ -1511,7 +1565,10 @@ mod tests {
         let old = json!({ "version": 1, "workspaces": [{ "folder": "C:\\a", "layout": {
             "grid": [pane_to_json(&shell("C:\\a", "hi"))] } }] });
         let back = Session::from_json(&old.to_string()).unwrap();
-        assert_eq!(back.workspaces[0].layout, LayoutSave::Grid(vec![one(shell("C:\\a", "hi"))]));
+        assert_eq!(
+            back.workspaces[0].layout,
+            LayoutSave::Grid(vec![one(shell("C:\\a", "hi"))])
+        );
         assert_eq!(back.workspaces[0].zoom, 0.);
 
         // An unreadable tab is dropped and the shown one keeps its place; a pane with no
@@ -1521,7 +1578,10 @@ mod tests {
         let back = tabs_from_json(&pane).unwrap();
         assert_eq!(back.tabs.len(), 3);
         assert_eq!(back.tabs[back.shown].title.as_deref(), Some("build"));
-        assert_eq!(tabs_from_json(&json!({ "tabs": [{ "kind": "hologram" }] })), None);
+        assert_eq!(
+            tabs_from_json(&json!({ "tabs": [{ "kind": "hologram" }] })),
+            None
+        );
     }
 
     #[test]
@@ -1653,7 +1713,11 @@ mod tests {
     #[test]
     #[ignore]
     fn scrollback_cost() {
-        let size = TerminalOptions { cols: 120, rows: 40, ..Default::default() };
+        let size = TerminalOptions {
+            cols: 120,
+            rows: 40,
+            ..Default::default()
+        };
         let mut terminal = Terminal::new(size).unwrap();
         for n in 0..200_000 {
             let line = format!("line {n} of a long scrollback with some text\r\n");
@@ -1662,7 +1726,10 @@ mod tests {
         let start = std::time::Instant::now();
         let text = scrollback_of(&terminal);
         let kept = text.map_or(0, |text| text.len());
-        eprintln!("scrollback_of took {:?} ({kept} bytes kept)", start.elapsed());
+        eprintln!(
+            "scrollback_of took {:?} ({kept} bytes kept)",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -1676,7 +1743,12 @@ mod tests {
             std::fs::write(file_in(&folder, number), "{}").unwrap();
         }
         // Other files in the folder are not sessions.
-        for other in ["session.bad.json", "session-x.json", "session-1.json", "session.log"] {
+        for other in [
+            "session.bad.json",
+            "session-x.json",
+            "session-1.json",
+            "session.log",
+        ] {
             std::fs::write(folder.join(other), "").unwrap();
         }
         assert_eq!(saved_numbers(&folder), vec![1, 2, 3]);
@@ -1725,17 +1797,39 @@ mod props {
     fn pane() -> impl Strategy<Value = PaneSave> {
         (
             prop::sample::select(vec![
-                Kind::Claude, Kind::Codex, Kind::Shell, Kind::Browser, Kind::Preview, Kind::Diff,
+                Kind::Claude,
+                Kind::Codex,
+                Kind::Shell,
+                Kind::Browser,
+                Kind::Preview,
+                Kind::Diff,
             ]),
             (text(), text(), text()),
             prop::option::of((text(), "[a-zA-Z0-9][a-zA-Z0-9_-]{0,19}")),
             prop::option::of("[a-z \n]{0,30}"),
-            (prop::option::of(text()), prop::option::of(text()), prop::option::of(text())),
+            (
+                prop::option::of(text()),
+                prop::option::of(text()),
+                prop::option::of(text()),
+            ),
         )
-            .prop_map(|(kind, (model, folder, name), agent, scrollback, (title, renamed, url))| {
-                let resume = Vec::new();
-                PaneSave { kind, model, folder, name, agent, scrollback, title, renamed, url, resume }
-            })
+            .prop_map(
+                |(kind, (model, folder, name), agent, scrollback, (title, renamed, url))| {
+                    let resume = Vec::new();
+                    PaneSave {
+                        kind,
+                        model,
+                        folder,
+                        name,
+                        agent,
+                        scrollback,
+                        title,
+                        renamed,
+                        url,
+                        resume,
+                    }
+                },
+            )
     }
 
     fn tabs() -> impl Strategy<Value = TabsSave> {
@@ -1746,16 +1840,18 @@ mod props {
     }
 
     fn node() -> impl Strategy<Value = NodeSave> {
-        tabs().prop_map(NodeSave::Pane).prop_recursive(3, 8, 2, |inner| {
-            (any::<bool>(), 0.1f32..0.9, inner.clone(), inner).prop_map(
-                |(across, share, first, second)| NodeSave::Split {
-                    across,
-                    share,
-                    first: Box::new(first),
-                    second: Box::new(second),
-                },
-            )
-        })
+        tabs()
+            .prop_map(NodeSave::Pane)
+            .prop_recursive(3, 8, 2, |inner| {
+                (any::<bool>(), 0.1f32..0.9, inner.clone(), inner).prop_map(
+                    |(across, share, first, second)| NodeSave::Split {
+                        across,
+                        share,
+                        first: Box::new(first),
+                        second: Box::new(second),
+                    },
+                )
+            })
     }
 
     fn workspace() -> impl Strategy<Value = WorkspaceSave> {
@@ -1783,12 +1879,24 @@ mod props {
 
     fn session() -> impl Strategy<Value = Session> {
         (
-            prop::option::of((0f32..2000., 0f32..2000., 100f32..3000., 100f32..3000., any::<bool>())),
+            prop::option::of((
+                0f32..2000.,
+                0f32..2000.,
+                100f32..3000.,
+                100f32..3000.,
+                any::<bool>(),
+            )),
             any::<bool>(),
             prop::collection::vec(workspace(), 1..4),
         )
             .prop_map(|(window, sidebar_open, workspaces)| Session {
-                window: window.map(|(x, y, w, h, maximized)| WindowSave { x, y, w, h, maximized }),
+                window: window.map(|(x, y, w, h, maximized)| WindowSave {
+                    x,
+                    y,
+                    w,
+                    h,
+                    maximized,
+                }),
                 sidebar_open,
                 active: 0,
                 workspaces,

@@ -7,8 +7,8 @@
 // "textBox": {"submit": "ctrl-enter"}. It grows to "maxLines" lines, then scrolls.
 
 use gpui::{
-    Context, Div, InteractiveElement, Keystroke, MouseButton, ParentElement, Stateful,
-    Styled, div, px,
+    Context, Div, InteractiveElement, Keystroke, MouseButton, ParentElement, Stateful, Styled, div,
+    px,
 };
 
 use crate::{AiConsole, MONO, rgb};
@@ -60,7 +60,9 @@ impl Buf {
     }
 
     pub fn end(&mut self) {
-        self.at += self.text[self.at..].find('\n').unwrap_or(self.text.len() - self.at);
+        self.at += self.text[self.at..]
+            .find('\n')
+            .unwrap_or(self.text.len() - self.at);
     }
 
     /// The line the cursor is on and how many letters in it is.
@@ -78,14 +80,23 @@ impl Buf {
         let starts: Vec<usize> = std::iter::once(0)
             .chain(self.text.match_indices('\n').map(|(at, _)| at + 1))
             .collect();
-        let target = if up { line.checked_sub(1) } else { Some(line + 1).filter(|n| *n < starts.len()) };
+        let target = if up {
+            line.checked_sub(1)
+        } else {
+            Some(line + 1).filter(|n| *n < starts.len())
+        };
         let Some(target) = target else {
             return;
         };
 
         let from = starts[target];
-        let to = starts.get(target + 1).map_or(self.text.len(), |next| next - 1);
-        let letters: Vec<usize> = self.text[from..to].char_indices().map(|(at, _)| from + at).collect();
+        let to = starts
+            .get(target + 1)
+            .map_or(self.text.len(), |next| next - 1);
+        let letters: Vec<usize> = self.text[from..to]
+            .char_indices()
+            .map(|(at, _)| from + at)
+            .collect();
         self.at = letters.get(column).copied().unwrap_or(to);
     }
 
@@ -104,7 +115,9 @@ impl Buf {
         let into = self.at - start;
         lines[line].insert(into, '▏');
 
-        let first = (line + 1).saturating_sub(max).min(lines.len().saturating_sub(max));
+        let first = (line + 1)
+            .saturating_sub(max)
+            .min(lines.len().saturating_sub(max));
         lines.into_iter().skip(first).take(max).collect()
     }
 
@@ -131,7 +144,9 @@ impl AiConsole {
     /// What the pane's TextBox takes from the pane's height, 0 when it has none.
     pub fn textbox_extra(&self, pane: u64) -> f32 {
         let max = crate::comforts::current().box_max_lines;
-        self.set.boxes.get(&pane).map_or(0., |tb| height(tb.buf.line_count().min(max), crate::config::row_height()))
+        self.set.boxes.get(&pane).map_or(0., |tb| {
+            height(tb.buf.line_count().min(max), crate::config::row_height())
+        })
     }
 
     /// Ctrl+Alt+B: show the box with the keys; with the keys already there, hide it.
@@ -145,7 +160,13 @@ impl AiConsole {
             }
             Some(tb) => tb.focused = true,
             None => {
-                self.set.boxes.insert(pane, TextBox { focused: true, ..TextBox::default() });
+                self.set.boxes.insert(
+                    pane,
+                    TextBox {
+                        focused: true,
+                        ..TextBox::default()
+                    },
+                );
             }
         }
     }
@@ -175,7 +196,11 @@ impl AiConsole {
             "escape" => tb.focused = false,
             "enter" => {
                 // The send key, or a line break.
-                let sends = if look.box_enter_sends { !mods.shift } else { mods.control };
+                let sends = if look.box_enter_sends {
+                    !mods.shift
+                } else {
+                    mods.control
+                };
                 if sends {
                     self.send_textbox(pane, cx);
                 } else {
@@ -196,7 +221,9 @@ impl AiConsole {
                     tb.buf.insert(&text);
                 }
             }
-            _ if plain => tb.buf.insert(keystroke.key_char.as_deref().unwrap_or_default()),
+            _ if plain => tb
+                .buf
+                .insert(keystroke.key_char.as_deref().unwrap_or_default()),
             _ => {}
         }
         true
@@ -212,35 +239,53 @@ impl AiConsole {
             return;
         }
 
-        if let (Some(chat), Ok(enter)) =
-            (self.chats.iter_mut().find(|chat| chat.id == pane), Keystroke::parse("enter"))
-        {
+        if let (Some(chat), Ok(enter)) = (
+            self.chats.iter_mut().find(|chat| chat.id == pane),
+            Keystroke::parse("enter"),
+        ) {
             chat.unread = 0;
             chat.paste(&text);
             chat.send_key(&enter);
         }
-        if self.chats.iter().any(|chat| chat.id == pane && chat.tool == Some(crate::CODEX)) {
+        if self
+            .chats
+            .iter()
+            .any(|chat| chat.id == pane && chat.tool == Some(crate::CODEX))
+        {
             self.alerts.last_prompt = Some(pane);
         }
         cx.notify();
     }
 
     /// The box under a pane's screen, when it has one.
-    pub fn textbox_view(&self, pane: u64, width: f32, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub fn textbox_view(
+        &self,
+        pane: u64,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         let tb = self.set.boxes.get(&pane)?;
         let max = crate::comforts::current().box_max_lines;
         let row = crate::config::row_height();
 
         let room = px((width - 2. * crate::BOX_PAD - 24.).max(0.));
         let lines: Vec<_> = if tb.buf.text.is_empty() && !tb.focused {
-            vec![div().text_color(rgb(0x6e7681)).child("TextBox: Ctrl+Alt+J to type here")]
+            vec![
+                div()
+                    .text_color(rgb(0x6e7681))
+                    .child("TextBox: Ctrl+Alt+J to type here"),
+            ]
         } else if tb.buf.text.is_empty() {
             vec![div().child("▏")]
         } else {
             tb.buf
                 .shown(max)
                 .into_iter()
-                .map(|line| div().whitespace_nowrap().child(crate::sidebar::tail_fit(&line, room, MONO, cx)))
+                .map(|line| {
+                    div()
+                        .whitespace_nowrap()
+                        .child(crate::sidebar::tail_fit(&line, room, MONO, cx))
+                })
                 .collect()
         };
 

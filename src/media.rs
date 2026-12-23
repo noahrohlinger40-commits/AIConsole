@@ -26,8 +26,7 @@ use ghostty_vt::render::{ImageIterator, ImagePlacement, KittyPlacementKind, Snap
 use ghostty_vt::{Terminal, error::Result as GhosttyResult};
 use gpui::{
     AnyElement, Div, IntoElement, ObjectFit, ParentElement, RenderImage, Styled, StyledImage,
-    Window, canvas,
-    div, img, px,
+    Window, canvas, div, img, px,
 };
 use image::{DynamicImage, Frame, ImageReader, RgbaImage};
 
@@ -63,7 +62,11 @@ impl DecodePng for PngDecoder {
 
         let mut bytes = Bytes::new_with_alloc(alloc, rgba.as_raw().len()).ok()?;
         bytes.copy_from_slice(rgba.as_raw());
-        Some(DecodedImage { width, height, data: bytes })
+        Some(DecodedImage {
+            width,
+            height,
+            data: bytes,
+        })
     }
 }
 
@@ -78,7 +81,9 @@ pub fn init() {
 
 /// Any picture the image crate knows, shrunk to ITERM_PIXELS. None when it can't be read.
 fn decode(data: &[u8]) -> Option<DynamicImage> {
-    let reader = ImageReader::new(Cursor::new(data)).with_guessed_format().ok()?;
+    let reader = ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
     let picture = reader.decode().ok()?;
 
     let pixels = u64::from(picture.width()) * u64::from(picture.height());
@@ -119,7 +124,11 @@ enum Reading {
     /// Ordinary bytes pass through. `held` is the start of ESC ] 1337 ; File= seen so far.
     Plain { held: Vec<u8> },
     /// Inside the image sequence: its bytes so far, until BEL or ESC \.
-    Image { body: Vec<u8>, esc: bool, too_big: bool },
+    Image {
+        body: Vec<u8>,
+        esc: bool,
+        too_big: bool,
+    },
 }
 
 /// Turns iTerm2 inline images in a program's output into kitty graphics sequences. Every
@@ -133,7 +142,10 @@ const OPENING: &[u8] = b"\x1b]1337;File=";
 
 impl Rewriter {
     pub fn new() -> Self {
-        Self { reading: Reading::Plain { held: Vec::new() }, next_id: FIRST_ID }
+        Self {
+            reading: Reading::Plain { held: Vec::new() },
+            next_id: FIRST_ID,
+        }
     }
 
     /// The bytes to give Ghostty in place of `bytes`.
@@ -160,8 +172,11 @@ impl Rewriter {
                     if OPENING.starts_with(held) {
                         i += 1;
                         if held.len() == OPENING.len() {
-                            self.reading =
-                                Reading::Image { body: Vec::new(), esc: false, too_big: false };
+                            self.reading = Reading::Image {
+                                body: Vec::new(),
+                                esc: false,
+                                too_big: false,
+                            };
                         }
                     } else {
                         // Not ours: give the held bytes back, then look at this one fresh.
@@ -241,10 +256,16 @@ impl Rewriter {
         let cant = |why: std::io::Error| format!("can't read {}: {why}", path.display());
         let size = std::fs::metadata(path).map_err(cant)?.len();
         if size > ITERM_MAX as u64 {
-            return Err(format!("{} is bigger than {} MB", path.display(), ITERM_MAX >> 20));
+            return Err(format!(
+                "{} is bigger than {} MB",
+                path.display(),
+                ITERM_MAX >> 20
+            ));
         }
         let bytes = std::fs::read(path).map_err(cant)?;
-        let rgba = decode(&bytes).ok_or("that is not a picture the app can read")?.to_rgba8();
+        let rgba = decode(&bytes)
+            .ok_or("that is not a picture the app can read")?
+            .to_rgba8();
 
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(FIRST_ID);
@@ -300,7 +321,11 @@ fn cells_for(
         (Some(w), Some(h)) if keep_shape => {
             // Fit inside both, so only the side that runs out first is named.
             let shape = f64::from(size.0) / f64::from(size.1.max(1));
-            if w / shape.max(0.001) <= h { (Some(cols(w)), None) } else { (None, Some(rows(h)))}
+            if w / shape.max(0.001) <= h {
+                (Some(cols(w)), None)
+            } else {
+                (None, Some(rows(h)))
+            }
         }
         (Some(w), Some(h)) => (Some(cols(w)), Some(rows(h))),
         (Some(w), None) => (Some(cols(w)), None),
@@ -469,12 +494,21 @@ impl Pictures {
                 continue;
             };
             shown.push(at.image_id);
-            self.placed.push(Placed { at, colors: colors.clone(), size: *size });
+            self.placed.push(Placed {
+                at,
+                colors: colors.clone(),
+                size: *size,
+            });
         }
 
         // An image with no placement left in the rows shown is let go; a program that
         // places it again sends it again, or Ghostty gives it back when it scrolls in.
-        let dead: Vec<u32> = self.made.keys().copied().filter(|id| !shown.contains(id)).collect();
+        let dead: Vec<u32> = self
+            .made
+            .keys()
+            .copied()
+            .filter(|id| !shown.contains(id))
+            .collect();
         for id in dead {
             if let Some((_, old, _)) = self.made.remove(&id) {
                 self.gone.borrow_mut().push(old);
@@ -485,7 +519,10 @@ impl Pictures {
 
     /// How many rows of cells a shown picture covers.
     pub fn rows_of(&self, id: u32) -> Option<u32> {
-        self.placed.iter().find(|placed| placed.at.image_id == id).map(|placed| placed.at.grid_rows)
+        self.placed
+            .iter()
+            .find(|placed| placed.at.image_id == id)
+            .map(|placed| placed.at.grid_rows)
     }
 
     /// The pictures as elements over the screen: `pad` is where the text starts inside it,
@@ -505,11 +542,19 @@ impl Pictures {
         // One box the size of the screen holds them all, so a picture that has scrolled
         // half out is cut at the screen's edge and doesn't cover the pane's top line.
         let across = if counted > 0. { cell.0 / counted } else { 1. };
-        let mut screen = div().absolute().top_0().left_0().size_full().overflow_hidden();
+        let mut screen = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .overflow_hidden();
         for placed in &self.placed {
             screen = screen.child(view(placed, pad, cell, across));
         }
-        vec![tidy.absolute().size_full().into_any_element(), screen.into_any_element()]
+        vec![
+            tidy.absolute().size_full().into_any_element(),
+            screen.into_any_element(),
+        ]
     }
 }
 
@@ -517,7 +562,10 @@ impl Pictures {
 /// that part lands in it.
 fn view(placed: &Placed, pad: (f32, f32), cell: (f32, f32), across: f32) -> AnyElement {
     let at = &placed.at;
-    let (x, y) = (at.viewport_col as f32 * cell.0, at.viewport_row as f32 * cell.1);
+    let (x, y) = (
+        at.viewport_col as f32 * cell.0,
+        at.viewport_row as f32 * cell.1,
+    );
     let left = pad.0 + x + at.cell_offset_x as f32 * across;
     let top = pad.1 + y + at.cell_offset_y as f32;
     let (wide, tall) = (at.pixel_width as f32 * across, at.pixel_height as f32);
@@ -552,7 +600,10 @@ fn to_render_image(format: ImageFormat, w: u32, h: u32, data: &[u8]) -> Option<A
         ImageFormat::Rgba if data.len() == count * 4 => data.to_vec(),
         ImageFormat::Rgb if data.len() == count * 3 => {
             let (pixels, _) = data.as_chunks::<3>();
-            pixels.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect()
+            pixels
+                .iter()
+                .flat_map(|&[r, g, b]| [r, g, b, 255])
+                .collect()
         }
         ImageFormat::Gray if data.len() == count => {
             data.iter().flat_map(|&g| [g, g, g, 255]).collect()
@@ -576,16 +627,23 @@ fn to_render_image(format: ImageFormat, w: u32, h: u32, data: &[u8]) -> Option<A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ghostty_vt::render::RenderState;
     use ghostty_vt::TerminalOptions;
+    use ghostty_vt::render::RenderState;
 
-    const GRID: Grid = Grid { cols: 80, rows: 24, cell_w: 8, cell_h: 18 };
+    const GRID: Grid = Grid {
+        cols: 80,
+        rows: 24,
+        cell_w: 8,
+        cell_h: 18,
+    };
 
     /// A solid picture as PNG bytes.
     fn png(w: u32, h: u32) -> Vec<u8> {
         let picture = RgbaImage::from_pixel(w, h, image::Rgba([200, 30, 30, 255]));
         let mut bytes = Vec::new();
-        picture.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        picture
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
         bytes
     }
 
@@ -595,7 +653,11 @@ mod tests {
 
     fn terminal() -> Terminal {
         init();
-        let size = TerminalOptions { cols: 80, rows: 24, ..TerminalOptions::default() };
+        let size = TerminalOptions {
+            cols: 80,
+            rows: 24,
+            ..TerminalOptions::default()
+        };
         let mut terminal = Terminal::new(size).unwrap();
         terminal.resize(80, 24, 8, 18).unwrap();
         terminal.set_kitty_image_storage_limit(STORE_LIMIT).unwrap();
@@ -652,7 +714,10 @@ mod tests {
         let first = rewriter.rewrite(b"\x1b]1337;File=inline=1:iVBORw0K", GRID);
         let then = rewriter.rewrite(b"^C\r\nPS C:\\> ls\r\n", GRID);
         let all = [first, then].concat();
-        assert_eq!(all, b"\x1b]1337;File=inline=1:iVBORw0K^C\r\nPS C:\\> ls\r\n");
+        assert_eq!(
+            all,
+            b"\x1b]1337;File=inline=1:iVBORw0K^C\r\nPS C:\\> ls\r\n"
+        );
 
         // The next image still works.
         let sequence = iterm(&png(8, 8), "inline=1");
@@ -690,8 +755,16 @@ mod tests {
     #[test]
     fn a_download_and_junk_draw_nothing() {
         let mut rewriter = Rewriter::new();
-        assert!(rewriter.rewrite(&iterm(&png(4, 4), "inline=0"), GRID).is_empty());
-        assert!(rewriter.rewrite(b"\x1b]1337;File=inline=1:not an image\x1b\\", GRID).is_empty());
+        assert!(
+            rewriter
+                .rewrite(&iterm(&png(4, 4), "inline=0"), GRID)
+                .is_empty()
+        );
+        assert!(
+            rewriter
+                .rewrite(b"\x1b]1337;File=inline=1:not an image\x1b\\", GRID)
+                .is_empty()
+        );
         // And the scan is back to normal afterward.
         assert_eq!(rewriter.rewrite(b"ok", GRID), b"ok");
     }
@@ -710,7 +783,10 @@ mod tests {
         // Both asked, shape kept: the side that runs out first rules.
         assert_eq!(ask("40", "2", true), (None, Some(2)));
         // Wider than the terminal on its own: it is held to the terminal's width.
-        assert_eq!(cells_for(Side::Auto, Side::Auto, true, (2000, 100), GRID), (Some(80), None));
+        assert_eq!(
+            cells_for(Side::Auto, Side::Auto, true, (2000, 100), GRID),
+            (Some(80), None)
+        );
     }
 
     #[test]
@@ -725,7 +801,10 @@ mod tests {
         terminal.vt_write(format!("\x1b_Gm=0;{b}\x1b\\").as_bytes());
         let at = shown(&terminal);
         assert_eq!(at.len(), 1);
-        assert_eq!((at[0].image_id, at[0].grid_cols, at[0].grid_rows), (7, 10, 3));
+        assert_eq!(
+            (at[0].image_id, at[0].grid_cols, at[0].grid_rows),
+            (7, 10, 3)
+        );
 
         // iTerm2: 20 cells wide, drawn under the kitty one on the next lines.
         terminal.vt_write(b"\r\n");
@@ -733,7 +812,10 @@ mod tests {
         terminal.vt_write(&bytes);
         let at = shown(&terminal);
         assert_eq!(at.len(), 2);
-        let inline = at.iter().find(|placed| placed.image_id >= FIRST_ID).unwrap();
+        let inline = at
+            .iter()
+            .find(|placed| placed.image_id >= FIRST_ID)
+            .unwrap();
         assert_eq!(inline.grid_cols, 20);
 
         // Deleting every picture takes both away.
@@ -752,7 +834,10 @@ mod tests {
         terminal.vt_write(b"\r\nline\r\nline\r\n");
         let moved = shown(&terminal)[0].viewport_row;
         assert_eq!(row, 0);
-        assert_eq!(moved, 0, "the image is still at the top while the screen has room");
+        assert_eq!(
+            moved, 0,
+            "the image is still at the top while the screen has room"
+        );
 
         // Print until the picture has scrolled up out of the rows.
         for _ in 0..40 {
@@ -782,9 +867,20 @@ mod tests {
 
         // 10 cells of 8 pixels is 80 wide, so 40 high: three rows of 18.
         let at = shown(&terminal);
-        assert_eq!((at[0].image_id, at[0].grid_cols, at[0].grid_rows), (id, 10, 3));
-        assert_eq!(terminal.cursor_y().unwrap(), cursor, "the cursor did not move down");
-        assert!(Rewriter::new().picture(&dir.join("missing.png"), None, None).is_err());
+        assert_eq!(
+            (at[0].image_id, at[0].grid_cols, at[0].grid_rows),
+            (id, 10, 3)
+        );
+        assert_eq!(
+            terminal.cursor_y().unwrap(),
+            cursor,
+            "the cursor did not move down"
+        );
+        assert!(
+            Rewriter::new()
+                .picture(&dir.join("missing.png"), None, None)
+                .is_err()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

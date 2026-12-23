@@ -32,7 +32,12 @@ pub enum Kind {
     Bool(bool),
     /// The words it can be, and the one it is when the file says nothing.
     Choice(&'static [&'static str], &'static str),
-    Num { min: f64, max: f64, step: f64, default: f64 },
+    Num {
+        min: f64,
+        max: f64,
+        step: f64,
+        default: f64,
+    },
     /// A #rrggbb color, picked from COLORS; the default is what shows when the file says nothing.
     Color(&'static str),
     Text(&'static str),
@@ -47,8 +52,10 @@ pub struct Def {
     pub kind: Kind,
 }
 
-const COLORS: &[&str] =
-    &["#388bfd", "#3fb950", "#d29922", "#f85149", "#a371f7", "#db61a2", "#8b949e", "#161b22", "#30363d"];
+const COLORS: &[&str] = &[
+    "#388bfd", "#3fb950", "#d29922", "#f85149", "#a371f7", "#db61a2", "#8b949e", "#161b22",
+    "#30363d",
+];
 
 const fn def(
     group: &'static str,
@@ -57,69 +64,402 @@ const fn def(
     label: &'static str,
     kind: Kind,
 ) -> Def {
-    Def { group, section, key, label, kind }
+    Def {
+        group,
+        section,
+        key,
+        label,
+        kind,
+    }
 }
 
 use Kind::{Bool, Choice, Color, Num, Text};
 
 pub static DEFS: &[Def] = &[
-    def("Appearance", "appearance", "mode", "Light or dark (system follows Windows)", Choice(&["system", "light", "dark"], "dark")),
-    def("Appearance", "appearance", "accent", "Accent color", Color("#388bfd")),
-    def("Appearance", "appearance", "fontScale", "Terminal font magnification", Num { min: 0.5, max: 3., step: 0.1, default: 1. }),
-    def("Appearance", "appearance", "language", "Language of this window", Choice(&["en", "es"], "en")),
-    def("Appearance", "appearance", "windowTitle", "Window title ({workspace} {pane} {folder} {app})", Text("AIConsole")),
-    def("Appearance", "appearance", "backgroundImage", "Background picture (a file path)", Text("")),
-    def("Appearance", "appearance", "backgroundImageOpacity", "Background picture strength", Num { min: 0., max: 1., step: 0.05, default: 0.25 }),
-    def("Appearance", "app", "baseKeymap", "Base keymap", Choice(&["default", "tmux", "vscode"], "default")),
-    def("Panes", "panes", "unfocusedOpacity", "How solid panes without the keys look", Num { min: 0.1, max: 1., step: 0.1, default: 0.6 }),
-    def("Panes", "panes", "borderColor", "Pane border color", Color("#30363d")),
-    def("Panes", "panes", "activeBorderColor", "Border color of the pane with the keys", Color("#388bfd")),
-    def("Panes", "panes", "resizeStepPixels", "Resize step in pixels", Num { min: 10., max: 400., step: 10., default: 60. }),
-    def("Panes", "panes", "focusOnFirstClick", "A click that gives a pane the keys also reaches its program", Bool(true)),
-    def("Panes", "panes", "equalizeOnCreate", "Equalize splits when a pane is added", Bool(false)),
-    def("Panes", "panes", "hideTabCloseButton", "Hide the tabs' close button", Bool(false)),
-    def("Panes", "panes", "tabBar", "Tab bar", Choice(&["auto", "always", "hidden"], "auto")),
-    def("Panes", "panes", "warnBeforeClosingTab", "Ask before closing any tab", Bool(false)),
-    def("Workspaces", "workspaces", "newPlacement", "Where a new workspace goes", Choice(&["afterCurrent", "end", "top"], "afterCurrent")),
-    def("Workspaces", "workspaces", "inheritFolder", "A new workspace starts in the current folder", Bool(true)),
-    def("Workspaces", "workspaces", "defaultPath", "Folder for new workspaces otherwise", Text("")),
-    def("Workspaces", "workspaces", "reorderOn", "Move a workspace up when", Choice(&["never", "notification", "activity"], "notification")),
-    def("Workspaces", "app", "warnBeforeClosingWorkspace", "Ask before closing a workspace", Bool(false)),
-    def("Workspaces", "app", "warnBeforeClosingWindow", "Ask before closing a window", Bool(false)),
-    def("Workspaces", "ports", "base", "First port handed to workspaces (0 is off)", Num { min: 0., max: 64000., step: 100., default: 9100. }),
-    def("Workspaces", "ports", "range", "Ports for each workspace", Num { min: 1., max: 1000., step: 5., default: 10. }),
-    def("Sidebar", "sidebar", "tint", "Sidebar color", Color("#161b22")),
-    def("Sidebar", "sidebar", "selectionColor", "Selected row color", Color("#30363d")),
-    def("Sidebar", "sidebar", "fontSize", "Sidebar text size", Num { min: 10., max: 24., step: 1., default: 16. }),
-    def("Sidebar", "sidebar", "hideDetails", "Hide the folder, branch and ports", Bool(false)),
-    def("Sidebar", "sidebar", "branchLayout", "Branch layout", Choice(&["inline", "vertical"], "inline")),
+    def(
+        "Appearance",
+        "appearance",
+        "mode",
+        "Light or dark (system follows Windows)",
+        Choice(&["system", "light", "dark"], "dark"),
+    ),
+    def(
+        "Appearance",
+        "appearance",
+        "accent",
+        "Accent color",
+        Color("#388bfd"),
+    ),
+    def(
+        "Appearance",
+        "appearance",
+        "fontScale",
+        "Terminal font magnification",
+        Num {
+            min: 0.5,
+            max: 3.,
+            step: 0.1,
+            default: 1.,
+        },
+    ),
+    def(
+        "Appearance",
+        "appearance",
+        "language",
+        "Language of this window",
+        Choice(&["en", "es"], "en"),
+    ),
+    def(
+        "Appearance",
+        "appearance",
+        "windowTitle",
+        "Window title ({workspace} {pane} {folder} {app})",
+        Text("AIConsole"),
+    ),
+    def(
+        "Appearance",
+        "appearance",
+        "backgroundImage",
+        "Background picture (a file path)",
+        Text(""),
+    ),
+    def(
+        "Appearance",
+        "appearance",
+        "backgroundImageOpacity",
+        "Background picture strength",
+        Num {
+            min: 0.,
+            max: 1.,
+            step: 0.05,
+            default: 0.25,
+        },
+    ),
+    def(
+        "Appearance",
+        "app",
+        "baseKeymap",
+        "Base keymap",
+        Choice(&["default", "tmux", "vscode"], "default"),
+    ),
+    def(
+        "Panes",
+        "panes",
+        "unfocusedOpacity",
+        "How solid panes without the keys look",
+        Num {
+            min: 0.1,
+            max: 1.,
+            step: 0.1,
+            default: 0.6,
+        },
+    ),
+    def(
+        "Panes",
+        "panes",
+        "borderColor",
+        "Pane border color",
+        Color("#30363d"),
+    ),
+    def(
+        "Panes",
+        "panes",
+        "activeBorderColor",
+        "Border color of the pane with the keys",
+        Color("#388bfd"),
+    ),
+    def(
+        "Panes",
+        "panes",
+        "resizeStepPixels",
+        "Resize step in pixels",
+        Num {
+            min: 10.,
+            max: 400.,
+            step: 10.,
+            default: 60.,
+        },
+    ),
+    def(
+        "Panes",
+        "panes",
+        "focusOnFirstClick",
+        "A click that gives a pane the keys also reaches its program",
+        Bool(true),
+    ),
+    def(
+        "Panes",
+        "panes",
+        "equalizeOnCreate",
+        "Equalize splits when a pane is added",
+        Bool(false),
+    ),
+    def(
+        "Panes",
+        "panes",
+        "hideTabCloseButton",
+        "Hide the tabs' close button",
+        Bool(false),
+    ),
+    def(
+        "Panes",
+        "panes",
+        "tabBar",
+        "Tab bar",
+        Choice(&["auto", "always", "hidden"], "auto"),
+    ),
+    def(
+        "Panes",
+        "panes",
+        "warnBeforeClosingTab",
+        "Ask before closing any tab",
+        Bool(false),
+    ),
+    def(
+        "Workspaces",
+        "workspaces",
+        "newPlacement",
+        "Where a new workspace goes",
+        Choice(&["afterCurrent", "end", "top"], "afterCurrent"),
+    ),
+    def(
+        "Workspaces",
+        "workspaces",
+        "inheritFolder",
+        "A new workspace starts in the current folder",
+        Bool(true),
+    ),
+    def(
+        "Workspaces",
+        "workspaces",
+        "defaultPath",
+        "Folder for new workspaces otherwise",
+        Text(""),
+    ),
+    def(
+        "Workspaces",
+        "workspaces",
+        "reorderOn",
+        "Move a workspace up when",
+        Choice(&["never", "notification", "activity"], "notification"),
+    ),
+    def(
+        "Workspaces",
+        "app",
+        "warnBeforeClosingWorkspace",
+        "Ask before closing a workspace",
+        Bool(false),
+    ),
+    def(
+        "Workspaces",
+        "app",
+        "warnBeforeClosingWindow",
+        "Ask before closing a window",
+        Bool(false),
+    ),
+    def(
+        "Workspaces",
+        "ports",
+        "base",
+        "First port handed to workspaces (0 is off)",
+        Num {
+            min: 0.,
+            max: 64000.,
+            step: 100.,
+            default: 9100.,
+        },
+    ),
+    def(
+        "Workspaces",
+        "ports",
+        "range",
+        "Ports for each workspace",
+        Num {
+            min: 1.,
+            max: 1000.,
+            step: 5.,
+            default: 10.,
+        },
+    ),
+    def(
+        "Sidebar",
+        "sidebar",
+        "tint",
+        "Sidebar color",
+        Color("#161b22"),
+    ),
+    def(
+        "Sidebar",
+        "sidebar",
+        "selectionColor",
+        "Selected row color",
+        Color("#30363d"),
+    ),
+    def(
+        "Sidebar",
+        "sidebar",
+        "fontSize",
+        "Sidebar text size",
+        Num {
+            min: 10.,
+            max: 24.,
+            step: 1.,
+            default: 16.,
+        },
+    ),
+    def(
+        "Sidebar",
+        "sidebar",
+        "hideDetails",
+        "Hide the folder, branch and ports",
+        Bool(false),
+    ),
+    def(
+        "Sidebar",
+        "sidebar",
+        "branchLayout",
+        "Branch layout",
+        Choice(&["inline", "vertical"], "inline"),
+    ),
     def("Sidebar", "sidebar", "minimal", "Minimal mode", Bool(false)),
-    def("Terminal", "shell", "program", "Shell for new terminals", Choice(&["auto", "pwsh", "powershell", "cmd", "wsl"], "auto")),
-    def("Terminal", "shell", "integration", "Mark prompts and folders (shell integration)", Bool(true)),
-    def("Terminal", "shell", "history", "Each pane keeps its own command history", Bool(false)),
-    def("Terminal", "paste", "oneLine", "Paste on one line", Bool(false)),
-    def("Terminal", "paste", "confirmUnsafe", "Ask before an unsafe paste", Bool(true)),
-    def("Terminal", "copy", "reflow", "Join hard-wrapped lines when copying", Bool(false)),
-    def("Terminal", "input", "predictiveEcho", "Show typed letters before the program answers", Choice(&["off", "ssh", "always"], "off")),
-    def("Terminal", "input", "passwordIndicator", "Show a lock where a password is asked", Bool(true)),
-    def("Terminal", "textBox", "maxLines", "TextBox: most lines before it scrolls", Num { min: 1., max: 30., step: 1., default: 6. }),
-    def("Terminal", "textBox", "submit", "TextBox: key that sends", Choice(&["enter", "ctrl-enter"], "enter")),
-    def("Terminal", "textBox", "openWithPane", "TextBox: open with every new pane", Bool(false)),
-    def("Notifications", "notifications", "sound", "Sound", Choice(&["default", "none", "custom_file"], "default")),
-    def("Notifications", "notifications", "agentIdleReminder", "Remind me when a finished agent waits", Bool(true)),
-    def("Notifications", "app", "warnBeforeClosingAgentSession", "Ask before closing a pane whose agent is working", Bool(true)),
-    def("Notifications", "app", "editor", "Editor for the settings file", Text("notepad")),
+    def(
+        "Terminal",
+        "shell",
+        "program",
+        "Shell for new terminals",
+        Choice(&["auto", "pwsh", "powershell", "cmd", "wsl"], "auto"),
+    ),
+    def(
+        "Terminal",
+        "shell",
+        "integration",
+        "Mark prompts and folders (shell integration)",
+        Bool(true),
+    ),
+    def(
+        "Terminal",
+        "shell",
+        "history",
+        "Each pane keeps its own command history",
+        Bool(false),
+    ),
+    def(
+        "Terminal",
+        "paste",
+        "oneLine",
+        "Paste on one line",
+        Bool(false),
+    ),
+    def(
+        "Terminal",
+        "paste",
+        "confirmUnsafe",
+        "Ask before an unsafe paste",
+        Bool(true),
+    ),
+    def(
+        "Terminal",
+        "copy",
+        "reflow",
+        "Join hard-wrapped lines when copying",
+        Bool(false),
+    ),
+    def(
+        "Terminal",
+        "input",
+        "predictiveEcho",
+        "Show typed letters before the program answers",
+        Choice(&["off", "ssh", "always"], "off"),
+    ),
+    def(
+        "Terminal",
+        "input",
+        "passwordIndicator",
+        "Show a lock where a password is asked",
+        Bool(true),
+    ),
+    def(
+        "Terminal",
+        "textBox",
+        "maxLines",
+        "TextBox: most lines before it scrolls",
+        Num {
+            min: 1.,
+            max: 30.,
+            step: 1.,
+            default: 6.,
+        },
+    ),
+    def(
+        "Terminal",
+        "textBox",
+        "submit",
+        "TextBox: key that sends",
+        Choice(&["enter", "ctrl-enter"], "enter"),
+    ),
+    def(
+        "Terminal",
+        "textBox",
+        "openWithPane",
+        "TextBox: open with every new pane",
+        Bool(false),
+    ),
+    def(
+        "Notifications",
+        "notifications",
+        "sound",
+        "Sound",
+        Choice(&["default", "none", "custom_file"], "default"),
+    ),
+    def(
+        "Notifications",
+        "notifications",
+        "agentIdleReminder",
+        "Remind me when a finished agent waits",
+        Bool(true),
+    ),
+    def(
+        "Notifications",
+        "app",
+        "warnBeforeClosingAgentSession",
+        "Ask before closing a pane whose agent is working",
+        Bool(true),
+    ),
+    def(
+        "Notifications",
+        "app",
+        "editor",
+        "Editor for the settings file",
+        Text("notepad"),
+    ),
 ];
 
 /// The sections of the file the app reads, for the check: a section not named here is a typo.
 const SECTIONS: &[&str] = &[
-    "notifications", "app", "terminal", "keys", "commands", "theme", "panes", "workspaces",
-    "sidebar", "shell", "paste", "copy", "input", "textBox", "ports", "appearance",
+    "notifications",
+    "app",
+    "terminal",
+    "keys",
+    "commands",
+    "theme",
+    "panes",
+    "workspaces",
+    "sidebar",
+    "shell",
+    "paste",
+    "copy",
+    "input",
+    "textBox",
+    "ports",
+    "appearance",
 ];
 
 /// Keys that live in a section above but have no row in the window.
-const EXTRA_KEYS: &[(&str, &str)] =
-    &[("notifications", "command"), ("notifications", "customSoundFilePath"), ("notifications", "hooks")];
+const EXTRA_KEYS: &[(&str, &str)] = &[
+    ("notifications", "command"),
+    ("notifications", "customSoundFilePath"),
+    ("notifications", "hooks"),
+];
 
 /// The groups, in the order the table lists them.
 fn groups() -> Vec<&'static str> {
@@ -146,11 +486,19 @@ fn rows_of(group: usize) -> Vec<&'static Def> {
 
 /// What the file says for a setting, or its default.
 pub fn value_of(def: &Def, all: &Value) -> Value {
-    let found = all.get(def.section).and_then(|section| section.get(def.key)).cloned();
+    let found = all
+        .get(def.section)
+        .and_then(|section| section.get(def.key))
+        .cloned();
 
     // The color mode shows the theme's base when the appearance section does not say.
-    let base = all["theme"].as_str().or_else(|| all["theme"]["base"].as_str());
-    if let (true, Some(base)) = (def.section == "appearance" && def.key == "mode" && found.is_none(), base) {
+    let base = all["theme"]
+        .as_str()
+        .or_else(|| all["theme"]["base"].as_str());
+    if let (true, Some(base)) = (
+        def.section == "appearance" && def.key == "mode" && found.is_none(),
+        base,
+    ) {
         return json!(base);
     }
     found.unwrap_or_else(|| default_of(def))
@@ -168,7 +516,11 @@ pub fn default_of(def: &Def) -> Value {
 /// only whole numbers).
 fn number(n: f64) -> Value {
     let n = (n * 100.).round() / 100.;
-    if n.fract() == 0. { json!(n as i64) } else { json!(n) }
+    if n.fract() == 0. {
+        json!(n as i64)
+    } else {
+        json!(n)
+    }
 }
 
 /// A number as people write it: 1, 0.5, 0.25.
@@ -192,7 +544,9 @@ pub fn show(def: &Def, value: &Value) -> String {
 /// a number moves by its step and stops at its ends, unless `wrap`, which goes round too.
 pub fn step_value(def: &Def, now: &Value, dir: i32, wrap: bool) -> Value {
     let round_the_list = |list: &[&str]| {
-        let at = now.as_str().and_then(|word| list.iter().position(|item| item.eq_ignore_ascii_case(word)));
+        let at = now
+            .as_str()
+            .and_then(|word| list.iter().position(|item| item.eq_ignore_ascii_case(word)));
         let next = match at {
             Some(at) => (at as i32 + dir).rem_euclid(list.len() as i32) as usize,
             None => 0,
@@ -204,7 +558,12 @@ pub fn step_value(def: &Def, now: &Value, dir: i32, wrap: bool) -> Value {
         Bool(_) => json!(!now.as_bool().unwrap_or(false)),
         Choice(list, _) => round_the_list(list),
         Color(_) => round_the_list(COLORS),
-        Num { min, max, step, default } => {
+        Num {
+            min,
+            max,
+            step,
+            default,
+        } => {
             let n = now.as_f64().unwrap_or(default) + f64::from(dir) * step;
             let n = if n > max + 1e-9 && wrap {
                 min
@@ -256,20 +615,32 @@ pub fn doctor(text: &str) -> Vec<String> {
             found.push(format!("{name} is not a section the app reads"));
             continue;
         }
-        for key in body.as_object().into_iter().flat_map(|section| section.keys()) {
+        for key in body
+            .as_object()
+            .into_iter()
+            .flat_map(|section| section.keys())
+        {
             found.extend(key_problem(name, key));
         }
     }
 
     // Files and folders the settings point at.
-    let path_of = |section: &str, key: &str| all[section][key].as_str().filter(|p| !p.trim().is_empty());
-    if let Some(image) = path_of("appearance", "backgroundImage") && !Path::new(image).is_file() {
+    let path_of =
+        |section: &str, key: &str| all[section][key].as_str().filter(|p| !p.trim().is_empty());
+    if let Some(image) = path_of("appearance", "backgroundImage")
+        && !Path::new(image).is_file()
+    {
         found.push(format!("appearance: backgroundImage: no file {image}"));
     }
-    if let Some(folder) = path_of("workspaces", "defaultPath") && !Path::new(folder).is_dir() {
+    if let Some(folder) = path_of("workspaces", "defaultPath")
+        && !Path::new(folder).is_dir()
+    {
         found.push(format!("workspaces: defaultPath: no folder {folder}"));
     }
-    if let Some(program) = path_of("shell", "program") && program.contains(['\\', '/']) && !Path::new(program).is_file() {
+    if let Some(program) = path_of("shell", "program")
+        && program.contains(['\\', '/'])
+        && !Path::new(program).is_file()
+    {
         found.push(format!("shell: program: no file {program}"));
     }
     found
@@ -294,12 +665,19 @@ pub fn tr(lang: Lang, text: &str) -> String {
         ("on", "sí"),
         ("off", "no"),
         ("(none)", "(nada)"),
-        ("The settings file is fine.", "El archivo de ajustes está bien."),
-        ("Up Down pick   Left Right change   Tab section   U undo   D check   E open file   Esc close",
-         "Arriba Abajo elegir   Izq Der cambiar   Tab sección   U deshacer   D revisar   E abrir archivo   Esc cerrar"),
+        (
+            "The settings file is fine.",
+            "El archivo de ajustes está bien.",
+        ),
+        (
+            "Up Down pick   Left Right change   Tab section   U undo   D check   E open file   Esc close",
+            "Arriba Abajo elegir   Izq Der cambiar   Tab sección   U deshacer   D revisar   E abrir archivo   Esc cerrar",
+        ),
         ("Up", "Arriba"),
     ];
-    es.iter().find(|(en, _)| *en == text).map_or_else(|| text.to_string(), |(_, es)| es.to_string())
+    es.iter()
+        .find(|(en, _)| *en == text)
+        .map_or_else(|| text.to_string(), |(_, es)| es.to_string())
 }
 
 // 31.5 The state of all this
@@ -323,8 +701,16 @@ pub struct Win {
 
 /// A question waiting for yes or no.
 pub enum Ask {
-    Paste { pane: u64, text: String, why: String },
-    Trust { file: PathBuf, text: String, command: Command },
+    Paste {
+        pane: u64,
+        text: String,
+        why: String,
+    },
+    Trust {
+        file: PathBuf,
+        text: String,
+        command: Command,
+    },
 }
 
 /// The box that finds text in a folder.
@@ -379,15 +765,26 @@ impl AiConsole {
 
     pub fn open_settings_window(&mut self) {
         let doctor = doctor(&std::fs::read_to_string(crate::settings_file()).unwrap_or_default());
-        self.set.window = Some(Win { group: 0, row: 0, editing: None, note: String::new(), doctor });
+        self.set.window = Some(Win {
+            group: 0,
+            row: 0,
+            editing: None,
+            note: String::new(),
+            doctor,
+        });
     }
 
     /// Write one setting, keep a receipt, and read the file again.
     fn change(&mut self, def_at: usize, value: Value) {
         let def = &DEFS[def_at];
         let all = self.read_file();
-        let old = all.get(def.section).and_then(|section| section.get(def.key)).cloned();
-        if let Err(err) = crate::settings::save(&crate::settings_file(), def.section, def.key, value.clone()) {
+        let old = all
+            .get(def.section)
+            .and_then(|section| section.get(def.key))
+            .cloned();
+        if let Err(err) =
+            crate::settings::save(&crate::settings_file(), def.section, def.key, value.clone())
+        {
             self.problem = Some(format!("Could not save {}: {err}", def.label).into());
             return;
         }
@@ -400,7 +797,11 @@ impl AiConsole {
         self.reload_config();
 
         let lang = comforts::current().language;
-        let note = format!("{}: {shown_old} → {}. U undoes it.", def.label, show(def, &value));
+        let note = format!(
+            "{}: {shown_old} → {}. U undoes it.",
+            def.label,
+            show(def, &value)
+        );
         let text = std::fs::read_to_string(crate::settings_file()).unwrap_or_default();
         if let Some(win) = &mut self.set.window {
             win.note = tr(lang, &note);
@@ -416,7 +817,9 @@ impl AiConsole {
         };
         let def = &DEFS[receipt.def];
         let back = receipt.old.unwrap_or_else(|| default_of(def));
-        if let Err(err) = crate::settings::save(&crate::settings_file(), def.section, def.key, back.clone()) {
+        if let Err(err) =
+            crate::settings::save(&crate::settings_file(), def.section, def.key, back.clone())
+        {
             self.problem = Some(format!("Could not undo {}: {err}", def.label).into());
             return;
         }
@@ -487,7 +890,12 @@ impl AiConsole {
                 "space" if plain => typed.push(' '),
                 "v" if keystroke.modifiers.control => {
                     let line = cx.read_from_clipboard().and_then(|item| item.text());
-                    typed.push_str(line.as_deref().and_then(|t| t.lines().next()).unwrap_or_default().trim());
+                    typed.push_str(
+                        line.as_deref()
+                            .and_then(|t| t.lines().next())
+                            .unwrap_or_default()
+                            .trim(),
+                    );
                 }
                 _ if plain => typed.push_str(keystroke.key_char.as_deref().unwrap_or_default()),
                 _ => {}
@@ -539,9 +947,18 @@ impl AiConsole {
     pub fn window_title(&self) -> String {
         let workspace = self.workspaces[self.active].title();
         let chat = self.chats.iter().find(|chat| Some(chat.id) == self.focused);
-        let pane = chat.map(|chat| chat.label().to_string()).unwrap_or_default();
-        let folder = chat.map(|chat| crate::folder_name(&chat.info.folder)).unwrap_or_default();
-        comforts::title_from(&comforts::current().window_title, &workspace, &pane, &folder)
+        let pane = chat
+            .map(|chat| chat.label().to_string())
+            .unwrap_or_default();
+        let folder = chat
+            .map(|chat| crate::folder_name(&chat.info.folder))
+            .unwrap_or_default();
+        comforts::title_from(
+            &comforts::current().window_title,
+            &workspace,
+            &pane,
+            &folder,
+        )
     }
 
     /// The letters typed and not yet answered, drawn over the screen at the cursor.
@@ -551,12 +968,17 @@ impl AiConsole {
             comforts::Echo::Ssh => self.remote_of(chat.id).is_some(),
             comforts::Echo::Always => true,
         };
-        let text = self.set.ahead.get(chat.id).filter(|_| on && !chat.scrolled_up())?;
+        let text = self
+            .set
+            .ahead
+            .get(chat.id)
+            .filter(|_| on && !chat.scrolled_up())?;
         let (col, row) = (chat.reader.cursor_col?, chat.reader.cursor_row?);
 
         let cfg = config::now();
         let x = crate::BOX_PAD + 1. + cfg.pad_x + f32::from(col) * crate::media::cell_width();
-        let y = crate::BOX_PAD + 1. + crate::HEADER + cfg.pad_y + f32::from(row) * config::row_height();
+        let y =
+            crate::BOX_PAD + 1. + crate::HEADER + cfg.pad_y + f32::from(row) * config::row_height();
         Some(
             div()
                 .absolute()
@@ -577,7 +999,10 @@ impl AiConsole {
 impl crate::LiveChat {
     /// Whether the line the cursor is on asks for a password or the like.
     pub fn asks_secret(&self) -> bool {
-        let row = self.reader.cursor_row.and_then(|y| self.screen.get(usize::from(y)));
+        let row = self
+            .reader
+            .cursor_row
+            .and_then(|y| self.screen.get(usize::from(y)));
         row.is_some_and(|row| comforts::asks_secret(&row.text))
     }
 }
@@ -641,7 +1066,13 @@ impl AiConsole {
                     .cursor_pointer()
                     .bg(rgb(if picked { 0x30363d } else { 0x161b22 }))
                     .child(div().flex_1().child(label))
-                    .child(div().flex_none().w(px(220.)).text_color(rgb(color)).child(value))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(220.))
+                            .text_color(rgb(color))
+                            .child(value),
+                    )
                     .on_click(cx.listener(move |console, _, window, cx| {
                         let group = console.set.window.as_ref().map_or(0, |w| w.group);
                         if let Some(win) = &mut console.set.window {
@@ -657,16 +1088,27 @@ impl AiConsole {
             .collect();
 
         let checks: Vec<_> = if win.doctor.is_empty() {
-            vec![div().text_color(rgb(0x3fb950)).child(t("The settings file is fine."))]
+            vec![
+                div()
+                    .text_color(rgb(0x3fb950))
+                    .child(t("The settings file is fine.")),
+            ]
         } else {
             win.doctor
                 .iter()
                 .take(4)
-                .map(|line| div().text_color(rgb(0xf85149)).child(ellipsized(line, px(640.), crate::UI, cx)))
+                .map(|line| {
+                    div()
+                        .text_color(rgb(0xf85149))
+                        .child(ellipsized(line, px(640.), crate::UI, cx))
+                })
                 .collect()
         };
-        let note = (!win.note.is_empty())
-            .then(|| div().text_color(rgb(0x58a6ff)).child(ellipsized(&win.note, px(640.), crate::UI, cx)));
+        let note = (!win.note.is_empty()).then(|| {
+            div()
+                .text_color(rgb(0x58a6ff))
+                .child(ellipsized(&win.note, px(640.), crate::UI, cx))
+        });
 
         let panel = div()
             .id("settings-panel")
@@ -685,14 +1127,39 @@ impl AiConsole {
                 div()
                     .flex()
                     .gap_3()
-                    .child(div().flex().flex_col().gap_1().w(px(150.)).children(sections))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w(px(150.))
+                            .children(sections),
+                    )
                     .child(div().flex().flex_col().flex_1().gap_1().children(rows)),
             )
-            .child(div().flex().flex_col().px_3().border_t_1().border_color(rgb(0x30363d)).pt_2().children(note).children(checks))
-            .child(div().px_3().text_color(rgb(0x6e7681)).text_size(px(12.)).child(t(HELP)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .px_3()
+                    .border_t_1()
+                    .border_color(rgb(0x30363d))
+                    .pt_2()
+                    .children(note)
+                    .children(checks),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .text_color(rgb(0x6e7681))
+                    .text_size(px(12.))
+                    .child(t(HELP)),
+            )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-        Some(backdrop("settings-backdrop", panel, 30., cx, |console| console.set.window = None))
+        Some(backdrop("settings-backdrop", panel, 30., cx, |console| {
+            console.set.window = None
+        }))
     }
 }
 
@@ -734,13 +1201,22 @@ impl AiConsole {
     /// an unsafe paste waits for a yes first.
     pub fn paste_into(&mut self, pane: u64, text: String, one_line: bool) {
         let look = comforts::current();
-        let text = if one_line || look.paste_one_line { comforts::one_line(&text) } else { text };
+        let text = if one_line || look.paste_one_line {
+            comforts::one_line(&text)
+        } else {
+            text
+        };
 
         let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == pane) else {
             return;
         };
-        let bracketed = chat.terminal.mode(ghostty_vt::terminal::Mode::BRACKETED_PASTE).unwrap_or(false);
-        if look.confirm_unsafe && let Some(why) = comforts::unsafe_paste(&text, bracketed) {
+        let bracketed = chat
+            .terminal
+            .mode(ghostty_vt::terminal::Mode::BRACKETED_PASTE)
+            .unwrap_or(false);
+        if look.confirm_unsafe
+            && let Some(why) = comforts::unsafe_paste(&text, bracketed)
+        {
             self.set.ask = Some(Ask::Paste { pane, text, why });
             return;
         }
@@ -809,23 +1285,28 @@ impl AiConsole {
         let ask = self.set.ask.as_ref()?;
         let (words, yes_label) = match ask {
             Ask::Paste { why, .. } => (format!("Paste anyway? {}.", capital(why)), "Paste (Enter)"),
-            Ask::Trust { file, command, .. } => {
-                (comforts::trust_words(file, command), "Trust and run (Enter)")
-            }
+            Ask::Trust { file, command, .. } => (
+                comforts::trust_words(file, command),
+                "Trust and run (Enter)",
+            ),
         };
 
-        let yes = crate::button("ask-trust-yes", yes_label).on_click(cx.listener(|console, _, window, cx| {
-            console.answer_set(true, cx);
-            window.focus(&console.focus);
-            cx.stop_propagation();
-            cx.notify();
-        }));
-        let no = crate::button("ask-trust-no", "No (Esc)").on_click(cx.listener(|console, _, window, cx| {
-            console.answer_set(false, cx);
-            window.focus(&console.focus);
-            cx.stop_propagation();
-            cx.notify();
-        }));
+        let yes = crate::button("ask-trust-yes", yes_label).on_click(cx.listener(
+            |console, _, window, cx| {
+                console.answer_set(true, cx);
+                window.focus(&console.focus);
+                cx.stop_propagation();
+                cx.notify();
+            },
+        ));
+        let no = crate::button("ask-trust-no", "No (Esc)").on_click(cx.listener(
+            |console, _, window, cx| {
+                console.answer_set(false, cx);
+                window.focus(&console.focus);
+                cx.stop_propagation();
+                cx.notify();
+            },
+        ));
 
         let card = div()
             .flex()
@@ -870,7 +1351,11 @@ impl AiConsole {
                     chat.paste(&text);
                 }
             }
-            Ask::Trust { file, text, command } => {
+            Ask::Trust {
+                file,
+                text,
+                command,
+            } => {
                 comforts::trust(&file, &text);
                 self.run_command(command, cx);
             }
@@ -880,8 +1365,10 @@ impl AiConsole {
     /// The commands of the project the workspace on screen is in (its .aiconsole.json).
     pub fn project_commands(&self) -> Vec<Command> {
         let folder = &self.workspaces[self.active].folder;
-        let text = comforts::project_file(folder).and_then(|file| std::fs::read_to_string(file).ok());
-        text.map(|text| crate::settings::Loaded::from_text(&text).commands).unwrap_or_default()
+        let text =
+            comforts::project_file(folder).and_then(|file| std::fs::read_to_string(file).ok());
+        text.map(|text| crate::settings::Loaded::from_text(&text).commands)
+            .unwrap_or_default()
     }
 
     /// Run project command `index`; the first time a file's text is seen, ask.
@@ -891,21 +1378,31 @@ impl AiConsole {
             return;
         };
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        let Some(command) = crate::settings::Loaded::from_text(&text).commands.into_iter().nth(index) else {
+        let Some(command) = crate::settings::Loaded::from_text(&text)
+            .commands
+            .into_iter()
+            .nth(index)
+        else {
             return;
         };
 
         if comforts::is_trusted(&file, &text) {
             self.run_command(command, cx);
         } else {
-            self.set.ask = Some(Ask::Trust { file, text, command });
+            self.set.ask = Some(Ask::Trust {
+                file,
+                text,
+                command,
+            });
         }
     }
 }
 
 fn capital(text: &str) -> String {
     let mut letters = text.chars();
-    letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
 }
 
 // 31.9 Finding text in a folder
@@ -949,7 +1446,9 @@ impl AiConsole {
             let asked = query.clone();
             let hits = cx
                 .background_executor()
-                .spawn(async move { comforts::search_folder(&folder, &asked, 200, Duration::from_secs(3)) })
+                .spawn(async move {
+                    comforts::search_folder(&folder, &asked, 200, Duration::from_secs(3))
+                })
                 .await;
             let _ = this.update(cx, |console, cx| {
                 if let Some(find) = &mut console.set.find {
@@ -978,7 +1477,9 @@ impl AiConsole {
                 find.typed.pop();
             }
             "space" if plain => find.typed.push(' '),
-            _ if plain => find.typed.push_str(keystroke.key_char.as_deref().unwrap_or_default()),
+            _ if plain => find
+                .typed
+                .push_str(keystroke.key_char.as_deref().unwrap_or_default()),
             _ => {}
         }
     }
@@ -994,28 +1495,47 @@ impl AiConsole {
             .skip(first)
             .take(FIND_SHOWN)
             .map(|(index, hit)| {
-                let name = hit.path.strip_prefix(&find.folder).unwrap_or(&hit.path).display().to_string();
+                let name = hit
+                    .path
+                    .strip_prefix(&find.folder)
+                    .unwrap_or(&hit.path)
+                    .display()
+                    .to_string();
                 let line = format!("{name}:{}  {}", hit.line, hit.text);
                 div()
                     .id(("find-row", index))
                     .px_3()
                     .py_1()
                     .rounded_md()
-                    .bg(rgb(if index == find.selected { 0x30363d } else { 0x161b22 }))
+                    .bg(rgb(if index == find.selected {
+                        0x30363d
+                    } else {
+                        0x161b22
+                    }))
                     .child(ellipsized(&line, px(520.), crate::MONO, cx))
             })
             .collect();
 
         let status = match (&find.searched, find.busy) {
             (_, true) => "Searching…".to_string(),
-            (None, _) => format!("Type text, then Enter finds it in {}", find.folder.display()),
+            (None, _) => format!(
+                "Type text, then Enter finds it in {}",
+                find.folder.display()
+            ),
             (Some(_), _) if find.hits.is_empty() => "Nothing found".to_string(),
             (Some(_), _) => format!("{} found. Enter opens the picked one.", find.hits.len()),
         };
         let typed = if find.typed.is_empty() {
-            div().text_color(rgb(0x6e7681)).child("Find text in this folder")
+            div()
+                .text_color(rgb(0x6e7681))
+                .child("Find text in this folder")
         } else {
-            div().child(sidebar::tail_fit(&format!("{}▏", find.typed), px(520.), crate::UI, cx))
+            div().child(sidebar::tail_fit(
+                &format!("{}▏", find.typed),
+                px(520.),
+                crate::UI,
+                cx,
+            ))
         };
 
         let panel = div()
@@ -1030,12 +1550,26 @@ impl AiConsole {
             .border_color(rgb(0x388bfd))
             .bg(rgb(0x161b22))
             .text_color(rgb(TEXT))
-            .child(div().px_3().py_1().border_b_1().border_color(rgb(0x30363d)).child(typed))
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(0x30363d))
+                    .child(typed),
+            )
             .children(rows)
-            .child(div().px_3().text_color(rgb(0x8b949e)).child(ellipsized(&status, px(520.), crate::UI, cx)))
+            .child(div().px_3().text_color(rgb(0x8b949e)).child(ellipsized(
+                &status,
+                px(520.),
+                crate::UI,
+                cx,
+            )))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-        Some(backdrop("find-backdrop", panel, 60., cx, |console| console.set.find = None))
+        Some(backdrop("find-backdrop", panel, 60., cx, |console| {
+            console.set.find = None
+        }))
     }
 }
 
@@ -1073,7 +1607,9 @@ mod tests {
     use super::*;
 
     fn def_named(section: &str, key: &str) -> &'static Def {
-        DEFS.iter().find(|d| d.section == section && d.key == key).unwrap()
+        DEFS.iter()
+            .find(|d| d.section == section && d.key == key)
+            .unwrap()
     }
 
     #[test]
@@ -1088,8 +1624,16 @@ mod tests {
 
     #[test]
     fn a_key_the_table_cannot_place_is_named() {
-        assert!(key_problem("nope", "key").unwrap().contains("not a section"));
-        assert!(key_problem("notifications", "bogus").unwrap().contains("not a setting"));
+        assert!(
+            key_problem("nope", "key")
+                .unwrap()
+                .contains("not a section")
+        );
+        assert!(
+            key_problem("notifications", "bogus")
+                .unwrap()
+                .contains("not a setting")
+        );
         assert_eq!(key_problem("notifications", "sound"), None);
         assert_eq!(key_problem("terminal", "font-size"), None);
         assert_eq!(key_problem("browser", "anything"), None);
@@ -1108,26 +1652,51 @@ mod tests {
         let size = def_named("sidebar", "fontSize");
         assert_eq!(step_value(size, &json!(16), 1, false), json!(17));
         assert_eq!(step_value(size, &json!(24), 1, false), json!(24));
-        assert_eq!(step_value(size, &json!(24), 1, true), json!(10), "a click goes round");
+        assert_eq!(
+            step_value(size, &json!(24), 1, true),
+            json!(10),
+            "a click goes round"
+        );
 
         let strength = def_named("appearance", "backgroundImageOpacity");
         assert_eq!(step_value(strength, &json!(0.25), 1, false), json!(0.3));
 
         let color = def_named("sidebar", "tint");
-        assert_eq!(step_value(color, &json!("#388BFD"), 1, false), json!("#3fb950"));
+        assert_eq!(
+            step_value(color, &json!("#388BFD"), 1, false),
+            json!("#3fb950")
+        );
     }
 
     #[test]
     fn values_read_from_the_file_or_fall_back() {
         let all = json!({"panes": {"tabBar": "hidden"}, "theme": {"base": "light"}});
-        assert_eq!(value_of(def_named("panes", "tabBar"), &all), json!("hidden"));
-        assert_eq!(value_of(def_named("panes", "unfocusedOpacity"), &all), json!(0.6));
+        assert_eq!(
+            value_of(def_named("panes", "tabBar"), &all),
+            json!("hidden")
+        );
+        assert_eq!(
+            value_of(def_named("panes", "unfocusedOpacity"), &all),
+            json!(0.6)
+        );
         // The color mode shows the theme's base until the appearance section says.
-        assert_eq!(value_of(def_named("appearance", "mode"), &all), json!("light"));
-        assert_eq!(show(def_named("panes", "unfocusedOpacity"), &json!(0.6)), "0.6");
+        assert_eq!(
+            value_of(def_named("appearance", "mode"), &all),
+            json!("light")
+        );
+        assert_eq!(
+            show(def_named("panes", "unfocusedOpacity"), &json!(0.6)),
+            "0.6"
+        );
         assert_eq!(show(def_named("sidebar", "fontSize"), &json!(16.0)), "16");
-        assert_eq!(show(def_named("panes", "equalizeOnCreate"), &json!(true)), "on");
-        assert_eq!(show(def_named("workspaces", "defaultPath"), &json!("")), "(none)");
+        assert_eq!(
+            show(def_named("panes", "equalizeOnCreate"), &json!(true)),
+            "on"
+        );
+        assert_eq!(
+            show(def_named("workspaces", "defaultPath"), &json!("")),
+            "(none)"
+        );
     }
 
     #[test]
@@ -1139,12 +1708,21 @@ mod tests {
             let mut problems = Vec::new();
             comforts::Comforts::parse(&all, &mut problems);
             problems.extend(crate::settings::Loaded::from_text(&all.to_string()).problems);
-            assert!(problems.is_empty(), "{}.{}: {problems:?}", def.section, def.key);
+            assert!(
+                problems.is_empty(),
+                "{}.{}: {problems:?}",
+                def.section,
+                def.key
+            );
             assert!(SECTIONS.contains(&def.section), "{}", def.section);
         }
         // Two rows never share a setting.
         for (at, a) in DEFS.iter().enumerate() {
-            assert!(!DEFS[at + 1..].iter().any(|b| (a.section, a.key) == (b.section, b.key)));
+            assert!(
+                !DEFS[at + 1..]
+                    .iter()
+                    .any(|b| (a.section, a.key) == (b.section, b.key))
+            );
         }
     }
 
@@ -1158,15 +1736,28 @@ mod tests {
 
     #[test]
     fn every_row_changes_what_the_part_that_reads_it_sees() {
-        let mine = ["shell", "paste", "copy", "input", "textBox", "ports", "appearance"];
-        let my_app = ["baseKeymap", "warnBeforeClosingWorkspace", "warnBeforeClosingWindow"];
+        let mine = [
+            "shell",
+            "paste",
+            "copy",
+            "input",
+            "textBox",
+            "ports",
+            "appearance",
+        ];
+        let my_app = [
+            "baseKeymap",
+            "warnBeforeClosingWorkspace",
+            "warnBeforeClosingWindow",
+        ];
 
         for def in DEFS {
             let all = json!({ def.section: { def.key: stepped(def) } });
             let text = all.to_string();
             let (section, key) = (def.section, def.key);
 
-            let changed = if mine.contains(&section) || (section == "app" && my_app.contains(&key)) {
+            let changed = if mine.contains(&section) || (section == "app" && my_app.contains(&key))
+            {
                 comforts::Comforts::parse(&all, &mut Vec::new()) != comforts::Comforts::default()
             } else if section == "panes" {
                 crate::panes::parse(&all, &mut Vec::new()) != crate::panes::PaneSettings::DEFAULT
@@ -1186,14 +1777,25 @@ mod tests {
     fn the_check_names_what_is_wrong() {
         assert!(doctor("").is_empty());
         assert!(doctor(r#"{ "panes": { "tabBar": "auto" } }"#).is_empty());
-        assert!(doctor("{ nonsense").first().unwrap().contains("does not read"));
+        assert!(
+            doctor("{ nonsense")
+                .first()
+                .unwrap()
+                .contains("does not read")
+        );
 
         let found = doctor(
             r#"{ "panes": { "tabBar": "sideways" }, "sidbar": {}, "sidebar": { "fontsize": 12 },
                  "appearance": { "backgroundImage": "C:\\no\\such.png" }, "paste": { "oneLine": 3 } }"#,
         );
         let all = found.join("\n");
-        for need in ["tabBar", "sidbar is not a section", "fontsize is not a setting", "no file", "oneLine"] {
+        for need in [
+            "tabBar",
+            "sidbar is not a section",
+            "fontsize is not a setting",
+            "no file",
+            "oneLine",
+        ] {
             assert!(all.contains(need), "{need} in {all}");
         }
     }
@@ -1202,7 +1804,10 @@ mod tests {
     fn words_come_in_the_chosen_language() {
         assert_eq!(tr(Lang::En, "Settings"), "Settings");
         assert_eq!(tr(Lang::Es, "Settings"), "Ajustes");
-        assert_eq!(tr(Lang::Es, "a sentence nobody translated"), "a sentence nobody translated");
+        assert_eq!(
+            tr(Lang::Es, "a sentence nobody translated"),
+            "a sentence nobody translated"
+        );
         for group in groups() {
             assert_ne!(tr(Lang::Es, group), "", "{group}");
         }

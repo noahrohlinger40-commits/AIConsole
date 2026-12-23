@@ -15,18 +15,15 @@ use async_channel::Sender;
 use gpui::{App, Context, Div, Window, WindowHandle, div, prelude::*, rgb};
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_NOREPEAT, MOD_WIN, RegisterHotKey,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_NOREPEAT, MOD_WIN, RegisterHotKey};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW,
-    IDI_APPLICATION, IsIconic, IsWindowVisible, LoadIconW, MF_STRING, MSG, PostMessageW,
-    RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-    ShowWindow,
+    DefWindowProcW, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION,
+    IsIconic, IsWindowVisible, LoadIconW, MF_STRING, MSG, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
     WNDCLASSW,
@@ -35,8 +32,7 @@ use windows::core::{HSTRING, w};
 
 use super::{
     AiConsole, BACKGROUND, TEXT, button, cli, config, defterm, mid_turn, note_settings,
-    settings_folder,
-    window_hwnd,
+    settings_folder, window_hwnd,
 };
 
 /// Whether this is the test rig (AICONSOLE_NO_TOASTS set).
@@ -52,14 +48,18 @@ static OPENED: AtomicU32 = AtomicU32::new(0);
 
 pub fn next_window_number() -> u32 {
     let number = OPENED.fetch_add(1, Ordering::Relaxed) + 1;
-    FIRST.compare_exchange(0, number, Ordering::Relaxed, Ordering::Relaxed).ok();
+    FIRST
+        .compare_exchange(0, number, Ordering::Relaxed, Ordering::Relaxed)
+        .ok();
     number
 }
 
 /// Take the number a saved window had, so it keeps it and the next new window comes after.
 pub fn claim_window_number(number: u32) {
     OPENED.fetch_max(number, Ordering::Relaxed);
-    FIRST.compare_exchange(0, number, Ordering::Relaxed, Ordering::Relaxed).ok();
+    FIRST
+        .compare_exchange(0, number, Ordering::Relaxed, Ordering::Relaxed)
+        .ok();
 }
 
 /// The number of the first window this run opened.
@@ -129,7 +129,11 @@ fn hwnd(raw: isize) -> HWND {
 pub fn bring_front(window: &Window) {
     let handle = hwnd(window_hwnd(window));
     unsafe {
-        let how = if IsIconic(handle).as_bool() { SW_RESTORE } else { SW_SHOW };
+        let how = if IsIconic(handle).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
         let _ = ShowWindow(handle, how);
     }
     window.activate_window();
@@ -137,13 +141,19 @@ pub fn bring_front(window: &Window) {
 
 /// Every open window of this app.
 pub fn consoles(cx: &App) -> Vec<WindowHandle<AiConsole>> {
-    cx.windows().into_iter().filter_map(|window| window.downcast::<AiConsole>()).collect()
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<AiConsole>())
+        .collect()
 }
 
 /// The handle of each window's native window.
 fn native_windows(cx: &mut App) -> Vec<isize> {
     let handles = consoles(cx);
-    handles.iter().filter_map(|h| h.update(cx, |_, window, _| window_hwnd(window)).ok()).collect()
+    handles
+        .iter()
+        .filter_map(|h| h.update(cx, |_, window, _| window_hwnd(window)).ok())
+        .collect()
 }
 
 /// The hide-all key hides while any window shows, and shows them all otherwise.
@@ -153,8 +163,10 @@ pub fn should_hide(visible: &[bool]) -> bool {
 
 fn toggle_all(cx: &mut App) {
     let all = native_windows(cx);
-    let visible: Vec<bool> =
-        all.iter().map(|&raw| unsafe { IsWindowVisible(hwnd(raw)).as_bool() }).collect();
+    let visible: Vec<bool> = all
+        .iter()
+        .map(|&raw| unsafe { IsWindowVisible(hwnd(raw)).as_bool() })
+        .collect();
 
     if should_hide(&visible) {
         for raw in all {
@@ -180,7 +192,11 @@ fn show_all(cx: &mut App) {
 
 /// How many chats are mid-turn across every window.
 fn busy_everywhere(cx: &App) -> usize {
-    consoles(cx).iter().filter_map(|h| h.read(cx).ok()).map(AiConsole::busy_chats).sum()
+    consoles(cx)
+        .iter()
+        .filter_map(|h| h.read(cx).ok())
+        .map(AiConsole::busy_chats)
+        .sum()
 }
 
 /// Quit the app now: each window saves its session first, as closing a window does.
@@ -217,7 +233,10 @@ pub fn open_window(cx: &mut App) {
 impl AiConsole {
     /// How many chats of this window are mid-turn.
     pub fn busy_chats(&self) -> usize {
-        self.chats.iter().filter(|chat| mid_turn(chat.status)).count()
+        self.chats
+            .iter()
+            .filter(|chat| mid_turn(chat.status))
+            .count()
     }
 
     /// The window's close button: true to close now. With agents mid-turn it asks first.
@@ -461,7 +480,9 @@ const MENU: [(usize, &str, Event); 4] = [
 ];
 
 fn menu_event(id: usize) -> Option<Event> {
-    MENU.iter().find(|(number, ..)| *number == id).map(|(.., event)| *event)
+    MENU.iter()
+        .find(|(number, ..)| *number == id)
+        .map(|(.., event)| *event)
 }
 
 /// The hide-all key: Win+Alt+H (H for hide). Win+Alt letters are mostly free (the Xbox Game
@@ -569,7 +590,10 @@ unsafe fn tray_loop() {
         };
         TRAY.store(window.0 as isize, Ordering::Relaxed);
 
-        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Relaxed,
+        );
         add_icon(window);
 
         // Another program may already own the key; then the icon still works.
@@ -684,7 +708,10 @@ pub fn command(args: &[String]) -> i32 {
         "focus-window" => focus_window(window_word(&args[1..])),
         "install" => install(on_rig(), &exe_path()).and_then(|()| {
             let on_path = super::cmds::put_on_path(on_rig(), &settings_folder(), &exe_path())?;
-            Ok(format!("aiconsole:// links now open {}\n{on_path}", exe_path()))
+            Ok(format!(
+                "aiconsole:// links now open {}\n{on_path}",
+                exe_path()
+            ))
         }),
         "uninstall" => uninstall(on_rig()).and_then(|()| {
             super::cmds::take_off_path(on_rig(), &settings_folder())?;
@@ -693,7 +720,10 @@ pub fn command(args: &[String]) -> i32 {
         "check-update" => check_update_text(),
         "update" => super::updater::command_text(&args[1..]),
         "default-terminal" => {
-            let word = args[1..].iter().map(String::as_str).find(|word| !word.starts_with("--"));
+            let word = args[1..]
+                .iter()
+                .map(String::as_str)
+                .find(|word| !word.starts_with("--"));
             let json = args.iter().any(|arg| arg == "--json");
             defterm::command(on_rig(), &exe_path(), word, json)
         }
@@ -715,11 +745,16 @@ pub fn command(args: &[String]) -> i32 {
 
 /// The window number in `focus-window 2` or `focus-window --window 2`.
 fn window_word(words: &[String]) -> Option<&str> {
-    words.iter().map(String::as_str).find(|word| !word.starts_with("--"))
+    words
+        .iter()
+        .map(String::as_str)
+        .find(|word| !word.starts_with("--"))
 }
 
 fn exe_path() -> String {
-    std::env::current_exe().map(|exe| exe.display().to_string()).unwrap_or_default()
+    std::env::current_exe()
+        .map(|exe| exe.display().to_string())
+        .unwrap_or_default()
 }
 
 /// One line per open window: its number, workspaces and chats. `AICONSOLE_WINDOW=N` makes
@@ -792,7 +827,10 @@ pub enum UrlAction {
     /// aiconsole://focus?chat=3
     Focus(u64),
     /// aiconsole://new?folder=C%3A%5Cproject[&model=Opus]
-    NewChat { folder: PathBuf, model: Option<String> },
+    NewChat {
+        folder: PathBuf,
+        model: Option<String>,
+    },
     /// aiconsole://terminal?folder=...: a workspace with a plain terminal in the folder (what
     /// Explorer's "Open AIConsole here" sends).
     Terminal(PathBuf),
@@ -801,7 +839,8 @@ pub enum UrlAction {
 }
 
 pub fn is_url(word: &str) -> bool {
-    word.get(..12).is_some_and(|start| start.eq_ignore_ascii_case("aiconsole://"))
+    word.get(..12)
+        .is_some_and(|start| start.eq_ignore_ascii_case("aiconsole://"))
 }
 
 /// %20 and the like back to letters.
@@ -810,8 +849,13 @@ fn percent_decode(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        let hex = bytes.get(at + 1..at + 3).and_then(|pair| std::str::from_utf8(pair).ok());
-        match (bytes[at], hex.and_then(|pair| u8::from_str_radix(pair, 16).ok())) {
+        let hex = bytes
+            .get(at + 1..at + 3)
+            .and_then(|pair| std::str::from_utf8(pair).ok());
+        match (
+            bytes[at],
+            hex.and_then(|pair| u8::from_str_radix(pair, 16).ok()),
+        ) {
             (b'%', Some(byte)) => {
                 out.push(byte);
                 at += 3;
@@ -854,14 +898,17 @@ pub fn parse_url(url: &str) -> Result<UrlAction, String> {
         },
         "new" => {
             let folder = asked("folder").ok_or("new needs ?folder=...")?;
-            Ok(UrlAction::NewChat { folder: PathBuf::from(folder), model: asked("model") })
+            Ok(UrlAction::NewChat {
+                folder: PathBuf::from(folder),
+                model: asked("model"),
+            })
         }
         "terminal" => Ok(UrlAction::Terminal(PathBuf::from(
             asked("folder").ok_or("terminal needs ?folder=...")?,
         ))),
-        "preview" => {
-            Ok(UrlAction::Preview(PathBuf::from(asked("file").ok_or("preview needs ?file=...")?)))
-        }
+        "preview" => Ok(UrlAction::Preview(PathBuf::from(
+            asked("file").ok_or("preview needs ?file=...")?,
+        ))),
         other => Err(format!("unknown link: {other}")),
     }
 }
@@ -901,7 +948,11 @@ pub fn path_url(word: &str) -> Option<String> {
         return None;
     }
     // A trailing slash goes, except on a bare drive ("C:\"), which needs it to be a folder.
-    let whole = if word.len() > 3 { word.trim_end_matches(['\\', '/']) } else { word };
+    let whole = if word.len() > 3 {
+        word.trim_end_matches(['\\', '/'])
+    } else {
+        word
+    };
     let encoded = percent_encode(whole);
     Some(match path.is_dir() {
         true => format!("aiconsole://terminal?folder={encoded}"),
@@ -981,7 +1032,12 @@ fn hand_over_to(settings: &Path, url: &str) -> bool {
         return false;
     };
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    let asked = cli::ask(window.port, &window.token, "window.url", &json!({ "url": url }));
+    let asked = cli::ask(
+        window.port,
+        &window.token,
+        "window.url",
+        &json!({ "url": url }),
+    );
     if let Err(message) = &asked {
         eprintln!("aiconsole: {message}");
     }
@@ -1010,7 +1066,11 @@ pub fn link_entries(root: &str, exe: &str) -> Vec<(String, &'static str, String)
     vec![
         (root.to_string(), "", "URL:AIConsole".to_string()),
         (root.to_string(), "URL Protocol", String::new()),
-        (format!(r"{root}\shell\open\command"), "", format!("\"{exe}\" \"%1\"")),
+        (
+            format!(r"{root}\shell\open\command"),
+            "",
+            format!("\"{exe}\" \"%1\""),
+        ),
     ]
 }
 
@@ -1033,7 +1093,11 @@ const CLASSES: &str = r"Software\Classes";
 /// on the empty part of a folder's window, and on any file.
 const EXPLORER_PLACES: [(&str, &str, &str); 3] = [
     (r"Directory\shell\AIConsole", "Open AIConsole here", "%V"),
-    (r"Directory\Background\shell\AIConsole", "Open AIConsole here", "%V"),
+    (
+        r"Directory\Background\shell\AIConsole",
+        "Open AIConsole here",
+        "%V",
+    ),
     (r"*\shell\AIConsole", "Open with AIConsole", "%1"),
 ];
 
@@ -1045,15 +1109,22 @@ pub fn explorer_entries(classes: &str, exe: &str) -> Vec<(String, &'static str, 
         let key = format!(r"{classes}\{place}");
         all.push((key.clone(), "", words.to_string()));
         all.push((key.clone(), "Icon", format!("\"{exe}\",0")));
-        all.push((format!(r"{key}\command"), "", format!("\"{exe}\" \"{what}\"")));
+        all.push((
+            format!(r"{key}\command"),
+            "",
+            format!("\"{exe}\" \"{what}\""),
+        ));
     }
     all
 }
 
 fn write_explorer(classes: &str, exe: &str) -> Result<(), String> {
     for (key, name, value) in explorer_entries(classes, exe) {
-        let made = windows_registry::CURRENT_USER.create(key).map_err(|err| err.to_string())?;
-        made.set_string(name, &value).map_err(|err| err.to_string())?;
+        let made = windows_registry::CURRENT_USER
+            .create(key)
+            .map_err(|err| err.to_string())?;
+        made.set_string(name, &value)
+            .map_err(|err| err.to_string())?;
     }
     Ok(())
 }
@@ -1068,8 +1139,11 @@ fn remove_explorer(classes: &str) {
 
 fn write_links(root: &str, exe: &str) -> Result<(), String> {
     for (key, name, value) in link_entries(root, exe) {
-        let made = windows_registry::CURRENT_USER.create(key).map_err(|err| err.to_string())?;
-        made.set_string(name, &value).map_err(|err| err.to_string())?;
+        let made = windows_registry::CURRENT_USER
+            .create(key)
+            .map_err(|err| err.to_string())?;
+        made.set_string(name, &value)
+            .map_err(|err| err.to_string())?;
     }
     Ok(())
 }
@@ -1079,7 +1153,9 @@ pub fn uninstall(rig: bool) -> Result<(), String> {
         return Err("not while AICONSOLE_NO_TOASTS is set".into());
     }
     remove_explorer(CLASSES);
-    windows_registry::CURRENT_USER.remove_tree(LINKS_KEY).map_err(|err| err.to_string())
+    windows_registry::CURRENT_USER
+        .remove_tree(LINKS_KEY)
+        .map_err(|err| err.to_string())
 }
 
 // 22.6 The update check
@@ -1125,7 +1201,9 @@ pub fn release_of(text: &str) -> Option<(String, String)> {
 /// opens (see watch_updates).
 pub fn latest_release() -> Result<(String, String), String> {
     // Windows' own TLS (schannel): it is the one provider this build has.
-    let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build();
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(8)))
         .tls_config(tls)
@@ -1140,7 +1218,10 @@ pub fn latest_release() -> Result<(String, String), String> {
             ureq::Error::StatusCode(404) => "no release is published yet".to_string(),
             other => other.to_string(),
         })?;
-    let text = answer.body_mut().read_to_string().map_err(|err| err.to_string())?;
+    let text = answer
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| err.to_string())?;
     release_of(&text).ok_or_else(|| "GitHub's answer had no release".to_string())
 }
 
@@ -1148,7 +1229,9 @@ pub fn check_update_text() -> Result<String, String> {
     let current = env!("CARGO_PKG_VERSION");
     let (tag, page) = latest_release()?;
     match newer(&tag, current) {
-        true => Ok(format!("AIConsole {tag} is out (this is {current}): {page}")),
+        true => Ok(format!(
+            "AIConsole {tag} is out (this is {current}): {page}"
+        )),
         false => Ok(format!("AIConsole {current} is the latest ({tag})")),
     }
 }
@@ -1169,10 +1252,16 @@ mod tests {
     #[test]
     fn list_windows_prints_json_when_asked() {
         let rows = vec![json!({ "window": 1, "workspaces": 2, "chats": 3 })];
-        assert_eq!(windows_report(&rows, false), "window 1  2 workspaces  3 chats");
+        assert_eq!(
+            windows_report(&rows, false),
+            "window 1  2 workspaces  3 chats"
+        );
 
         let said = windows_report(&rows, true);
-        assert_eq!(serde_json::from_str::<Value>(&said).unwrap(), Value::Array(rows));
+        assert_eq!(
+            serde_json::from_str::<Value>(&said).unwrap(),
+            Value::Array(rows)
+        );
     }
 
     #[test]
@@ -1243,7 +1332,11 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         cli::write_port_file(&folder, port, "secret", 1).unwrap();
-        std::thread::spawn(move || for stream in listener.incoming() { drop(stream) });
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream)
+            }
+        });
 
         assert!(!hand_over_to(&folder, "aiconsole://open"));
         let _ = std::fs::remove_dir_all(&folder);
@@ -1284,7 +1377,10 @@ mod tests {
         note_opened(7);
         note_opened(8);
         assert!(note_closed(), "one of two windows closed: its session goes");
-        assert!(!note_closed() || before > 0, "the last window closed: sessions stay");
+        assert!(
+            !note_closed() || before > 0,
+            "the last window closed: sessions stay"
+        );
 
         note_opened(9);
         note_opened(10);
@@ -1320,9 +1416,15 @@ mod tests {
         assert_eq!(parse_url("aiconsole://open"), Ok(UrlAction::Show));
         assert_eq!(parse_url("AIConsole://open/"), Ok(UrlAction::Show));
         assert_eq!(parse_url("aiconsole://focus"), Ok(UrlAction::Show));
-        assert_eq!(parse_url("aiconsole://focus?chat=7"), Ok(UrlAction::Focus(7)));
+        assert_eq!(
+            parse_url("aiconsole://focus?chat=7"),
+            Ok(UrlAction::Focus(7))
+        );
         assert!(parse_url("aiconsole://focus?chat=x").is_err());
-        assert_eq!(parse_url("aiconsole://new-window"), Ok(UrlAction::NewWindow));
+        assert_eq!(
+            parse_url("aiconsole://new-window"),
+            Ok(UrlAction::NewWindow)
+        );
 
         let new = parse_url("aiconsole://new?folder=C%3A%5Cmy%20project&model=Opus");
         let want = UrlAction::NewChat {
@@ -1339,7 +1441,13 @@ mod tests {
     fn a_link_cannot_name_a_command() {
         // A command param is ignored: the action has no place to hold it.
         let action = parse_url(r"aiconsole://new?folder=C%3A%5C&command=calc.exe").unwrap();
-        assert_eq!(action, UrlAction::NewChat { folder: PathBuf::from(r"C:\"), model: None });
+        assert_eq!(
+            action,
+            UrlAction::NewChat {
+                folder: PathBuf::from(r"C:\"),
+                model: None
+            }
+        );
     }
 
     #[test]
@@ -1368,7 +1476,11 @@ mod tests {
         assert!(command.0.ends_with(r"shell\open\command"));
         assert_eq!(command.2, r#""C:\a b\aiconsole.exe" "%1""#);
         // Everything is under the user's own classes.
-        assert!(entries.iter().all(|(key, ..)| key.starts_with(r"Software\Classes\")));
+        assert!(
+            entries
+                .iter()
+                .all(|(key, ..)| key.starts_with(r"Software\Classes\"))
+        );
     }
 
     #[test]
@@ -1389,12 +1501,19 @@ mod tests {
     fn explorer_entries_open_a_folder_or_a_file_with_the_exe() {
         let entries = explorer_entries(r"Software\Classes", r"C:\a b\aiconsole.exe");
         assert_eq!(entries.len(), 9);
-        let commands: Vec<&str> =
-            entries.iter().filter(|(key, ..)| key.ends_with("command")).map(|e| e.2.as_str()).collect();
+        let commands: Vec<&str> = entries
+            .iter()
+            .filter(|(key, ..)| key.ends_with("command"))
+            .map(|e| e.2.as_str())
+            .collect();
         assert_eq!(commands[0], r#""C:\a b\aiconsole.exe" "%V""#);
         assert_eq!(commands[2], r#""C:\a b\aiconsole.exe" "%1""#);
         // Only AIConsole's own keys are named: never Directory or * themselves.
-        assert!(entries.iter().all(|(key, ..)| key.contains(r"\shell\AIConsole")));
+        assert!(
+            entries
+                .iter()
+                .all(|(key, ..)| key.contains(r"\shell\AIConsole"))
+        );
     }
 
     #[test]
@@ -1420,7 +1539,10 @@ mod tests {
     fn a_folder_or_file_on_the_command_line_becomes_a_link() {
         let here = std::env::temp_dir();
         let folder = path_url(&here.display().to_string()).unwrap();
-        assert!(folder.starts_with("aiconsole://terminal?folder=C%3A%5C"), "{folder}");
+        assert!(
+            folder.starts_with("aiconsole://terminal?folder=C%3A%5C"),
+            "{folder}"
+        );
         // The link reads back to the same folder.
         assert_eq!(parse_url(&folder), Ok(UrlAction::Terminal(here.clone())));
 
@@ -1440,7 +1562,10 @@ mod tests {
     #[test]
     fn a_network_path_is_not_looked_up_by_a_link() {
         // This PC's admin share exists, so a lookup would say yes.
-        for path in [r"\\localhost\C$\Windows\win.ini", "//localhost/C$/Windows/win.ini"] {
+        for path in [
+            r"\\localhost\C$\Windows\win.ini",
+            "//localhost/C$/Windows/win.ini",
+        ] {
             assert!(is_network_path(path));
             assert!(check_file(Path::new(path)).is_err(), "{path}");
             assert_eq!(path_url(path), None, "{path}");
@@ -1453,7 +1578,10 @@ mod tests {
     fn a_drive_root_from_explorers_menu_becomes_a_link() {
         // `"%V"` on C:\ reaches the program as C:" (the backslash quotes the quote).
         let link = path_url(r#"C:""#).unwrap();
-        assert_eq!(parse_url(&link), Ok(UrlAction::Terminal(PathBuf::from(r"C:\"))));
+        assert_eq!(
+            parse_url(&link),
+            Ok(UrlAction::Terminal(PathBuf::from(r"C:\")))
+        );
     }
 
     #[test]

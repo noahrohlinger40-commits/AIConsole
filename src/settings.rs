@@ -95,7 +95,12 @@ fn string_end(text: &[u8], at: usize) -> Option<usize> {
 }
 
 fn members(text: &[u8], open: usize) -> Option<Members> {
-    let mut found = Members { items: Vec::new(), close: 0, last_end: None, trailing_comma: false };
+    let mut found = Members {
+        items: Vec::new(),
+        close: 0,
+        last_end: None,
+        trailing_comma: false,
+    };
     let mut at = skip(text, open + 1);
 
     loop {
@@ -234,7 +239,12 @@ pub enum Lay {
     /// One pane holding these tabs (the first is shown).
     Pane(Vec<Surface>),
     /// `across` puts the parts side by side ("horizontal"); `share` is the first part's room.
-    Split { across: bool, share: f32, first: Box<Lay>, second: Box<Lay> },
+    Split {
+        across: bool,
+        share: f32,
+        first: Box<Lay>,
+        second: Box<Lay>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -261,11 +271,19 @@ fn text_of(value: &Value, key: &str) -> Option<String> {
 }
 
 fn parse_surface(value: &Value) -> Result<Surface, String> {
-    let kind = match value.get("type").and_then(Value::as_str).unwrap_or("terminal") {
+    let kind = match value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("terminal")
+    {
         "terminal" => Kind::Terminal,
         "claude" => Kind::Claude,
         "codex" | "openai" => Kind::Codex,
-        other => return Err(format!("a surface of type {other} (use terminal, claude or codex)")),
+        other => {
+            return Err(format!(
+                "a surface of type {other} (use terminal, claude or codex)"
+            ));
+        }
     };
     Ok(Surface {
         kind,
@@ -288,24 +306,38 @@ fn parse_lay(value: &Value) -> Result<Lay, String> {
             return Err("a split needs two children".into());
         }
 
-        let given = value.get("split").and_then(Value::as_f64).map(|share| share as f32);
+        let given = value
+            .get("split")
+            .and_then(Value::as_f64)
+            .map(|share| share as f32);
         let mut parts = parts.into_iter().rev();
         let mut rest = parts.next().unwrap_or(Lay::Pane(Vec::new()));
         for (count, first) in (1..).zip(parts) {
             let equal = 1. / (count as f32 + 1.);
-            let share = if children.len() == 2 { given.unwrap_or(0.5) } else { equal };
+            let share = if children.len() == 2 {
+                given.unwrap_or(0.5)
+            } else {
+                equal
+            };
             let share = share.clamp(0.1, 0.9);
-            rest = Lay::Split { across, share, first: Box::new(first), second: Box::new(rest) };
+            rest = Lay::Split {
+                across,
+                share,
+                first: Box::new(first),
+                second: Box::new(rest),
+            };
         }
         return Ok(rest);
     }
 
     let pane = value.get("pane");
-    let surfaces = pane.and_then(|pane| pane.get("surfaces")).and_then(Value::as_array);
+    let surfaces = pane
+        .and_then(|pane| pane.get("surfaces"))
+        .and_then(Value::as_array);
     match surfaces {
-        Some(list) if !list.is_empty() => {
-            Ok(Lay::Pane(list.iter().map(parse_surface).collect::<Result<_, _>>()?))
-        }
+        Some(list) if !list.is_empty() => Ok(Lay::Pane(
+            list.iter().map(parse_surface).collect::<Result<_, _>>()?,
+        )),
         Some(_) => Err("a pane with no surfaces".into()),
         None => Ok(Lay::Pane(vec![parse_surface(value)?])),
     }
@@ -380,7 +412,11 @@ fn parse_keys(all: &Value, commands: &[(usize, String)], problems: &mut Vec<Stri
             Value::Array(list) => list.iter().collect(),
             single => vec![single],
         };
-        for key in list.into_iter().filter_map(Value::as_str).filter(|key| !key.is_empty()) {
+        for key in list
+            .into_iter()
+            .filter_map(Value::as_str)
+            .filter(|key| !key.is_empty())
+        {
             match parse_sequence(key) {
                 Ok(sequence) => map.bound.push((sequence, action)),
                 Err(err) => problems.push(format!("{who}: {err}")),
@@ -407,7 +443,9 @@ fn parse_keys(all: &Value, commands: &[(usize, String)], problems: &mut Vec<Stri
     // alone; the file's keys win.
     let preset = all["app"]["baseKeymap"].as_str().unwrap_or("default");
     for (name, keys) in crate::comforts::keymap_preset(preset) {
-        let found = crate::ACTIONS.iter().find(|(_, title, _)| action_id(title) == *name);
+        let found = crate::ACTIONS
+            .iter()
+            .find(|(_, title, _)| action_id(title) == *name);
         let Some(&(action, _, _)) = found else {
             continue;
         };
@@ -415,11 +453,23 @@ fn parse_keys(all: &Value, commands: &[(usize, String)], problems: &mut Vec<Stri
             continue;
         }
         map.freed.push(action);
-        bind(&Value::String((*keys).to_string()), action, &mut map, name, problems);
+        bind(
+            &Value::String((*keys).to_string()),
+            action,
+            &mut map,
+            name,
+            problems,
+        );
     }
 
     for (index, key) in commands {
-        bind(&Value::String(key.clone()), crate::Shortcut::Custom(*index), &mut map, key, problems);
+        bind(
+            &Value::String(key.clone()),
+            crate::Shortcut::Custom(*index),
+            &mut map,
+            key,
+            problems,
+        );
     }
     map
 }
@@ -455,7 +505,9 @@ fn base_of(all: &Value) -> String {
         _ => "dark",
     };
     let mode = all["appearance"]["mode"].as_str().unwrap_or_default();
-    let system = (mode == "system").then(crate::comforts::system_is_light).flatten();
+    let system = (mode == "system")
+        .then(crate::comforts::system_is_light)
+        .flatten();
     crate::comforts::theme_base(mode, system, base).to_string()
 }
 
@@ -467,7 +519,12 @@ fn parse_theme(all: &Value, problems: &mut Vec<String>) -> Theme {
     let mut theme = Theme::default();
     match base {
         "dark" => {}
-        "light" => theme.colors = ROLES.iter().map(|&(_, dark, light)| (dark, light)).collect(),
+        "light" => {
+            theme.colors = ROLES
+                .iter()
+                .map(|&(_, dark, light)| (dark, light))
+                .collect()
+        }
         other => problems.push(format!("theme: {other} is not a theme (use dark or light)")),
     }
 
@@ -475,7 +532,10 @@ fn parse_theme(all: &Value, problems: &mut Vec<String>) -> Theme {
     let accent = all["appearance"]["accent"].as_str();
     let accent = accent.and_then(|text| u32::from_str_radix(text.trim_start_matches('#'), 16).ok());
     if let Some(accent) = accent {
-        let dark = ROLES.iter().find(|row| row.0 == "accent").map_or(0x388bfd, |row| row.1);
+        let dark = ROLES
+            .iter()
+            .find(|row| row.0 == "accent")
+            .map_or(0x388bfd, |row| row.1);
         theme.colors.retain(|row| row.0 != dark);
         theme.colors.push((dark, accent));
     }
@@ -490,7 +550,9 @@ fn parse_theme(all: &Value, problems: &mut Vec<String>) -> Theme {
                 theme.colors.retain(|row| row.0 != dark);
                 theme.colors.push((dark, hex));
             }
-            _ => problems.push(format!("theme: {role}: {color} is not a role and a #rrggbb color")),
+            _ => problems.push(format!(
+                "theme: {role}: {color} is not a role and a #rrggbb color"
+            )),
         }
     }
     theme
@@ -548,7 +610,10 @@ impl Loaded {
 // 21.3 The settings in use
 
 static LIVE: RwLock<Loaded> = RwLock::new(Loaded {
-    keys: Keymap { bound: Vec::new(), freed: Vec::new() },
+    keys: Keymap {
+        bound: Vec::new(),
+        freed: Vec::new(),
+    },
     commands: Vec::new(),
     theme: Theme { colors: Vec::new() },
     panes: crate::panes::PaneSettings::DEFAULT,
@@ -585,7 +650,11 @@ pub fn theme_is_light() -> bool {
 /// A color as the theme draws it: the dark color the window is written in, or its themed twin.
 pub fn remap(color: u32) -> u32 {
     let live = LIVE.read().unwrap();
-    live.theme.colors.iter().find(|row| row.0 == color).map_or(color, |row| row.1)
+    live.theme
+        .colors
+        .iter()
+        .find(|row| row.0 == color)
+        .map_or(color, |row| row.1)
 }
 
 /// What a sequence of keys is, among the keys the file gave.
@@ -604,7 +673,11 @@ pub fn lookup_in(map: &Keymap, keys: &[String]) -> Found {
     let longer = |(sequence, _): &&(Vec<String>, _)| {
         sequence.len() > keys.len() && sequence.starts_with(keys)
     };
-    if map.bound.iter().any(|row| longer(&row)) { Found::Chord } else { Found::Nothing }
+    if map.bound.iter().any(|row| longer(&row)) {
+        Found::Chord
+    } else {
+        Found::Nothing
+    }
 }
 
 pub fn lookup(keys: &[String]) -> Found {
@@ -653,7 +726,12 @@ use gpui::Context;
 fn to_node(lay: &Lay, ids: &mut impl Iterator<Item = Option<u64>>) -> Option<Node> {
     match lay {
         Lay::Pane(_) => ids.next().flatten().map(Node::Pane),
-        Lay::Split { across, share, first, second } => {
+        Lay::Split {
+            across,
+            share,
+            first,
+            second,
+        } => {
             let (first, second) = (to_node(first, ids), to_node(second, ids));
             match (first, second) {
                 (Some(first), Some(second)) => Some(Node::Split {
@@ -683,7 +761,11 @@ fn resolve(text: &str, base: &Path) -> PathBuf {
         return crate::home_folder().join(rest.trim_start_matches(['\\', '/']));
     }
     let path = PathBuf::from(text);
-    if path.is_absolute() { path } else { base.join(path) }
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
 }
 
 /// The tool and the model's own spelling for a name from the file ("opus", "gpt-6-sol").
@@ -894,7 +976,10 @@ mod tests {
     fn a_change_keeps_comments_and_layout() {
         let out = set_in_text(FILE, "notifications", "sound", &json!("none")).unwrap();
         assert_eq!(out, FILE.replace("\"default\"", "\"none\""));
-        assert_eq!(config::read_json(&out).unwrap()["notifications"]["sound"], "none");
+        assert_eq!(
+            config::read_json(&out).unwrap()["notifications"]["sound"],
+            "none"
+        );
     }
 
     #[test]
@@ -903,7 +988,10 @@ mod tests {
         let read = config::read_json(&out).unwrap();
         assert_eq!(read["notifications"]["agentIdleReminder"], false);
         assert_eq!(read["notifications"]["command"], "x");
-        assert!(out.contains("// keep") && out.contains("// my settings"), "{out}");
+        assert!(
+            out.contains("// keep") && out.contains("// my settings"),
+            "{out}"
+        );
 
         let out = set_in_text(FILE, "ui", "theme", &json!("light")).unwrap();
         assert_eq!(config::read_json(&out).unwrap()["ui"]["theme"], "light");
@@ -936,7 +1024,10 @@ mod tests {
         let map = parse_keys(&all, &[], &mut problems);
         let key = |text: &str| vec![gpui::Keystroke::parse(text).unwrap().unparse()];
 
-        assert_eq!(lookup_in(&map, &key("ctrl-alt-d")), Found::Action(Shortcut::SplitRight));
+        assert_eq!(
+            lookup_in(&map, &key("ctrl-alt-d")),
+            Found::Action(Shortcut::SplitRight)
+        );
         assert!(map.freed.contains(&Shortcut::SplitRight));
         assert!(map.freed.contains(&Shortcut::ZoomIn));
         assert_eq!(lookup_in(&map, &key("ctrl-shift-d")), Found::Nothing);
@@ -954,7 +1045,10 @@ mod tests {
         );
         assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
         let key = vec![gpui::Keystroke::parse("ctrl-alt-g").unwrap().unparse()];
-        assert_eq!(lookup_in(&loaded.keys, &key), Found::Action(Shortcut::Custom(0)));
+        assert_eq!(
+            lookup_in(&loaded.keys, &key),
+            Found::Action(Shortcut::Custom(0))
+        );
         assert_eq!(loaded.commands[0].task, Task::Type("git status".into()));
     }
 
@@ -971,7 +1065,9 @@ mod tests {
                       { "type": "terminal" } ] } ] } } } ] }"#,
         );
         assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
-        let Task::Workspace(preset) = &loaded.commands[0].task else { panic!() };
+        let Task::Workspace(preset) = &loaded.commands[0].task else {
+            panic!()
+        };
         assert_eq!(preset.name.as_deref(), Some("Daily"));
 
         let panes = panes_of(&preset.layout);
@@ -982,14 +1078,27 @@ mod tests {
         let mut ids = [Some(1), Some(2), Some(3), Some(4)].into_iter();
         let tree = to_node(&preset.layout, &mut ids).unwrap();
         assert_eq!(tree.panes(), vec![1, 2, 3, 4]);
-        let Node::Split { across, share, second, .. } = &tree else { panic!() };
+        let Node::Split {
+            across,
+            share,
+            second,
+            ..
+        } = &tree
+        else {
+            panic!()
+        };
         assert!(*across && (*share - 0.7).abs() < 1e-6);
-        let Node::Split { across, share, .. } = &**second else { panic!() };
+        let Node::Split { across, share, .. } = &**second else {
+            panic!()
+        };
         assert!(!*across && (*share - 1. / 3.).abs() < 1e-6);
 
         // A pane that could not start leaves its sibling the room.
         let mut ids = [Some(1), None, Some(3), Some(4)].into_iter();
-        assert_eq!(to_node(&preset.layout, &mut ids).unwrap().panes(), vec![1, 3, 4]);
+        assert_eq!(
+            to_node(&preset.layout, &mut ids).unwrap().panes(),
+            vec![1, 3, 4]
+        );
     }
 
     #[test]
@@ -1006,7 +1115,13 @@ mod tests {
     fn the_light_theme_swaps_the_dark_colors_and_custom_colors_win() {
         let all = json!({"theme": {"base": "light", "colors": {"panel": "#abcdef"}}});
         let theme = parse_theme(&all, &mut Vec::new());
-        let swap = |color: u32| theme.colors.iter().find(|row| row.0 == color).map_or(color, |row| row.1);
+        let swap = |color: u32| {
+            theme
+                .colors
+                .iter()
+                .find(|row| row.0 == color)
+                .map_or(color, |row| row.1)
+        };
         assert_eq!(swap(0x0d1117), 0xffffff);
         assert_eq!(swap(0x161b22), 0xabcdef);
         assert_eq!(swap(0x123456), 0x123456);
@@ -1021,7 +1136,10 @@ mod tests {
     #[test]
     fn action_names_are_the_palette_titles() {
         assert_eq!(action_id("Split right"), "split-right");
-        assert_eq!(action_id("Clear screen and scrollback"), "clear-screen-and-scrollback");
+        assert_eq!(
+            action_id("Clear screen and scrollback"),
+            "clear-screen-and-scrollback"
+        );
         assert_eq!(action_id("Tab 1"), "tab-1");
     }
 }

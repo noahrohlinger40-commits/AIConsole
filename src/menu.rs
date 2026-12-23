@@ -14,8 +14,8 @@
 // This file also holds the box that asks for a host for "New SSH workspace".
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, Keystroke, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, Stateful, Styled, Window, anchored, deferred, div, px,
+    AnyElement, ClipboardItem, Context, Div, Keystroke, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Stateful, Styled, Window, anchored, deferred, div, px,
 };
 use gpui::{InteractiveElement, IntoElement, StatefulInteractiveElement};
 use serde_json::json;
@@ -90,18 +90,34 @@ pub struct Item {
 
 impl Item {
     pub fn new(label: impl Into<String>, act: Act) -> Self {
-        Self { label: label.into(), hint: String::new(), act: Some(act), on: true }
+        Self {
+            label: label.into(),
+            hint: String::new(),
+            act: Some(act),
+            on: true,
+        }
     }
 
     pub fn sep() -> Self {
-        Self { label: String::new(), hint: String::new(), act: None, on: false }
+        Self {
+            label: String::new(),
+            hint: String::new(),
+            act: None,
+            on: false,
+        }
     }
 
     /// A line for one of the app's shortcuts, showing its keys (as the person set them).
     pub fn keyed(label: impl Into<String>, action: Shortcut) -> Self {
-        let keys = ACTIONS.iter().find(|row| row.0 == action).map_or("", |row| row.2);
+        let keys = ACTIONS
+            .iter()
+            .find(|row| row.0 == action)
+            .map_or("", |row| row.2);
         let hint = show_chords(&settings::hint(action, keys));
-        Self { hint, ..Self::new(label, Act::Run(action)) }
+        Self {
+            hint,
+            ..Self::new(label, Act::Run(action))
+        }
     }
 
     pub fn hint(mut self, hint: &str) -> Self {
@@ -182,7 +198,12 @@ impl AiConsole {
             return;
         }
         let selected = first_line(&items);
-        self.menu = Some(Menu { at, target, items, selected });
+        self.menu = Some(Menu {
+            at,
+            target,
+            items,
+            selected,
+        });
     }
 
     /// The ☰ menu: what a menu bar would list.
@@ -218,7 +239,11 @@ impl AiConsole {
         let Some(workspace) = self.workspaces.iter().find(|w| w.id == id) else {
             return Vec::new();
         };
-        let pin = if workspace.look.pinned { "Unpin workspace" } else { "Pin workspace" };
+        let pin = if workspace.look.pinned {
+            "Unpin workspace"
+        } else {
+            "Pin workspace"
+        };
 
         let mut items = vec![
             Item::keyed("Rename", Shortcut::Rename),
@@ -334,7 +359,9 @@ impl AiConsole {
                 if let Some(chat) = self.focused_chat() {
                     let text = chat.picked().map(|pick| pick.text.clone());
                     if let Some(text) = text {
-                        cx.write_to_clipboard(ClipboardItem::new_string(crate::comforts::copy_text(text)));
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            crate::comforts::copy_text(text),
+                        ));
                     }
                     chat.selection = None;
                 }
@@ -369,7 +396,11 @@ impl AiConsole {
 
     /// The other theme, written to the settings file where its comments stay, then read.
     fn switch_theme(&mut self) {
-        let to = if settings::theme_is_light() { "dark" } else { "light" };
+        let to = if settings::theme_is_light() {
+            "dark"
+        } else {
+            "light"
+        };
         let file = crate::settings_file();
         if let Err(err) = settings::save(&file, "theme", "base", json!(to)) {
             self.problem = Some(format!("Could not save the theme: {err}").into());
@@ -377,7 +408,8 @@ impl AiConsole {
         }
         // A color mode in the appearance section decides the theme, so it follows too.
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        let has_mode = crate::config::read_json(&text).is_ok_and(|all| all["appearance"]["mode"].is_string());
+        let has_mode =
+            crate::config::read_json(&text).is_ok_and(|all| all["appearance"]["mode"].is_string());
         if has_mode && let Err(err) = settings::save(&file, "appearance", "mode", json!(to)) {
             self.problem = Some(format!("Could not save the theme: {err}").into());
             return;
@@ -395,7 +427,10 @@ impl AiConsole {
         self.update = Some("Checking for updates…".into());
 
         cx.spawn(async move |this, cx| {
-            let found = cx.background_executor().spawn(async { shell::check_update_text() }).await;
+            let found = cx
+                .background_executor()
+                .spawn(async { shell::check_update_text() })
+                .await;
             let _ = this.update(cx, |console, cx| {
                 let words = found.unwrap_or_else(|err| format!("Update check failed: {err}"));
                 console.update = Some(words.into());
@@ -447,7 +482,10 @@ impl AiConsole {
             cx.stop_propagation();
             cx.notify();
         };
-        let placed = anchored().position(menu.at).snap_to_window_with_margin(px(6.)).child(panel);
+        let placed = anchored()
+            .position(menu.at)
+            .snap_to_window_with_margin(px(6.))
+            .child(panel);
 
         Some(
             div()
@@ -470,7 +508,11 @@ impl AiConsole {
         let room = MENU_WIDTH - 8. - 24. - if item.hint.is_empty() { 0. } else { 130. };
         let label = ellipsized(&item.label, px(room), MENU_FACE, cx);
         let color = if item.on { TEXT } else { 0x484f58 };
-        let background = if selected && item.on { 0x30363d } else { 0x161b22 };
+        let background = if selected && item.on {
+            0x30363d
+        } else {
+            0x161b22
+        };
 
         let line = div()
             .id(("menu-line", index))
@@ -482,7 +524,12 @@ impl AiConsole {
             .bg(rgb(background))
             .text_color(rgb(color))
             .child(div().flex_1().child(label))
-            .child(div().flex_none().text_color(rgb(0x8b949e)).child(item.hint.clone()));
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(0x8b949e))
+                    .child(item.hint.clone()),
+            );
         if !item.on {
             return line.into_any_element();
         }
@@ -521,8 +568,11 @@ impl AiConsole {
     /// The strip above the panes: ☰ for the app's menu, then the name of the workspace on
     /// screen.
     pub fn top_bar(&self, width: f32, cx: &mut Context<Self>) -> Div {
-        let sidebar =
-            if self.sidebar_open { crate::sidebar_open_width() } else { crate::SIDEBAR_CLOSED };
+        let sidebar = if self.sidebar_open {
+            crate::sidebar_open_width()
+        } else {
+            crate::SIDEBAR_CLOSED
+        };
         let at = gpui::point(px(sidebar + 4.), px(TOP_BAR));
 
         let menu = div()
@@ -603,7 +653,9 @@ impl AiConsole {
                 let line = text.and_then(|text| text.lines().next().map(str::to_string));
                 prompt.typed.push_str(line.unwrap_or_default().trim());
             }
-            _ if plain => prompt.typed.push_str(keystroke.key_char.as_deref().unwrap_or_default()),
+            _ if plain => prompt
+                .typed
+                .push_str(keystroke.key_char.as_deref().unwrap_or_default()),
             _ => {}
         }
     }
@@ -635,7 +687,9 @@ impl AiConsole {
     pub fn prompt_view(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let prompt = self.prompt.as_ref()?;
         let typed = if prompt.typed.is_empty() {
-            div().text_color(rgb(0x6e7681)).child("user@host  [-p PORT]  [-i KEYFILE]")
+            div()
+                .text_color(rgb(0x6e7681))
+                .child("user@host  [-p PORT]  [-i KEYFILE]")
         } else {
             let room = px(560. - 16. - 24. - 8.);
             let typed = format!("{}▏", prompt.typed);
@@ -661,8 +715,20 @@ impl AiConsole {
             .border_color(rgb(0x388bfd))
             .bg(rgb(0x161b22))
             .text_color(rgb(TEXT))
-            .child(div().px_3().text_color(rgb(0x8b949e)).child("New SSH workspace"))
-            .child(div().px_3().py_1().border_b_1().border_color(rgb(0x30363d)).child(typed))
+            .child(
+                div()
+                    .px_3()
+                    .text_color(rgb(0x8b949e))
+                    .child("New SSH workspace"),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(0x30363d))
+                    .child(typed),
+            )
             .child(help)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
@@ -707,7 +773,13 @@ mod tests {
     fn the_app_menu_reaches_every_panel_with_a_key() {
         let items = right_sidebar_items();
         let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
-        for panel in ["Search everywhere", "Todo list", "Agent inbox", "Task manager", "Vault"] {
+        for panel in [
+            "Search everywhere",
+            "Todo list",
+            "Agent inbox",
+            "Task manager",
+            "Vault",
+        ] {
             assert!(labels.contains(&panel), "{panel} is missing: {labels:?}");
         }
     }
@@ -724,7 +796,11 @@ mod tests {
         assert_eq!(step(&items, 3, 1), 5, "a dim line is skipped");
         assert_eq!(step(&items, 5, 1), 5, "the end stays");
         assert_eq!(step(&items, 3, -1), 1);
-        assert_eq!(step(&items, 1, -1), 1, "the dim line above is skipped, so it stays");
+        assert_eq!(
+            step(&items, 1, -1),
+            1,
+            "the dim line above is skipped, so it stays"
+        );
         assert_eq!(step(&items, items.len(), -1), 5, "End");
     }
 

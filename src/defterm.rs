@@ -53,8 +53,10 @@ const STARTUP: &str = r"Console\%%Startup";
 const KEPT: &str = r"Software\AIConsole\DefaultTerminal";
 
 /// What `on` keeps, and the registry value each is put back to.
-const VALUES: [(&str, &str); 2] =
-    [("Console", "DelegationConsole"), ("Terminal", "DelegationTerminal")];
+const VALUES: [(&str, &str); 2] = [
+    ("Console", "DelegationConsole"),
+    ("Terminal", "DelegationTerminal"),
+];
 
 fn class_path() -> String {
     format!(r"Software\Classes\CLSID\{TERMINAL_CLSID}")
@@ -73,7 +75,9 @@ pub enum State {
 /// Read who is the default terminal, under `base` (the real one is HKEY_CURRENT_USER; the
 /// tests pass a scratch key).
 pub fn state(base: &Key) -> State {
-    let value = base.open(STARTUP).and_then(|key| key.get_string("DelegationTerminal"));
+    let value = base
+        .open(STARTUP)
+        .and_then(|key| key.get_string("DelegationTerminal"));
     match value {
         Ok(value) if value.eq_ignore_ascii_case(TERMINAL_CLSID) => State::Ours,
         Ok(value) if !value.is_empty() && value != UNDECIDED => State::Other(value),
@@ -100,10 +104,16 @@ pub fn turn_on(base: &Key, exe: &str) -> Result<(), String> {
     let class = base.create(class_path()).map_err(failed)?;
     class.set_string("", "AIConsole").map_err(failed)?;
     let server = class.create("LocalServer32").map_err(failed)?;
-    server.set_string("", format!("\"{exe}\" -Embedding")).map_err(failed)?;
+    server
+        .set_string("", format!("\"{exe}\" -Embedding"))
+        .map_err(failed)?;
 
-    startup.set_string("DelegationConsole", CONSOLE_CLSID).map_err(failed)?;
-    startup.set_string("DelegationTerminal", TERMINAL_CLSID).map_err(failed)?;
+    startup
+        .set_string("DelegationConsole", CONSOLE_CLSID)
+        .map_err(failed)?;
+    startup
+        .set_string("DelegationTerminal", TERMINAL_CLSID)
+        .map_err(failed)?;
     Ok(())
 }
 
@@ -114,8 +124,14 @@ pub fn turn_off(base: &Key) -> Result<(), String> {
         let startup = base.create(STARTUP).map_err(|err| err.to_string())?;
         let kept = base.open(KEPT);
         for (name, value) in VALUES {
-            match kept.as_ref().ok().and_then(|kept| kept.get_string(name).ok()) {
-                Some(old) => startup.set_string(value, old).map_err(|err| err.to_string())?,
+            match kept
+                .as_ref()
+                .ok()
+                .and_then(|kept| kept.get_string(name).ok())
+            {
+                Some(old) => startup
+                    .set_string(value, old)
+                    .map_err(|err| err.to_string())?,
                 None => {
                     let _ = startup.remove_value(value);
                 }
@@ -131,14 +147,20 @@ pub fn turn_off(base: &Key) -> Result<(), String> {
 fn windows_can_delegate() -> bool {
     let key = windows_registry::LOCAL_MACHINE.open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
     let build = key.and_then(|key| key.get_string("CurrentBuildNumber"));
-    build.ok().and_then(|build| build.trim().parse::<u32>().ok()).is_some_and(|b| b >= FIRST_BUILD)
+    build
+        .ok()
+        .and_then(|build| build.trim().parse::<u32>().ok())
+        .is_some_and(|b| b >= FIRST_BUILD)
 }
 
 /// Windows Terminal puts wt.exe in the user's WindowsApps folder; its console server is
 /// what DelegationConsole names.
 fn windows_terminal_installed() -> bool {
-    std::env::var_os("LOCALAPPDATA")
-        .is_some_and(|folder| Path::new(&folder).join(r"Microsoft\WindowsApps\wt.exe").exists())
+    std::env::var_os("LOCALAPPDATA").is_some_and(|folder| {
+        Path::new(&folder)
+            .join(r"Microsoft\WindowsApps\wt.exe")
+            .exists()
+    })
 }
 
 /// Who the default terminal is, in words, or with --json as {"state": ours|windows|other}.
@@ -177,15 +199,20 @@ pub fn command(rig: bool, exe: &str, word: Option<&str>, json: bool) -> Result<S
                     .into());
             }
             turn_on(base, exe)?;
-            Ok("AIConsole is now the default terminal. Start AIConsole once; a console program \
+            Ok(
+                "AIConsole is now the default terminal. Start AIConsole once; a console program \
                 opened from Explorer or Win+R then opens as a pane. `aiconsole default-terminal \
-                off` puts back what was there.".into())
+                off` puts back what was there."
+                    .into(),
+            )
         }
         Some("off") => {
             turn_off(base)?;
             Ok("the default terminal is back to what it was before".into())
         }
-        Some(other) => Err(format!("default-terminal takes on, off or status, not {other}")),
+        Some(other) => Err(format!(
+            "default-terminal takes on, off or status, not {other}"
+        )),
     }
 }
 
@@ -227,14 +254,23 @@ struct HandedMaster {
 impl MasterPty for HandedMaster {
     fn resize(&self, size: PtySize) -> Result<(), anyhow::Error> {
         let packet = resize_packet(size.cols, size.rows);
-        let mut signal = self.signal.lock().map_err(|_| anyhow::anyhow!("signal poisoned"))?;
+        let mut signal = self
+            .signal
+            .lock()
+            .map_err(|_| anyhow::anyhow!("signal poisoned"))?;
         signal.write_all(&packet)?;
-        *self.size.lock().map_err(|_| anyhow::anyhow!("size poisoned"))? = size;
+        *self
+            .size
+            .lock()
+            .map_err(|_| anyhow::anyhow!("size poisoned"))? = size;
         Ok(())
     }
 
     fn get_size(&self) -> Result<PtySize, anyhow::Error> {
-        Ok(*self.size.lock().map_err(|_| anyhow::anyhow!("size poisoned"))?)
+        Ok(*self
+            .size
+            .lock()
+            .map_err(|_| anyhow::anyhow!("size poisoned"))?)
     }
 
     // The reader and writer are made once, when the console arrives.
@@ -337,7 +373,11 @@ fn adopt(
     let client = Arc::new(own(lent.client)?);
 
     // The pane starts at the size of a new chat; the first fit to its box changes it.
-    let size = PtySize { rows: ROWS, cols: COLS, ..Default::default() };
+    let size = PtySize {
+        rows: ROWS,
+        cols: COLS,
+        ..Default::default()
+    };
     let master = HandedMaster {
         signal: Mutex::new(File::from(signal)),
         size: Mutex::new(size),
@@ -363,13 +403,21 @@ fn adopt(
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         while let Ok(n @ 1..) = reader.read(&mut buf) {
-            if doorbell.send_blocking(Ring::Output(buf[..n].to_vec())).is_err() {
+            if doorbell
+                .send_blocking(Ring::Output(buf[..n].to_vec()))
+                .is_err()
+            {
                 break;
             }
         }
     });
 
-    Ok(Handed { hidden, output, title, unseen })
+    Ok(Handed {
+        hidden,
+        output,
+        title,
+        unseen,
+    })
 }
 
 /// A console arrived: open its pane in the first window and bring the app forward.
@@ -395,7 +443,12 @@ pub fn receive(handed: Handed, cx: &mut gpui::App) {
 impl AiConsole {
     /// The pane of a handed console, tiled in the workspace on screen like a new terminal.
     fn take_console(&mut self, handed: Handed, cx: &mut Context<Self>) {
-        let Handed { mut hidden, output, title, .. } = handed;
+        let Handed {
+            mut hidden,
+            output,
+            title,
+            ..
+        } = handed;
         if self.workspaces[self.active].panes().len() >= MAX_CHATS {
             let _ = hidden.killer.kill();
             self.problem = Some("This workspace is full: a console program could not open.".into());
@@ -407,7 +460,11 @@ impl AiConsole {
         let (w, h) = self.area;
         self.workspaces[self.active].tile(id, w, h);
 
-        let name = if title.is_empty() { "Console".to_string() } else { title };
+        let name = if title.is_empty() {
+            "Console".to_string()
+        } else {
+            title
+        };
         let name = distinct_name(&name, self.chats.iter().map(|chat| &chat.name));
         let mut chat = LiveChat::new(id, name, "console", None, hidden);
         chat.info.folder = home_folder();
@@ -423,8 +480,8 @@ impl AiConsole {
 
 use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_INVALIDARG, HANDLE, S_OK};
 use windows::Win32::System::Com::{
-    CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject, IClassFactory,
-    IClassFactory_Impl, REGCLS_MULTIPLEUSE,
+    CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject,
+    IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE,
 };
 use windows::core::{
     BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, Ref, implement, interface,
@@ -501,14 +558,22 @@ impl ITerminalHandoff3_Impl for Handoff_Impl {
             // SAFETY: the console host passes a valid startup info for the length of the call.
             let (title, unseen) = match unsafe { startup_info.as_ref() } {
                 // STARTF_USESHOWWINDOW (1) with SW_HIDE (0): started without a window.
-                Some(info) => {
-                    (unsafe { read_bstr(info.title) }, info.flags & 1 != 0 && info.show_window == 0)
-                }
+                Some(info) => (
+                    unsafe { read_bstr(info.title) },
+                    info.flags & 1 != 0 && info.show_window == 0,
+                ),
                 None => (String::new(), false),
             };
-            let lent = Lent { signal, reference, server, client };
+            let lent = Lent {
+                signal,
+                reference,
+                server,
+                client,
+            };
             let handed = adopt(our_input, our_output, &lent, title, unseen)?;
-            self.0.try_send(handed).map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
+            self.0
+                .try_send(handed)
+                .map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
             Ok((console_input, console_output))
         })();
 
@@ -564,10 +629,12 @@ pub fn listen(rig: bool, separate: bool, handed: Sender<Handed>) -> bool {
         let clsid = GUID::from_u128(0x6A1C0D3E_84B2_4F57_9E21_5B7D0C93A4F8);
         // SAFETY: plain COM calls on this thread; the factory lives until the process ends.
         let registered = unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok().and_then(|()| {
-                let factory: IClassFactory = Factory(handed).into();
-                CoRegisterClassObject(&clsid, &factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE)
-            })
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+                .ok()
+                .and_then(|()| {
+                    let factory: IClassFactory = Factory(handed).into();
+                    CoRegisterClassObject(&clsid, &factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE)
+                })
         };
         if registered.is_ok() {
             // The registration lasts as long as this thread's apartment does.
@@ -616,9 +683,17 @@ mod tests {
 
         turn_on(base, r"C:\x\aiconsole.exe").unwrap();
         assert_eq!(state(base), State::Ours);
-        assert_eq!(startup.get_string("DelegationConsole").unwrap(), CONSOLE_CLSID);
-        let server = base.open(format!(r"{}\LocalServer32", class_path())).unwrap();
-        assert_eq!(server.get_string("").unwrap(), r#""C:\x\aiconsole.exe" -Embedding"#);
+        assert_eq!(
+            startup.get_string("DelegationConsole").unwrap(),
+            CONSOLE_CLSID
+        );
+        let server = base
+            .open(format!(r"{}\LocalServer32", class_path()))
+            .unwrap();
+        assert_eq!(
+            server.get_string("").unwrap(),
+            r#""C:\x\aiconsole.exe" -Embedding"#
+        );
 
         // Turning it on twice must not keep our own values as "what was there".
         turn_on(base, r"C:\x\aiconsole.exe").unwrap();
@@ -677,12 +752,18 @@ mod tests {
     fn the_status_is_json_when_asked() {
         let other = State::Other("{X}".into());
         let said: serde_json::Value = serde_json::from_str(&status_text(&other, true)).unwrap();
-        assert_eq!(said, serde_json::json!({ "state": "other", "class": "{X}" }));
+        assert_eq!(
+            said,
+            serde_json::json!({ "state": "other", "class": "{X}" })
+        );
 
         let ours = status_text(&State::Ours, true);
         let said: serde_json::Value = serde_json::from_str(&ours).unwrap();
         assert_eq!(said["state"], "ours");
-        assert_eq!(status_text(&State::Ours, false), "AIConsole is the default terminal");
+        assert_eq!(
+            status_text(&State::Ours, false),
+            "AIConsole is the default terminal"
+        );
     }
 
     #[test]
@@ -706,7 +787,10 @@ mod tests {
 
     /// A console program that ends at once with code 3, and its process handle.
     fn short_program() -> (std::process::Child, HANDLE) {
-        let child = std::process::Command::new("cmd").args(["/c", "exit", "3"]).spawn().unwrap();
+        let child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "3"])
+            .spawn()
+            .unwrap();
         let handle = HANDLE(child.as_raw_handle());
         (child, handle)
     }
@@ -731,7 +815,11 @@ mod tests {
         assert_eq!(call, S_OK);
 
         let handed = arrived.try_recv().expect("a console arrived");
-        let Handed { mut hidden, output: doorbell, .. } = handed;
+        let Handed {
+            mut hidden,
+            output: doorbell,
+            ..
+        } = handed;
 
         // What the person types reaches the console's input.
         hidden.writer.write_all(b"dir\r").unwrap();
@@ -754,11 +842,22 @@ mod tests {
         assert_eq!(heard, b"hello");
 
         // A resize goes down the signal pipe, as the pane's box would ask.
-        hidden.pty.resize(PtySize { rows: 30, cols: 100, ..Default::default() }).unwrap();
+        hidden
+            .pty
+            .resize(PtySize {
+                rows: 30,
+                cols: 100,
+                ..Default::default()
+            })
+            .unwrap();
         let mut signalled = File::from(signal_read);
         let mut packets = [0u8; 12];
         std::io::Read::read_exact(&mut signalled, &mut packets).unwrap();
-        assert_eq!(packets[..6], resize_packet(COLS, ROWS), "the first resize matches the pane");
+        assert_eq!(
+            packets[..6],
+            resize_packet(COLS, ROWS),
+            "the first resize matches the pane"
+        );
         assert_eq!(packets[6..], resize_packet(100, 30));
 
         // The program ending rings it with its exit code.

@@ -44,7 +44,11 @@ impl Remote {
     /// Read `user@host [-p PORT] [-i KEYFILE]`. The host may not start with a dash (ssh would
     /// take it for an option) or hold spaces or control characters.
     pub fn parse(words: &[String]) -> Result<Self, String> {
-        let mut remote = Self { target: String::new(), port: None, identity: None };
+        let mut remote = Self {
+            target: String::new(),
+            port: None,
+            identity: None,
+        };
         let mut words = words.iter();
 
         while let Some(word) = words.next() {
@@ -144,7 +148,12 @@ impl Remote {
     /// The arguments of one scp that copies `name` (a file in the folder scp starts in) into
     /// `dir` on the host, or the remote home folder when `dir` is None.
     pub fn scp_args(&self, name: &str, dir: Option<&str>) -> Vec<String> {
-        let mut args = vec!["-q".into(), "-r".into(), "-o".into(), "BatchMode=yes".into()];
+        let mut args = vec![
+            "-q".into(),
+            "-r".into(),
+            "-o".into(),
+            "BatchMode=yes".into(),
+        ];
         if let Some(port) = self.port {
             args.extend(["-P".into(), port.to_string()]);
         }
@@ -153,8 +162,14 @@ impl Remote {
         }
 
         // A name that starts with a dash would pass for an option.
-        let name = if name.starts_with('-') { format!("./{name}") } else { name.to_string() };
-        let dir = dir.map(|dir| format!("{}/", dir.trim_end_matches('/'))).unwrap_or_default();
+        let name = if name.starts_with('-') {
+            format!("./{name}")
+        } else {
+            name.to_string()
+        };
+        let dir = dir
+            .map(|dir| format!("{}/", dir.trim_end_matches('/')))
+            .unwrap_or_default();
         args.push(name);
         args.push(format!("{}:{dir}", self.target));
         args
@@ -213,7 +228,10 @@ fn copy_files(remote: &Remote, dir: Option<&str>, paths: &[PathBuf]) -> Result<S
     let scp = find_program("scp")?;
     for path in paths {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let name = path.file_name().and_then(|name| name.to_str()).ok_or("odd file name")?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("odd file name")?;
 
         let done = std::process::Command::new(&scp)
             .args(remote.scp_args(name, dir))
@@ -277,7 +295,12 @@ impl Relay {
     pub fn new(chat: u64, window: u32, local_port: u16, token: &str, salt: u32) -> Self {
         let spread = (chat * 7 + u64::from(window) * 131 + u64::from(salt)) % 1000;
         let remote_port = RELAY_BASE + u16::try_from(spread).unwrap_or(0);
-        Self { chat, local_port, remote_port, token: token.to_string() }
+        Self {
+            chat,
+            local_port,
+            remote_port,
+            token: token.to_string(),
+        }
     }
 
     /// The `-R` setting: the host's port on its own loopback leads to the app's.
@@ -304,7 +327,10 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 pub fn base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
         for i in 0..4 {
             if i <= chunk.len() {
                 out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
@@ -408,9 +434,10 @@ pub fn host_hooks() -> String {
 /// the hook settings into ~/.aiconsole. Each file is written beside its place and moved in,
 /// so two panes connecting together never leave half a file.
 pub fn install_script() -> String {
-    let claude = WRAPPER
-        .replace("{tool}", "claude")
-        .replace("{args}", "--settings \"$HOME/.aiconsole/claude-hooks.json\"");
+    let claude = WRAPPER.replace("{tool}", "claude").replace(
+        "{args}",
+        "--settings \"$HOME/.aiconsole/claude-hooks.json\"",
+    );
     let codex = WRAPPER.replace("{tool}", "codex").replace(
         "{args}",
         "-c \"notify=['$HOME/.aiconsole/bin/aiconsole','hook']\"",
@@ -425,7 +452,9 @@ pub fn install_script() -> String {
 
     let mut script = String::from("d=$HOME/.aiconsole; mkdir -p \"$d/bin\" || exit 0\n");
     for (name, text, runs) in files {
-        script.push_str(&format!("cat > \"$d/{name}.$$\" <<'AICONSOLE_EOF'\n{text}\nAICONSOLE_EOF\n"));
+        script.push_str(&format!(
+            "cat > \"$d/{name}.$$\" <<'AICONSOLE_EOF'\n{text}\nAICONSOLE_EOF\n"
+        ));
         if runs {
             script.push_str(&format!("chmod +x \"$d/{name}.$$\"\n"));
         }
@@ -457,9 +486,14 @@ pub fn relayed_notice(
     }
     let text = |name: &str| params.get(name).and_then(Value::as_str).unwrap_or_default();
     let (title, subtitle, body) = (text("title"), text("subtitle"), text("body"));
-    let body = if subtitle.is_empty() { body.to_string() } else { format!("{subtitle}: {body}") };
+    let body = if subtitle.is_empty() {
+        body.to_string()
+    } else {
+        format!("{subtitle}: {body}")
+    };
 
-    let news = json!({ "hook_event_name": NOTICE, "title": short_text(title), "body": short_text(&body) });
+    let news =
+        json!({ "hook_event_name": NOTICE, "title": short_text(title), "body": short_text(&body) });
     Some((chat, news.to_string()))
 }
 
@@ -477,7 +511,12 @@ pub fn notice_in(json: &str) -> Option<(String, String)> {
     if news.get("hook_event_name")?.as_str()? != NOTICE {
         return None;
     }
-    let text = |name: &str| news.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+    let text = |name: &str| {
+        news.get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
     Some((text("title"), text("body")))
 }
 
@@ -503,17 +542,28 @@ static COOLED: Mutex<Option<Cooldown>> = Mutex::new(None);
 
 /// `Cooldown::repeated` for the one every window shares.
 pub fn repeated(host: &str, title: &str, body: &str) -> bool {
-    let mut cooled = COOLED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    cooled.get_or_insert_with(Cooldown::default).repeated(host, &format!("{title}\n{body}"), Instant::now())
+    let mut cooled = COOLED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cooled.get_or_insert_with(Cooldown::default).repeated(
+        host,
+        &format!("{title}\n{body}"),
+        Instant::now(),
+    )
 }
 
 impl AiConsole {
     /// The program and arguments for pane `chat` on `remote`, with the tunnel for its
     /// notifications when the app is listening.
     pub fn ssh_command(&self, remote: &Remote, chat: u64) -> Vec<String> {
-        let salt = self.chats.iter().find(|live| live.id == chat).map_or(0, |live| live.ssh.tries);
-        let relay =
-            self.port.map(|port| Relay::new(chat, self.number, port, &self.relay_token, salt));
+        let salt = self
+            .chats
+            .iter()
+            .find(|live| live.id == chat)
+            .map_or(0, |live| live.ssh.tries);
+        let relay = self
+            .port
+            .map(|port| Relay::new(chat, self.number, port, &self.relay_token, salt));
         if relay.is_some()
             && let Ok(mut known) = self.relay_chats.lock()
         {
@@ -584,7 +634,11 @@ impl AiConsole {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |console, cx| {
                 // Enter may have reconnected already.
-                if console.chats.iter().any(|chat| chat.id == id && chat.ssh.waiting) {
+                if console
+                    .chats
+                    .iter()
+                    .any(|chat| chat.id == id && chat.ssh.waiting)
+                {
                     console.reconnect(id, cx);
                 }
             });
@@ -676,7 +730,12 @@ impl AiConsole {
     pub fn ssh_call(&mut self, params: &Value, cx: &mut Context<Self>) -> Result<Value, String> {
         let words: Vec<String> = params["args"]
             .as_array()
-            .map(|words| words.iter().filter_map(|w| w.as_str().map(String::from)).collect())
+            .map(|words| {
+                words
+                    .iter()
+                    .filter_map(|w| w.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
         let name = params.get("name").and_then(Value::as_str).map(String::from);
 
@@ -689,7 +748,11 @@ impl AiConsole {
 pub(crate) fn resize_like(hidden: &Hidden, chat: &super::LiveChat) {
     let cols = chat.terminal.cols().unwrap_or(super::COLS);
     let rows = chat.terminal.rows().unwrap_or(super::ROWS);
-    let _ = hidden.pty.resize(PtySize { rows, cols, ..Default::default() });
+    let _ = hidden.pty.resize(PtySize {
+        rows,
+        cols,
+        ..Default::default()
+    });
 }
 
 /// Whether a program that ended with this exit code was a connection that dropped.
@@ -726,7 +789,14 @@ mod tests {
 
     #[test]
     fn bad_hosts_are_refused() {
-        for bad in ["", "-oProxyCommand=x", "a b;c", "host -p x", "host -p", "a@b extra"] {
+        for bad in [
+            "",
+            "-oProxyCommand=x",
+            "a b;c",
+            "host -p x",
+            "host -p",
+            "a@b extra",
+        ] {
             assert!(Remote::parse(&words(bad)).is_err(), "{bad}");
         }
         assert!(Remote::parse(&["x\ny".into()]).is_err());
@@ -739,7 +809,10 @@ mod tests {
         let args = remote.tunnel_args(5555);
         assert_eq!(&args[..3], ["-N", "-D", "127.0.0.1:5555"]);
         assert!(args.windows(2).any(|pair| pair == ["-o", "BatchMode=yes"]));
-        assert!(args.windows(2).any(|pair| pair == ["-o", "ExitOnForwardFailure=yes"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-o", "ExitOnForwardFailure=yes"])
+        );
         assert!(args.windows(2).any(|pair| pair == ["-p", "2222"]));
         assert_eq!(args.last().map(String::as_str), Some("me@box"));
     }
@@ -771,7 +844,10 @@ mod tests {
 
     #[test]
     fn the_remote_folder_comes_from_osc_7() {
-        assert_eq!(remote_dir("file://box/home/me/My%20Dir"), Some("/home/me/My Dir".into()));
+        assert_eq!(
+            remote_dir("file://box/home/me/My%20Dir"),
+            Some("/home/me/My Dir".into())
+        );
         assert_eq!(remote_dir("file://box/a%0Ab"), None);
         assert_eq!(remote_dir("https://box/home"), None);
     }
@@ -830,15 +906,23 @@ mod tests {
             .into_iter()
             .map(|notice| format!("{}|{}", notice.title, notice.body))
             .collect();
-        assert_eq!(titles, ["Build|All green", "Tests passed|", "|Done"], "{text:?}");
+        assert_eq!(
+            titles,
+            ["Build|All green", "Tests passed|", "|Done"],
+            "{text:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn base64_matches_the_standard_examples() {
-        for (plain, coded) in
-            [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg==")]
-        {
+        for (plain, coded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+        ] {
             assert_eq!(base64(plain.as_bytes()), coded, "{plain}");
         }
         assert_eq!(base64(&[0xfb, 0xff, 0xfe]), "+//+");
@@ -854,7 +938,10 @@ mod tests {
     fn a_kitty_notice_may_be_base64() {
         let mut scan = super::super::OscScan::new();
         let heard = scan.scan(b"\x1b]99;e=1;QnVpbGQ=\x1b\\\x1b]99;e=1:p=body;ZG9uZQ==\x1b\\");
-        let words: Vec<String> = heard.into_iter().map(|n| format!("{}|{}", n.title, n.body)).collect();
+        let words: Vec<String> = heard
+            .into_iter()
+            .map(|n| format!("{}|{}", n.title, n.body))
+            .collect();
         assert_eq!(words, ["Build|", "|done"]);
     }
 
@@ -866,7 +953,10 @@ mod tests {
 
         // The tunnel, a terminal for the remote command, the host, then the command.
         let at = ssh.iter().position(|word| word == "-R").unwrap();
-        assert_eq!(ssh[at + 1], format!("{}:127.0.0.1:51234", relay.remote_port));
+        assert_eq!(
+            ssh[at + 1],
+            format!("{}:127.0.0.1:51234", relay.remote_port)
+        );
         assert!(ssh.contains(&"-t".to_string()));
         assert_eq!(ssh[ssh.len() - 2], "me@lab");
 
@@ -900,7 +990,9 @@ mod tests {
     fn the_host_hooks_name_every_event() {
         let hooks: Value = serde_json::from_str(&host_hooks()).unwrap();
         for event in crate::CLAUDE_EVENTS {
-            let command = hooks["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
+            let command = hooks["hooks"][event][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
             assert!(command.contains("aiconsole\" hook"), "{event}: {command}");
         }
     }
@@ -919,12 +1011,18 @@ mod tests {
         // The app's own token, a guess, another method and an empty relay token are all out.
         let any = |_| true;
         assert_eq!(relayed_notice(&line("main", "notify"), "relay", &any), None);
-        assert_eq!(relayed_notice(&line("relay", "pane.send"), "relay", &any), None);
+        assert_eq!(
+            relayed_notice(&line("relay", "pane.send"), "relay", &any),
+            None
+        );
         assert_eq!(relayed_notice(&line("", "notify"), "", &any), None);
         assert_eq!(relayed_notice("{broken", "relay", &any), None);
 
         // A chat that is not on a host is out, whatever the token.
-        assert_eq!(relayed_notice(&line("relay", "notify"), "relay", &|_| false), None);
+        assert_eq!(
+            relayed_notice(&line("relay", "notify"), "relay", &|_| false),
+            None
+        );
 
         // Ordinary hook news is not a notice.
         assert_eq!(notice_in(r#"{"hook_event_name":"Stop"}"#), None);
@@ -945,7 +1043,10 @@ mod tests {
     /// bash from Git for Windows, which the helper needs (WSL's bash would be a different
     /// computer). None when it is not installed.
     fn git_bash() -> Option<PathBuf> {
-        let files = ["C:/Program Files/Git/bin/bash.exe", "C:/Program Files (x86)/Git/bin/bash.exe"];
+        let files = [
+            "C:/Program Files/Git/bin/bash.exe",
+            "C:/Program Files (x86)/Git/bin/bash.exe",
+        ];
         files.iter().map(PathBuf::from).find(|file| file.is_file())
     }
 
@@ -1002,7 +1103,11 @@ mod tests {
 
         let remote = Remote::parse(&words("me@lab")).unwrap();
         let ssh = remote.ssh_words_with(Some(&relay));
-        let path = format!("{}:{}", fwd(&bin), std::env::var("PATH").unwrap_or_default());
+        let path = format!(
+            "{}:{}",
+            fwd(&bin),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let done = Command::new(&bash)
             .arg(fwd(&root.join("fake-ssh.sh")))
             .args(&ssh[1..])
@@ -1012,7 +1117,11 @@ mod tests {
             .env("PATH", path)
             .output()
             .unwrap();
-        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        assert!(
+            done.status.success(),
+            "{}",
+            String::from_utf8_lossy(&done.stderr)
+        );
 
         // The notice arrives with its quotes and backslash intact, and the hook with its chat.
         let heard = news_arrives(&news, 2);
@@ -1020,17 +1129,32 @@ mod tests {
         assert!(heard.iter().all(|(chat, _)| *chat == 7));
         let notice = heard.iter().find_map(|(_, json)| notice_in(json));
         assert_eq!(notice, Some(("Build".into(), "All \"green\" \\ ok".into())));
-        assert!(heard.iter().any(|(_, json)| json.contains("last_assistant_message")), "{heard:?}");
+        assert!(
+            heard
+                .iter()
+                .any(|(_, json)| json.contains("last_assistant_message")),
+            "{heard:?}"
+        );
 
         // claude and codex ran with the hook settings the helper wrote.
         // (bash writes HOME its own way, as /tmp/... for the scratch folder, so only the
         // part under it is compared.)
         let claude = std::fs::read_to_string(out.join("claude.txt")).unwrap();
         assert!(claude.starts_with("--settings "), "{claude}");
-        assert!(claude.trim().ends_with("/home/.aiconsole/claude-hooks.json hello"), "{claude}");
+        assert!(
+            claude
+                .trim()
+                .ends_with("/home/.aiconsole/claude-hooks.json hello"),
+            "{claude}"
+        );
         let codex = std::fs::read_to_string(out.join("codex.txt")).unwrap();
         assert!(codex.starts_with("-c notify=['"), "{codex}");
-        assert!(codex.trim().ends_with("/home/.aiconsole/bin/aiconsole','hook'] hello"), "{codex}");
+        assert!(
+            codex
+                .trim()
+                .ends_with("/home/.aiconsole/bin/aiconsole','hook'] hello"),
+            "{codex}"
+        );
         let settings = std::fs::read_to_string(home.join(".aiconsole/claude-hooks.json")).unwrap();
         assert!(Value::from_str(&settings).is_ok());
 
@@ -1066,7 +1190,10 @@ mod tests {
             let mut tell = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             let _ = write!(tell, "{first}{{\"hook_event_name\":\"Stop\"}}");
         }
-        let heard: Vec<u64> = news_arrives(&news, 3).iter().map(|(chat, _)| *chat).collect();
+        let heard: Vec<u64> = news_arrives(&news, 3)
+            .iter()
+            .map(|(chat, _)| *chat)
+            .collect();
         assert_eq!(heard.len(), 2, "{heard:?}");
         assert!(heard.contains(&7) && heard.contains(&8));
     }

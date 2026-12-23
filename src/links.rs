@@ -20,7 +20,9 @@ pub fn urls_in(text: &str) -> Vec<Range<usize>> {
     while let Some(at) = text[from..].find("http") {
         let start = from + at;
         let rest = &text[start..];
-        let scheme = ["https://", "http://"].iter().find(|scheme| rest.starts_with(**scheme));
+        let scheme = ["https://", "http://"]
+            .iter()
+            .find(|scheme| rest.starts_with(**scheme));
         let Some(scheme) = scheme else {
             from = start + 4;
             continue;
@@ -60,7 +62,9 @@ pub fn urls_in(text: &str) -> Vec<Range<usize>> {
 
 /// The link under a byte of the text, if there is one.
 pub fn url_at(text: &str, byte: usize) -> Option<Range<usize>> {
-    urls_in(text).into_iter().find(|range| range.contains(&byte))
+    urls_in(text)
+        .into_iter()
+        .find(|range| range.contains(&byte))
 }
 
 /// Whether a link may open. Only http and https do: a program's escape codes must not start
@@ -83,7 +87,11 @@ pub fn note_link(url: &str) {
     eprintln!("open_link: {url}");
     let log = crate::settings_folder().join("open-link.log");
     let _ = std::fs::create_dir_all(crate::settings_folder());
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+    {
         let _ = std::io::Write::write_all(&mut file, format!("{url}\n").as_bytes());
     }
 }
@@ -124,7 +132,10 @@ impl LiveChat {
     pub fn url_at(&self, spot: Spot<Pixels>, cell_w: f32) -> Option<String> {
         let (col, row) = self.cell_inside(spot, cell_w)?;
 
-        let at = PointCoordinate { x: col as u16, y: row as u32 };
+        let at = PointCoordinate {
+            x: col as u16,
+            y: row as u32,
+        };
         if let Ok(cell) = self.terminal.grid_ref(Point::Viewport(at)) {
             let mut uri = [0u8; 2048];
             if let Ok(len @ 1..) = cell.hyperlink_uri(&mut uri) {
@@ -142,21 +153,39 @@ mod tests {
     use super::*;
 
     fn found(text: &str) -> Vec<&str> {
-        urls_in(text).into_iter().map(|range| &text[range]).collect()
+        urls_in(text)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect()
     }
 
     #[test]
     fn finds_links_in_a_line() {
-        assert_eq!(found("see https://example.com/a?b=1 now"), ["https://example.com/a?b=1"]);
-        assert_eq!(found("http://a.b and https://c.d/e"), ["http://a.b", "https://c.d/e"]);
-        assert_eq!(found("no links here, just http and https:// alone"), Vec::<&str>::new());
+        assert_eq!(
+            found("see https://example.com/a?b=1 now"),
+            ["https://example.com/a?b=1"]
+        );
+        assert_eq!(
+            found("http://a.b and https://c.d/e"),
+            ["http://a.b", "https://c.d/e"]
+        );
+        assert_eq!(
+            found("no links here, just http and https:// alone"),
+            Vec::<&str>::new()
+        );
     }
 
     #[test]
     fn sentence_punctuation_is_not_part_of_the_link() {
-        assert_eq!(found("go to https://example.com/x."), ["https://example.com/x"]);
+        assert_eq!(
+            found("go to https://example.com/x."),
+            ["https://example.com/x"]
+        );
         assert_eq!(found("(https://example.com/x)"), ["https://example.com/x"]);
-        assert_eq!(found("<https://example.com/x>, ok"), ["https://example.com/x"]);
+        assert_eq!(
+            found("<https://example.com/x>, ok"),
+            ["https://example.com/x"]
+        );
         let wiki = "https://en.wikipedia.org/wiki/A_(b)";
         assert_eq!(found(wiki), [wiki]);
     }
@@ -165,7 +194,10 @@ mod tests {
     fn a_byte_finds_its_own_link() {
         let text = "ab https://x.y/z cd";
         assert_eq!(url_at(text, 0), None);
-        assert_eq!(url_at(text, 3).map(|range| &text[range]), Some("https://x.y/z"));
+        assert_eq!(
+            url_at(text, 3).map(|range| &text[range]),
+            Some("https://x.y/z")
+        );
         assert_eq!(url_at(text, 17), None);
     }
 

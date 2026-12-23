@@ -60,17 +60,59 @@ const fn row(
     resume: &'static [&'static str],
     hooks: Hooks,
 ) -> Extra {
-    Extra { slug, name, program, resume, hooks }
+    Extra {
+        slug,
+        name,
+        program,
+        resume,
+        hooks,
+    }
 }
 
 /// The agents here, with cmux's resume commands (its session restore page).
 pub const EXTRA: &[Extra] = &[
-    row("gemini", "Gemini", "gemini", &["--resume", "{id}"], Hooks::None),
-    row("copilot", "Copilot", "copilot", &["--resume", "{id}"], Hooks::None),
-    row("cursor", "Cursor", "cursor-agent", &["--resume", "{id}"], Hooks::None),
-    row("opencode", "OpenCode", "opencode", &["--session", "{id}"], Hooks::None),
-    row("factory", "Factory", "droid", &["--resume", "{id}"], Hooks::ClaudeJson(".factory")),
-    row("qoder", "Qoder", "qodercli", &["--resume", "{id}"], Hooks::ClaudeJson(".qoder")),
+    row(
+        "gemini",
+        "Gemini",
+        "gemini",
+        &["--resume", "{id}"],
+        Hooks::None,
+    ),
+    row(
+        "copilot",
+        "Copilot",
+        "copilot",
+        &["--resume", "{id}"],
+        Hooks::None,
+    ),
+    row(
+        "cursor",
+        "Cursor",
+        "cursor-agent",
+        &["--resume", "{id}"],
+        Hooks::None,
+    ),
+    row(
+        "opencode",
+        "OpenCode",
+        "opencode",
+        &["--session", "{id}"],
+        Hooks::None,
+    ),
+    row(
+        "factory",
+        "Factory",
+        "droid",
+        &["--resume", "{id}"],
+        Hooks::ClaudeJson(".factory"),
+    ),
+    row(
+        "qoder",
+        "Qoder",
+        "qodercli",
+        &["--resume", "{id}"],
+        Hooks::ClaudeJson(".qoder"),
+    ),
     row(
         "codebuddy",
         "CodeBuddy",
@@ -78,9 +120,27 @@ pub const EXTRA: &[Extra] = &[
         &["--resume", "{id}"],
         Hooks::ClaudeJson(".codebuddy"),
     ),
-    row("kiro", "Kiro", "kiro-cli", &["chat", "--resume"], Hooks::Kiro),
-    row("pi", "Pi", "pi", &["--session", "{id}"], Hooks::Extension(".pi/agent/extensions")),
-    row("omp", "OMP", "omp", &["--session", "{id}"], Hooks::Extension(".omp/agent/extensions")),
+    row(
+        "kiro",
+        "Kiro",
+        "kiro-cli",
+        &["chat", "--resume"],
+        Hooks::Kiro,
+    ),
+    row(
+        "pi",
+        "Pi",
+        "pi",
+        &["--session", "{id}"],
+        Hooks::Extension(".pi/agent/extensions"),
+    ),
+    row(
+        "omp",
+        "OMP",
+        "omp",
+        &["--session", "{id}"],
+        Hooks::Extension(".omp/agent/extensions"),
+    ),
     row(
         "hermes",
         "Hermes",
@@ -96,9 +156,27 @@ pub const EXTRA: &[Extra] = &[
         Hooks::Yaml(".rovodev/config.yml", "eventHooks"),
     ),
     row("grok", "Grok", "grok", &["-r", "{id}"], Hooks::None),
-    row("amp", "Amp", "amp", &["threads", "continue", "{id}"], Hooks::None),
-    row("antigravity", "Antigravity", "agy", &["--conversation", "{id}"], Hooks::None),
-    row("campfire", "Campfire", "campfire", &["--session", "{id}"], Hooks::None),
+    row(
+        "amp",
+        "Amp",
+        "amp",
+        &["threads", "continue", "{id}"],
+        Hooks::None,
+    ),
+    row(
+        "antigravity",
+        "Antigravity",
+        "agy",
+        &["--conversation", "{id}"],
+        Hooks::None,
+    ),
+    row(
+        "campfire",
+        "Campfire",
+        "campfire",
+        &["--session", "{id}"],
+        Hooks::None,
+    ),
 ];
 
 fn extra(slug: &str) -> Option<&'static Extra> {
@@ -107,7 +185,10 @@ fn extra(slug: &str) -> Option<&'static Extra> {
 
 /// The agents whose hooks `hooks setup` installs, as (slug, program).
 pub fn installable() -> impl Iterator<Item = (&'static str, &'static str)> {
-    EXTRA.iter().filter(|row| row.hooks != Hooks::None).map(|row| (row.slug, row.program))
+    EXTRA
+        .iter()
+        .filter(|row| row.hooks != Hooks::None)
+        .map(|row| (row.slug, row.program))
 }
 
 /// The program as the app's Tool, so a pane can remember the agent that ran in it.
@@ -127,9 +208,15 @@ pub fn tool_of(slug: &str) -> Option<Tool> {
 
 /// A saved program name ("droid") as its Tool.
 pub fn tool_named(program: &str) -> Option<Tool> {
-    [CLAUDE, CODEX].into_iter().find(|tool| tool.program == program).or_else(|| {
-        EXTRA.iter().find(|row| row.program == program).and_then(|row| tool_of(row.slug))
-    })
+    [CLAUDE, CODEX]
+        .into_iter()
+        .find(|tool| tool.program == program)
+        .or_else(|| {
+            EXTRA
+                .iter()
+                .find(|row| row.program == program)
+                .and_then(|row| tool_of(row.slug))
+        })
 }
 
 /// The line typed into a shell to continue an agent's session. None for an id that isn't
@@ -139,7 +226,11 @@ pub fn resume_line(tool: Tool, id: &str) -> Option<String> {
     if !valid_id(id) {
         return None;
     }
-    let words: Vec<String> = row.resume.iter().map(|word| word.replace("{id}", id)).collect();
+    let words: Vec<String> = row
+        .resume
+        .iter()
+        .map(|word| word.replace("{id}", id))
+        .collect();
     Some(format!("{} {}\r", row.program, words.join(" ")))
 }
 
@@ -214,7 +305,11 @@ pub fn bridge(agent: &str, event: &str, input: &str) -> Option<Value> {
     copy_common(&news, &mut claude);
 
     let kept = [
-        "last_assistant_message", "message", "notification_type", "tool_name", "error",
+        "last_assistant_message",
+        "message",
+        "notification_type",
+        "tool_name",
+        "error",
         "transcript_path",
     ];
     for name in kept {
@@ -272,8 +367,14 @@ fn claude_events(slug: &str) -> &'static [&'static str] {
     }
 }
 
-const KIRO_EVENTS: [&str; 6] =
-    ["UserPromptSubmit", "PostToolUse", "PermissionRequest", "Stop", "SessionStart", "SessionEnd"];
+const KIRO_EVENTS: [&str; 6] = [
+    "UserPromptSubmit",
+    "PostToolUse",
+    "PermissionRequest",
+    "Stop",
+    "SessionStart",
+    "SessionEnd",
+];
 
 /// The pi/omp extension: it runs inside the agent and passes its events to the app.
 fn extension_text(slug: &str, app: &str) -> String {
@@ -317,9 +418,13 @@ fn yaml_block(slug: &str, key: &str, app: &str) -> String {
     let mut out = vec![BEGIN.to_string(), format!("{key}:")];
 
     if slug == "hermes" {
-        for event in
-            ["on_session_start", "pre_llm_call", "pre_tool_call", "post_llm_call", "on_session_end"]
-        {
+        for event in [
+            "on_session_start",
+            "pre_llm_call",
+            "pre_tool_call",
+            "post_llm_call",
+            "on_session_end",
+        ] {
             out.push(format!("  {event}:"));
             out.push(format!("    - command: \"{}\"", line(event)));
         }
@@ -387,7 +492,10 @@ fn write_hooks(kind: Hooks, slug: &str, file: &Path, app: &str, add: bool) -> Re
                 _ => json!({}),
             };
             if !settings.is_object() {
-                return Err(format!("{} does not hold an object, left alone", file.display()));
+                return Err(format!(
+                    "{} does not hold an object, left alone",
+                    file.display()
+                ));
             }
             let ours: Vec<(&str, Value)> = if add {
                 claude_events(slug)
@@ -436,7 +544,9 @@ fn write_hooks(kind: Hooks, slug: &str, file: &Path, app: &str, add: bool) -> Re
             let rest = without_block(&old);
 
             // A config that already has the key can't be merged by hand safely.
-            let has_key = rest.lines().any(|line| line.starts_with(&format!("{key}:")));
+            let has_key = rest
+                .lines()
+                .any(|line| line.starts_with(&format!("{key}:")));
             if !add {
                 return if old == rest { Ok(()) } else { save(rest) };
             }
@@ -447,7 +557,11 @@ fn write_hooks(kind: Hooks, slug: &str, file: &Path, app: &str, add: bool) -> Re
                     yaml_block(slug, key, app)
                 ));
             }
-            let gap = if rest.is_empty() || rest.ends_with("\n\n") { "" } else { "\n" };
+            let gap = if rest.is_empty() || rest.ends_with("\n\n") {
+                ""
+            } else {
+                "\n"
+            };
             save(format!("{rest}{gap}{}", yaml_block(slug, key, app)))
         }
         Hooks::None => Ok(()),
@@ -502,7 +616,10 @@ mod tests {
             fork_line(CLAUDE, "abc").as_deref(),
             Some("claude --resume abc --fork-session\r")
         );
-        assert_eq!(fork_line(CODEX, "0199").as_deref(), Some("codex fork 0199\r"));
+        assert_eq!(
+            fork_line(CODEX, "0199").as_deref(),
+            Some("codex fork 0199\r")
+        );
         assert_eq!(fork_line(tool_of("pi").unwrap(), "abc"), None);
     }
 
@@ -541,13 +658,22 @@ mod tests {
             bridge(agent, name, "{}")
                 .map(|news| news["hook_event_name"].as_str().unwrap().to_string())
         };
-        assert_eq!(event("pi", "agent_start").as_deref(), Some("UserPromptSubmit"));
+        assert_eq!(
+            event("pi", "agent_start").as_deref(),
+            Some("UserPromptSubmit")
+        );
         assert_eq!(event("omp", "agent_end").as_deref(), Some("Stop"));
         assert_eq!(event("pi", "tool").as_deref(), Some("PostToolUse"));
         assert_eq!(event("hermes", "post_llm_call").as_deref(), Some("Stop"));
-        assert_eq!(event("hermes", "on_session_end").as_deref(), Some("SessionEnd"));
+        assert_eq!(
+            event("hermes", "on_session_end").as_deref(),
+            Some("SessionEnd")
+        );
         assert_eq!(event("rovodev", "on_complete").as_deref(), Some("Stop"));
-        assert_eq!(event("rovodev", "on_tool_permission").as_deref(), Some("PermissionRequest"));
+        assert_eq!(
+            event("rovodev", "on_tool_permission").as_deref(),
+            Some("PermissionRequest")
+        );
         assert_eq!(event("kiro", "agentSpawn").as_deref(), Some("SessionStart"));
         assert_eq!(event("pi", "nonsense"), None);
     }
@@ -571,21 +697,32 @@ mod tests {
         let mine = r#"{"model":"x","hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine.cmd"}]}]}}"#;
         std::fs::write(&file, mine).unwrap();
 
-        set_hooks("factory", &home, "C:/app/aiconsole.exe", true).unwrap().unwrap();
-        set_hooks("factory", &home, "C:/app/aiconsole.exe", true).unwrap().unwrap();
+        set_hooks("factory", &home, "C:/app/aiconsole.exe", true)
+            .unwrap()
+            .unwrap();
+        set_hooks("factory", &home, "C:/app/aiconsole.exe", true)
+            .unwrap()
+            .unwrap();
         let after: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(after["model"], "x");
         let stop = after["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(stop.len(), 2, "his hook stays, ours is there once");
         assert!(
-            stop[1].to_string().contains("\"C:/app/aiconsole.exe\\\" agent-hook factory Stop")
+            stop[1]
+                .to_string()
+                .contains("\"C:/app/aiconsole.exe\\\" agent-hook factory Stop")
                 || stop[1].to_string().contains("agent-hook factory Stop")
         );
         assert_eq!(after["hooks"]["SessionEnd"].as_array().unwrap().len(), 1);
 
-        set_hooks("factory", &home, "C:/app/aiconsole.exe", false).unwrap().unwrap();
+        set_hooks("factory", &home, "C:/app/aiconsole.exe", false)
+            .unwrap()
+            .unwrap();
         let after: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(after["hooks"], serde_json::from_str::<Value>(mine).unwrap()["hooks"]);
+        assert_eq!(
+            after["hooks"],
+            serde_json::from_str::<Value>(mine).unwrap()["hooks"]
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -604,17 +741,28 @@ mod tests {
     #[test]
     fn kiro_gets_its_own_hook_file_in_its_schema() {
         let home = scratch("kiro");
-        let file = set_hooks("kiro", &home, "C:/a/aiconsole.exe", true).unwrap().unwrap();
+        let file = set_hooks("kiro", &home, "C:/a/aiconsole.exe", true)
+            .unwrap()
+            .unwrap();
         assert!(
             file.ends_with(".kiro/hooks/aiconsole.json")
                 || file.ends_with(r".kiro\hooks\aiconsole.json")
         );
         let json: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(json["version"], "v1");
-        let stop =
-            json["hooks"].as_array().unwrap().iter().find(|h| h["trigger"] == "Stop").unwrap();
+        let stop = json["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["trigger"] == "Stop")
+            .unwrap();
         assert_eq!(stop["action"]["type"], "command");
-        assert!(stop["action"]["command"].as_str().unwrap().ends_with("agent-hook kiro Stop"));
+        assert!(
+            stop["action"]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("agent-hook kiro Stop")
+        );
 
         set_hooks("kiro", &home, "x", false).unwrap().unwrap();
         assert!(!file.exists());
@@ -624,7 +772,9 @@ mod tests {
     #[test]
     fn the_pi_extension_names_its_agent_and_the_app() {
         let home = scratch("pi");
-        let file = set_hooks("omp", &home, "C:/a/aiconsole.exe", true).unwrap().unwrap();
+        let file = set_hooks("omp", &home, "C:/a/aiconsole.exe", true)
+            .unwrap()
+            .unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("const app = \"C:/a/aiconsole.exe\";"));
         assert!(text.contains("\"agent-hook\", \"omp\", event"));
@@ -640,8 +790,12 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "version: 1\nagent:\n  model: x\n").unwrap();
 
-        set_hooks("rovodev", &home, "C:/a/aiconsole.exe", true).unwrap().unwrap();
-        set_hooks("rovodev", &home, "C:/a/aiconsole.exe", true).unwrap().unwrap();
+        set_hooks("rovodev", &home, "C:/a/aiconsole.exe", true)
+            .unwrap()
+            .unwrap();
+        set_hooks("rovodev", &home, "C:/a/aiconsole.exe", true)
+            .unwrap()
+            .unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(text.matches(BEGIN).count(), 1);
         assert!(text.starts_with("version: 1\nagent:\n  model: x\n"));
@@ -649,7 +803,10 @@ mod tests {
         assert!(text.contains("agent-hook rovodev on_error"));
 
         set_hooks("rovodev", &home, "x", false).unwrap().unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "version: 1\nagent:\n  model: x\n");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "version: 1\nagent:\n  model: x\n"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -660,7 +817,9 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let own = "hooks:\n  pre_tool_call:\n    - command: mine\n";
         std::fs::write(&file, own).unwrap();
-        let err = set_hooks("hermes", &home, "app", true).unwrap().unwrap_err();
+        let err = set_hooks("hermes", &home, "app", true)
+            .unwrap()
+            .unwrap_err();
         assert!(err.contains("add these lines"));
         assert!(err.contains("agent-hook hermes pre_llm_call"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), own);

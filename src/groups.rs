@@ -118,7 +118,9 @@ pub fn sidebar_lines(
         }
     }
 
-    let empty = groups.iter().filter(|(id, _)| !members.contains(&Some(*id)));
+    let empty = groups
+        .iter()
+        .filter(|(id, _)| !members.contains(&Some(*id)));
     lines.extend(empty.map(|&(id, _)| Line::Header(id)));
     lines
 }
@@ -130,7 +132,10 @@ impl AiConsole {
 
     /// How many workspaces are in a group.
     pub fn group_size(&self, id: u64) -> usize {
-        self.workspaces.iter().filter(|workspace| workspace.group == Some(id)).count()
+        self.workspaces
+            .iter()
+            .filter(|workspace| workspace.group == Some(id))
+            .count()
     }
 
     /// Put each group's members together, keeping the workspace on screen on screen. Cheap
@@ -161,7 +166,13 @@ impl AiConsole {
             self.next_id += 1;
             let (name, collapsed) = (saved.name.clone().into(), saved.collapsed);
             let (pinned, color) = (saved.pinned, saved.color);
-            self.groups.push(Group { id, name, collapsed, pinned, color });
+            self.groups.push(Group {
+                id,
+                name,
+                collapsed,
+                pinned,
+                color,
+            });
         }
         if self.workspaces.len() != session.workspaces.len() {
             return;
@@ -179,7 +190,13 @@ impl AiConsole {
         self.next_id += 1;
 
         let name = next_name(self.groups.iter().map(|group| group.name.as_ref()));
-        let group = Group { id, name: name.into(), collapsed: false, pinned: false, color: None };
+        let group = Group {
+            id,
+            name: name.into(),
+            collapsed: false,
+            pinned: false,
+            color: None,
+        };
         self.groups.push(group);
         id
     }
@@ -253,8 +270,12 @@ impl AiConsole {
     /// Take a group away. Its workspaces stay, ungrouped, or with `close` they end too.
     pub fn delete_group(&mut self, id: u64, close: bool, cx: &mut Context<Self>) {
         if close {
-            let members: Vec<u64> =
-                self.workspaces.iter().filter(|w| w.group == Some(id)).map(|w| w.id).collect();
+            let members: Vec<u64> = self
+                .workspaces
+                .iter()
+                .filter(|w| w.group == Some(id))
+                .map(|w| w.id)
+                .collect();
             for member in members {
                 if let Some(index) = self.workspace_index(member) {
                     self.close_workspace(index, cx);
@@ -291,14 +312,13 @@ impl AiConsole {
         sidebar_lines(&members, &groups, Some(self.active))
             .into_iter()
             .filter_map(|line| match line {
-                Line::Row(at) => {
-                    Some((Mark::Workspace(self.workspaces[at].id), self.member_row(at, cx)))
-                }
+                Line::Row(at) => Some((
+                    Mark::Workspace(self.workspaces[at].id),
+                    self.member_row(at, cx),
+                )),
                 Line::Header(id) => self.group_header(id, cx).map(|row| (Mark::Group(id), row)),
             })
-            .map(|(mark, row)| {
-                div().p_px().rounded_md().bg(self.nav_ring(mark)).child(row)
-            })
+            .map(|(mark, row)| div().p_px().rounded_md().bg(self.nav_ring(mark)).child(row))
             .collect()
     }
 
@@ -321,8 +341,14 @@ impl AiConsole {
 
         // A folded group that holds the workspace on screen shows it in the accent color.
         let here = self.workspaces[self.active].group == Some(id);
-        let color = if group.collapsed && here { 0x388bfd } else { 0x8b949e };
-        let rail = group.color.map_or_else(gpui::transparent_black, |color| rgb(color).into());
+        let color = if group.collapsed && here {
+            0x388bfd
+        } else {
+            0x8b949e
+        };
+        let rail = group
+            .color
+            .map_or_else(gpui::transparent_black, |color| rgb(color).into());
 
         let head = div()
             .id(("group", id as usize))
@@ -346,11 +372,13 @@ impl AiConsole {
             .on_mouse_down(MouseButton::Right, Self::right_click(Target::Group(id), cx))
             // A workspace row dropped on the header joins the group.
             .drag_over::<DraggedWorkspace>(|style, _, _, _| style.bg(rgb(SELECTED)))
-            .on_drop(cx.listener(move |console, dragged: &DraggedWorkspace, window, cx| {
-                console.join_group(dragged.id, id);
-                window.focus(&console.focus);
-                cx.notify();
-            }));
+            .on_drop(
+                cx.listener(move |console, dragged: &DraggedWorkspace, window, cx| {
+                    console.join_group(dragged.id, id);
+                    window.focus(&console.focus);
+                    cx.notify();
+                }),
+            );
 
         if !self.sidebar_open {
             return Some(div().child(head.justify_center().child(chevron)));
@@ -358,12 +386,20 @@ impl AiConsole {
 
         // The name's room: the sidebar less its padding, the chevron, the count, the + and
         // the pin.
-        let pin = group.pinned.then(|| div().flex_none().text_color(rgb(0xf5c542)).child("★"));
+        let pin = group
+            .pinned
+            .then(|| div().flex_none().text_color(rgb(0xf5c542)).child("★"));
         let star = if pin.is_some() { 20. } else { 0. };
         let room = sidebar_open_width() - 16. - 16. - 16. - 40. - 24. - 12. - 4. - star;
         let count = format!("{}", self.group_size(id));
         let face = ui_face();
-        let name = self.name_field(id, ellipsized(&group.name, px(room), face, cx), room, face, cx);
+        let name = self.name_field(
+            id,
+            ellipsized(&group.name, px(room), face, cx),
+            room,
+            face,
+            cx,
+        );
 
         let add = icon(("group-new", id as usize), "+", TEXT).on_click(cx.listener(
             move |console, _, window, cx| {
@@ -374,7 +410,15 @@ impl AiConsole {
             },
         ));
         let count = div().flex_none().text_xs().child(count);
-        Some(div().child(head.child(chevron).children(pin).child(name).child(count).child(add)))
+        Some(
+            div().child(
+                head.child(chevron)
+                    .children(pin)
+                    .child(name)
+                    .child(count)
+                    .child(add),
+            ),
+        )
     }
 
     /// The menu of a group's header.
@@ -383,9 +427,17 @@ impl AiConsole {
         let Some(group) = self.group(id) else {
             return Vec::new();
         };
-        let fold = if group.collapsed { "Expand group" } else { "Collapse group" };
+        let fold = if group.collapsed {
+            "Expand group"
+        } else {
+            "Collapse group"
+        };
         let size = self.group_size(id);
-        let pin = if group.pinned { "Unpin group" } else { "Pin group" };
+        let pin = if group.pinned {
+            "Unpin group"
+        } else {
+            "Pin group"
+        };
         let close = match size {
             0 => "Delete group".to_string(),
             1 => "Delete group and close its workspace".to_string(),
@@ -407,17 +459,27 @@ impl AiConsole {
     /// The group lines of a workspace's menu: leave its group, join another, or start one.
     pub fn group_items(&self, ws: u64) -> Vec<crate::menu::Item> {
         use crate::menu::Item;
-        let own = self.workspaces.iter().find(|w| w.id == ws).and_then(|w| w.group);
+        let own = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == ws)
+            .and_then(|w| w.group);
         let mut items = Vec::new();
 
         if let Some(own) = own.and_then(|id| self.group(id)) {
-            items.push(Item::new(format!("Remove from {}", own.name), Act::LeaveGroup(ws)));
+            items.push(Item::new(
+                format!("Remove from {}", own.name),
+                Act::LeaveGroup(ws),
+            ));
         }
         for group in self.groups.iter().filter(|group| Some(group.id) != own) {
             let label = format!("Add to group {}", group.name);
             items.push(Item::new(label, Act::JoinGroup(ws, group.id)));
         }
-        items.push(Item::new("New group from this workspace", Act::GroupFrom(ws)));
+        items.push(Item::new(
+            "New group from this workspace",
+            Act::GroupFrom(ws),
+        ));
         items
     }
 
@@ -425,23 +487,42 @@ impl AiConsole {
     pub fn group_entries(&self) -> Vec<(String, Act)> {
         let ws = self.workspaces[self.active].id;
         let mut entries = vec![("New workspace group".to_string(), Act::NewGroup)];
-        entries.push(("Group this workspace in a new group".into(), Act::GroupFrom(ws)));
+        entries.push((
+            "Group this workspace in a new group".into(),
+            Act::GroupFrom(ws),
+        ));
         if self.workspaces[self.active].group.is_some() {
-            entries.push(("Remove this workspace from its group".into(), Act::LeaveGroup(ws)));
+            entries.push((
+                "Remove this workspace from its group".into(),
+                Act::LeaveGroup(ws),
+            ));
         }
         for group in &self.groups {
             let (name, id) = (&group.name, group.id);
-            let fold = if group.collapsed { "expand" } else { "collapse" };
+            let fold = if group.collapsed {
+                "expand"
+            } else {
+                "collapse"
+            };
             let pin = if group.pinned { "unpin" } else { "pin" };
             entries.extend([
                 (format!("Group: {pin} {name}"), Act::PinGroup(id)),
-                (format!("Group: change color of {name}"), Act::ColorGroup(id)),
-                (format!("Group: add this workspace to {name}"), Act::JoinGroup(ws, id)),
+                (
+                    format!("Group: change color of {name}"),
+                    Act::ColorGroup(id),
+                ),
+                (
+                    format!("Group: add this workspace to {name}"),
+                    Act::JoinGroup(ws, id),
+                ),
                 (format!("Group: rename {name}"), Act::RenameGroup(id)),
                 (format!("Group: {fold} {name}"), Act::ToggleGroup(id)),
                 (format!("Group: new workspace in {name}"), Act::NewIn(id)),
                 (format!("Group: ungroup {name}"), Act::Ungroup(id)),
-                (format!("Group: delete {name} and close its workspaces"), Act::DeleteGroup(id)),
+                (
+                    format!("Group: delete {name} and close its workspaces"),
+                    Act::DeleteGroup(id),
+                ),
             ]);
         }
         entries
@@ -477,11 +558,17 @@ impl AiConsole {
     ) -> Result<Value, String> {
         let group = |console: &Self| -> Result<u64, String> {
             let id = number_param(params, "group")?;
-            console.group(id).map(|group| group.id).ok_or_else(|| format!("no group {id}"))
+            console
+                .group(id)
+                .map(|group| group.id)
+                .ok_or_else(|| format!("no group {id}"))
         };
         let workspace = |console: &Self| -> Result<u64, String> {
             let id = number_param(params, "workspace")?;
-            console.workspace_index(id).map(|_| id).ok_or_else(|| format!("no workspace {id}"))
+            console
+                .workspace_index(id)
+                .map(|_| id)
+                .ok_or_else(|| format!("no workspace {id}"))
         };
 
         match method {
@@ -491,7 +578,10 @@ impl AiConsole {
                 if let Some(name) = params.get("name").and_then(Value::as_str) {
                     self.rename_group(id, name);
                 }
-                if params.get("workspace").is_some_and(|value| !value.is_null()) {
+                if params
+                    .get("workspace")
+                    .is_some_and(|value| !value.is_null())
+                {
                     let ws = workspace(self)?;
                     self.join_group(ws, id);
                 }
@@ -528,7 +618,10 @@ impl AiConsole {
             // `pinned` false unpins; left off, it pins.
             "workspace_group.pin" => {
                 let id = group(self)?;
-                let pinned = params.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+                let pinned = params
+                    .get("pinned")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 if let Some(found) = self.groups.iter_mut().find(|group| group.id == id) {
                     found.pinned = pinned;
                 }
@@ -597,16 +690,36 @@ mod tests {
         let members = [None, Some(1), None, Some(1), None];
         let pinned = [false, true, false, true, true];
         assert_eq!(arranged(&members, &pinned), [1, 3, 4, 0, 2]);
-        assert_eq!(arranged(&members, &[false; 5]), [0, 1, 3, 2, 4], "nothing pinned: gathered");
+        assert_eq!(
+            arranged(&members, &[false; 5]),
+            [0, 1, 3, 2, 4],
+            "nothing pinned: gathered"
+        );
     }
 
     #[test]
     fn a_workspace_joins_after_the_last_member_or_stays_for_the_first() {
         let members = [None, Some(1), None, Some(1), None];
-        assert_eq!(join_place(&members, 0, 1), 3, "from above: its place shifts up by one");
-        assert_eq!(join_place(&members, 4, 1), 4, "from below: right after the last member");
-        assert_eq!(join_place(&members, 2, 7), 2, "a group with no members: stays");
-        assert_eq!(join_place(&members, 3, 1), 2, "already the last member of the group");
+        assert_eq!(
+            join_place(&members, 0, 1),
+            3,
+            "from above: its place shifts up by one"
+        );
+        assert_eq!(
+            join_place(&members, 4, 1),
+            4,
+            "from below: right after the last member"
+        );
+        assert_eq!(
+            join_place(&members, 2, 7),
+            2,
+            "a group with no members: stays"
+        );
+        assert_eq!(
+            join_place(&members, 3, 1),
+            2,
+            "already the last member of the group"
+        );
     }
 
     #[test]
@@ -620,7 +733,13 @@ mod tests {
     fn the_sidebar_shows_a_header_then_its_members_unless_folded() {
         let members = [None, Some(7), Some(7), None];
         let open = sidebar_lines(&members, &[(7, false)], None);
-        let rows = [Line::Row(0), Line::Header(7), Line::Row(1), Line::Row(2), Line::Row(3)];
+        let rows = [
+            Line::Row(0),
+            Line::Header(7),
+            Line::Row(1),
+            Line::Row(2),
+            Line::Row(3),
+        ];
         assert_eq!(open, rows);
 
         let folded = sidebar_lines(&members, &[(7, true)], None);
@@ -628,7 +747,10 @@ mod tests {
 
         // The workspace on screen stays in the list even when its group is folded.
         let shown = sidebar_lines(&members, &[(7, true)], Some(2));
-        assert_eq!(shown, [Line::Row(0), Line::Header(7), Line::Row(2), Line::Row(3)]);
+        assert_eq!(
+            shown,
+            [Line::Row(0), Line::Header(7), Line::Row(2), Line::Row(3)]
+        );
 
         // A group with nobody in it still shows, last.
         let empty = sidebar_lines(&[None], &[(9, false)], Some(0));

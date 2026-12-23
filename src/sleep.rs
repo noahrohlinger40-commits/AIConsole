@@ -35,7 +35,9 @@ const LOOKS_PER_SLEEP_CHECK: u32 = 20;
 /// never (a setting of 0 or less). Minutes may be fractions, so a test can use 0.1.
 pub fn sleep_limit(config: &str) -> Option<Duration> {
     let all = crate::config::read_json(config).unwrap_or_default();
-    let minutes = all["terminal"]["agentSleepMinutes"].as_f64().unwrap_or(DEFAULT_MINUTES);
+    let minutes = all["terminal"]["agentSleepMinutes"]
+        .as_f64()
+        .unwrap_or(DEFAULT_MINUTES);
     (minutes > 0. && minutes.is_finite()).then(|| Duration::from_secs_f64(minutes * 60.))
 }
 
@@ -222,7 +224,14 @@ pub fn badge(chat: &LiveChat) -> Option<Div> {
             .text_color(rgb(0xe6edf3))
             .child("Asleep to save memory. Press a key to wake it.");
 
-        div().absolute().bottom(px(14.)).left(px(14.)).right(px(14.)).flex().justify_center().child(mark)
+        div()
+            .absolute()
+            .bottom(px(14.))
+            .left(px(14.))
+            .right(px(14.))
+            .flex()
+            .justify_center()
+            .child(mark)
     })
 }
 
@@ -247,7 +256,9 @@ mod tests {
         assert_eq!(sleep_limit(""), None);
         assert_eq!(sleep_limit("{}"), None);
         let set = |minutes: &str| {
-            sleep_limit(&format!(r#"{{ "terminal": {{ "agentSleepMinutes": {minutes} }} }}"#))
+            sleep_limit(&format!(
+                r#"{{ "terminal": {{ "agentSleepMinutes": {minutes} }} }}"#
+            ))
         };
         assert_eq!(set("5"), Some(Duration::from_secs(300)));
         assert_eq!(set("0.1"), Some(Duration::from_secs(6)));
@@ -270,7 +281,10 @@ mod tests {
             change(&mut one);
             ready_to_sleep(&one, limit)
         };
-        assert!(!wrong(|p| p.idle = Duration::from_secs(60)), "not idle long enough");
+        assert!(
+            !wrong(|p| p.idle = Duration::from_secs(60)),
+            "not idle long enough"
+        );
         assert!(!wrong(|p| p.has_session = false), "nothing to resume");
         assert!(!wrong(|p| p.has_keys = true), "he is in it");
         assert!(!wrong(|p| p.on_host = true), "a host connection");
@@ -305,7 +319,11 @@ mod tests {
     fn a_fake_claude_is_started_with_the_session_id() {
         let root = std::env::temp_dir().join(format!("aic-fake-claude-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("claude.cmd"), "@echo off\r\necho FAKE-CLAUDE %*\r\n").unwrap();
+        std::fs::write(
+            root.join("claude.cmd"),
+            "@echo off\r\necho FAKE-CLAUDE %*\r\n",
+        )
+        .unwrap();
 
         let fake = root.join("claude.cmd").display().to_string();
         let mut words = vec![fake.clone(), "--model".into(), "haiku".into()];
@@ -313,7 +331,10 @@ mod tests {
 
         let (mut hidden, output) = crate::start_hidden_terminal(&words, &root, &[]).unwrap();
         let text = read_until(&mut hidden, &output, "abc-123");
-        assert!(text.contains("FAKE-CLAUDE --resume abc-123 --model haiku"), "{text:?}");
+        assert!(
+            text.contains("FAKE-CLAUDE --resume abc-123 --model haiku"),
+            "{text:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

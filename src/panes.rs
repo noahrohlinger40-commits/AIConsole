@@ -59,7 +59,9 @@ impl Default for PaneSettings {
 
 fn color(value: &Value) -> Option<u32> {
     let text = value.as_str()?.trim().trim_start_matches('#');
-    (text.len() == 6).then(|| u32::from_str_radix(text, 16).ok()).flatten()
+    (text.len() == 6)
+        .then(|| u32::from_str_radix(text, 16).ok())
+        .flatten()
 }
 
 /// Read the section from the whole file. A value that is not right is reported and the
@@ -145,7 +147,10 @@ mod tests {
         }}));
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(set.unfocused_opacity, 0.8);
-        assert_eq!((set.border, set.active_border), (Some(0x102030), Some(0xff0000)));
+        assert_eq!(
+            (set.border, set.active_border),
+            (Some(0x102030), Some(0xff0000))
+        );
         assert_eq!(set.resize_step_px, Some(40.));
         assert!(!set.focus_on_first_click && set.equalize_on_create && set.warn_close_tab);
         assert!(set.hide_tab_close);

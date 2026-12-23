@@ -117,19 +117,19 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender};
 use browser::PageKey;
 use ghostty_vt::key::{self, Action, Encoder, Key, Mods};
-use ghostty_vt::{mouse, paste};
 use ghostty_vt::render::{CellIterator, Dirty, RenderState, RowIteration, RowIterator};
 use ghostty_vt::screen::{CellWide, RowSemanticPrompt};
 use ghostty_vt::style::RgbColor;
 use ghostty_vt::terminal::{Mode, Point as TermPoint, PointCoordinate, ScrollViewport};
 use ghostty_vt::{Event, Terminal, TerminalOptions};
+use ghostty_vt::{mouse, paste};
 use gpui::{
     AnyElement, App, Application, Bounds, ClipboardItem, Context, CursorStyle, Div, ElementId,
-    ExternalPaths, FocusHandle,
-    FontStyle, FontWeight, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollWheelEvent, SharedString, Stateful,
-    StrikethroughStyle, StyledText, TextRun, TitlebarOptions, UnderlineStyle, Window,
-    WindowBounds, WindowHandle, WindowOptions, canvas, div, font, prelude::*, px, size,
+    ExternalPaths, FocusHandle, FontStyle, FontWeight, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point,
+    ScrollWheelEvent, SharedString, Stateful, StrikethroughStyle, StyledText, TextRun,
+    TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowHandle, WindowOptions, canvas,
+    div, font, prelude::*, px, size,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use windows::Data::Xml::Dom::XmlDocument;
@@ -645,9 +645,15 @@ fn setup_command() -> Vec<String> {
         .map(|line| format!("Write-Host '{}'", line.replace('\'', "''")))
         .collect();
 
-    ["powershell", "-NoLogo", "-NoExit", "-Command", &guide.join("; ")]
-        .map(String::from)
-        .to_vec()
+    [
+        "powershell",
+        "-NoLogo",
+        "-NoExit",
+        "-Command",
+        &guide.join("; "),
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// A plain terminal's program, and the word its box shows: PowerShell 7 when it is
@@ -709,7 +715,9 @@ fn pty_command(
         command.args(["/d".as_ref(), "/c".as_ref(), stem]);
         command
     } else {
-        let program = found.clone().map_or_else(|| name.into(), PathBuf::into_os_string);
+        let program = found
+            .clone()
+            .map_or_else(|| name.into(), PathBuf::into_os_string);
         CommandBuilder::new(program)
     };
     command.args(args);
@@ -918,9 +926,18 @@ impl ScreenReader {
         self.try_read(terminal, previous).unwrap_or_else(|err| {
             self.synced = false;
             let text: SharedString = format!("Ghostty error: {err:?}").into();
-            let pieces = vec![Piece { len: text.len(), look: Look::default() }];
+            let pieces = vec![Piece {
+                len: text.len(),
+                look: Look::default(),
+            }];
             let runs = pieces.iter().map(text_run).collect();
-            vec![ScreenRow { text, pieces, starts: Vec::new(), wrapped: false, runs }]
+            vec![ScreenRow {
+                text,
+                pieces,
+                starts: Vec::new(),
+                wrapped: false,
+                runs,
+            }]
         })
     }
 
@@ -956,7 +973,11 @@ impl ScreenReader {
 
         while let Some(row) = row_iter.next() {
             let unchanged = reuse && !row.dirty()? && !cursor_rows.contains(&Some(y));
-            let kept = if unchanged { previous[usize::from(y)].take() } else { None };
+            let kept = if unchanged {
+                previous[usize::from(y)].take()
+            } else {
+                None
+            };
             screen.push(match kept {
                 Some(kept) => kept,
                 None => read_row(&mut self.cells, row, y, cursor_at)?,
@@ -1028,7 +1049,13 @@ fn read_row(
     let wrapped = row.raw_row()?.is_wrapped()?;
     let runs = pieces.iter().map(text_run).collect();
 
-    Ok(ScreenRow { text: text.into(), pieces, starts, wrapped, runs })
+    Ok(ScreenRow {
+        text: text.into(),
+        pieces,
+        starts,
+        wrapped,
+        runs,
+    })
 }
 
 /// The cell under the cursor: swapped colors for a block, a line under it for the others.
@@ -1037,9 +1064,15 @@ fn cursor_look(look: Look) -> Look {
     match cfg.cursor {
         config::Cursor::Block => {
             let swapped = look.swapped();
-            Look { bg: cfg.cursor_color.or(swapped.bg), ..swapped }
+            Look {
+                bg: cfg.cursor_color.or(swapped.bg),
+                ..swapped
+            }
         }
-        _ => Look { underline: true, ..look },
+        _ => Look {
+            underline: true,
+            ..look
+        },
     }
 }
 
@@ -1108,15 +1141,27 @@ fn selected_bytes(
     from: (usize, usize),
     to: (usize, usize),
 ) -> Option<Range<usize>> {
-    let (first, last) = if (from.1, from.0) <= (to.1, to.0) { (from, to) } else { (to, from) };
+    let (first, last) = if (from.1, from.0) <= (to.1, to.0) {
+        (from, to)
+    } else {
+        (to, from)
+    };
     if y < first.1 || y > last.1 || row.starts.len() < 2 {
         return None;
     }
 
     // The last entry of `starts` is the end of the text, not a column.
     let last_col = row.starts.len() - 2;
-    let a = if y == first.1 { first.0.min(last_col) } else { 0 };
-    let b = if y == last.1 { last.0.min(last_col) } else { last_col };
+    let a = if y == first.1 {
+        first.0.min(last_col)
+    } else {
+        0
+    };
+    let b = if y == last.1 {
+        last.0.min(last_col)
+    } else {
+        last_col
+    };
 
     // The last letter ends where the next one starts (a wide letter spans two columns).
     let end = row.starts[b..].iter().find(|&&at| at > row.starts[b]);
@@ -1167,7 +1212,11 @@ fn restyle(pieces: &[Piece], range: Range<usize>, change: impl Fn(Look) -> Look)
         if from >= to {
             add_letter(&mut out, piece.len, piece.look);
         } else {
-            let parts = [(from - at, piece.look), (to - from, picked), (end - to, piece.look)];
+            let parts = [
+                (from - at, piece.look),
+                (to - from, picked),
+                (end - to, piece.look),
+            ];
             for (len, look) in parts {
                 if len > 0 {
                     add_letter(&mut out, len, look);
@@ -1431,10 +1480,22 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::Focus(Dir::Right), "Focus pane right", "alt-right"),
     (Shortcut::Focus(Dir::Up), "Focus pane up", "alt-up"),
     (Shortcut::Focus(Dir::Down), "Focus pane down", "alt-down"),
-    (Shortcut::Resize(Dir::Left), "Resize pane left", "alt-shift-left"),
-    (Shortcut::Resize(Dir::Right), "Resize pane right", "alt-shift-right"),
+    (
+        Shortcut::Resize(Dir::Left),
+        "Resize pane left",
+        "alt-shift-left",
+    ),
+    (
+        Shortcut::Resize(Dir::Right),
+        "Resize pane right",
+        "alt-shift-right",
+    ),
     (Shortcut::Resize(Dir::Up), "Resize pane up", "alt-shift-up"),
-    (Shortcut::Resize(Dir::Down), "Resize pane down", "alt-shift-down"),
+    (
+        Shortcut::Resize(Dir::Down),
+        "Resize pane down",
+        "alt-shift-down",
+    ),
     (Shortcut::Zoom, "Zoom or unzoom pane", "ctrl-shift-enter"),
     (Shortcut::ClosePane, "Close tab", "ctrl-shift-w"),
     (Shortcut::NextTab, "Next tab", "ctrl-tab"),
@@ -1449,30 +1510,78 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::Tab(7), "Tab 8", "ctrl-8"),
     (Shortcut::Tab(8), "Last tab", "ctrl-9"),
     (Shortcut::RenameTab, "Rename tab", "ctrl-alt-r"),
-    (Shortcut::ReorderTab(Dir::Left), "Move tab left", "ctrl-alt-{"),
-    (Shortcut::ReorderTab(Dir::Right), "Move tab right", "ctrl-alt-}"),
-    (Shortcut::MoveTab(Dir::Left), "Move tab to the pane left", "ctrl-alt-shift-left"),
-    (Shortcut::MoveTab(Dir::Right), "Move tab to the pane right", "ctrl-alt-shift-right"),
-    (Shortcut::MoveTab(Dir::Up), "Move tab to the pane up", "ctrl-alt-shift-up"),
-    (Shortcut::MoveTab(Dir::Down), "Move tab to the pane down", "ctrl-alt-shift-down"),
+    (
+        Shortcut::ReorderTab(Dir::Left),
+        "Move tab left",
+        "ctrl-alt-{",
+    ),
+    (
+        Shortcut::ReorderTab(Dir::Right),
+        "Move tab right",
+        "ctrl-alt-}",
+    ),
+    (
+        Shortcut::MoveTab(Dir::Left),
+        "Move tab to the pane left",
+        "ctrl-alt-shift-left",
+    ),
+    (
+        Shortcut::MoveTab(Dir::Right),
+        "Move tab to the pane right",
+        "ctrl-alt-shift-right",
+    ),
+    (
+        Shortcut::MoveTab(Dir::Up),
+        "Move tab to the pane up",
+        "ctrl-alt-shift-up",
+    ),
+    (
+        Shortcut::MoveTab(Dir::Down),
+        "Move tab to the pane down",
+        "ctrl-alt-shift-down",
+    ),
     (Shortcut::Equalize, "Equalize splits", "ctrl-alt-+"),
     (Shortcut::NextWorkspace, "Next workspace", "ctrl-}"),
     (Shortcut::PreviousWorkspace, "Previous workspace", "ctrl-{"),
     (Shortcut::Rename, "Rename workspace", "ctrl-shift-r"),
     (Shortcut::ToggleSidebar, "Toggle sidebar", "ctrl-shift-b"),
-    (Shortcut::JumpToUnread, "Jump to latest unread", "ctrl-shift-u"),
-    (Shortcut::Notifications, "Notifications panel", "ctrl-shift-i"),
+    (
+        Shortcut::JumpToUnread,
+        "Jump to latest unread",
+        "ctrl-shift-u",
+    ),
+    (
+        Shortcut::Notifications,
+        "Notifications panel",
+        "ctrl-shift-i",
+    ),
     (Shortcut::ToggleUnread, "Toggle unread", "ctrl-alt-shift-u"),
     (Shortcut::MarkAllRead, "Mark all notifications read", ""),
     (Shortcut::ClearNotifications, "Clear all notifications", ""),
-    (Shortcut::LastPrompt, "Back to the last prompt sent", "ctrl-shift-j"),
-    (Shortcut::Prompt(true), "Jump to the prompt above", "ctrl-shift-up"),
-    (Shortcut::Prompt(false), "Jump to the prompt below", "ctrl-shift-down"),
+    (
+        Shortcut::LastPrompt,
+        "Back to the last prompt sent",
+        "ctrl-shift-j",
+    ),
+    (
+        Shortcut::Prompt(true),
+        "Jump to the prompt above",
+        "ctrl-shift-up",
+    ),
+    (
+        Shortcut::Prompt(false),
+        "Jump to the prompt below",
+        "ctrl-shift-down",
+    ),
     (Shortcut::NewWindow, "New window", "ctrl-alt-n"),
     (Shortcut::FullScreen, "Full screen", "f11"),
     (Shortcut::Quit, "Quit AIConsole", "ctrl-shift-q"),
     (Shortcut::Find, "Find in pane", "ctrl-shift-f"),
-    (Shortcut::Clear, "Clear screen and scrollback", "ctrl-shift-k"),
+    (
+        Shortcut::Clear,
+        "Clear screen and scrollback",
+        "ctrl-shift-k",
+    ),
     (Shortcut::CopyMode, "Copy mode", "ctrl-shift-m"),
     (Shortcut::ZoomIn, "Bigger font", "ctrl-="),
     (Shortcut::ZoomOut, "Smaller font", "ctrl--"),
@@ -1480,23 +1589,71 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::ReloadConfig, "Reload config", "ctrl-<"),
     (Shortcut::SettingsWindow, "Settings", "ctrl-,"),
     (Shortcut::OpenSettings, "Open settings file", "ctrl-alt-,"),
-    (Shortcut::OpenBrowser, "Open browser (new tab)", "ctrl-shift-l"),
-    (Shortcut::PreviewFile, "Preview a file (new tab)", "ctrl-alt-o"),
-    (Shortcut::OpenDiff, "Show the git diff (new tab)", "ctrl-shift-g"),
+    (
+        Shortcut::OpenBrowser,
+        "Open browser (new tab)",
+        "ctrl-shift-l",
+    ),
+    (
+        Shortcut::PreviewFile,
+        "Preview a file (new tab)",
+        "ctrl-alt-o",
+    ),
+    (
+        Shortcut::OpenDiff,
+        "Show the git diff (new tab)",
+        "ctrl-shift-g",
+    ),
     // A browser pane's own keys, caught only while it has the keys (see 20.3).
-    (Shortcut::Browser(PageKey::Address), "Browser: address bar", "ctrl-l"),
+    (
+        Shortcut::Browser(PageKey::Address),
+        "Browser: address bar",
+        "ctrl-l",
+    ),
     (Shortcut::Browser(PageKey::Back), "Browser: back", "ctrl-["),
-    (Shortcut::Browser(PageKey::Forward), "Browser: forward", "ctrl-]"),
-    (Shortcut::Browser(PageKey::Reload), "Browser: reload", "ctrl-r"),
-    (Shortcut::Browser(PageKey::DevTools), "Browser: developer tools", "f12"),
+    (
+        Shortcut::Browser(PageKey::Forward),
+        "Browser: forward",
+        "ctrl-]",
+    ),
+    (
+        Shortcut::Browser(PageKey::Reload),
+        "Browser: reload",
+        "ctrl-r",
+    ),
+    (
+        Shortcut::Browser(PageKey::DevTools),
+        "Browser: developer tools",
+        "f12",
+    ),
     // The font zoom keys zoom a page when a browser pane has the keys (see 20.6).
     (Shortcut::Browser(PageKey::ZoomIn), "Browser: zoom in", ""),
     (Shortcut::Browser(PageKey::ZoomOut), "Browser: zoom out", ""),
-    (Shortcut::Browser(PageKey::ZoomReset), "Browser: actual size", ""),
-    (Shortcut::Browser(PageKey::HardReload), "Browser: reload without the cache", "ctrl-f5"),
-    (Shortcut::Browser(PageKey::FocusMode), "Browser: focus mode (Esc twice)", "ctrl-alt-enter"),
-    (Shortcut::Browser(PageKey::Design), "Browser: design mode", "ctrl-alt-shift-i"),
-    (Shortcut::Browser(PageKey::Grab), "Browser: grab an element (React Grab)", "ctrl-alt-shift-g"),
+    (
+        Shortcut::Browser(PageKey::ZoomReset),
+        "Browser: actual size",
+        "",
+    ),
+    (
+        Shortcut::Browser(PageKey::HardReload),
+        "Browser: reload without the cache",
+        "ctrl-f5",
+    ),
+    (
+        Shortcut::Browser(PageKey::FocusMode),
+        "Browser: focus mode (Esc twice)",
+        "ctrl-alt-enter",
+    ),
+    (
+        Shortcut::Browser(PageKey::Design),
+        "Browser: design mode",
+        "ctrl-alt-shift-i",
+    ),
+    (
+        Shortcut::Browser(PageKey::Grab),
+        "Browser: grab an element (React Grab)",
+        "ctrl-alt-shift-g",
+    ),
     // Panes and workspaces (see 8e).
     (Shortcut::FocusPane(0), "Focus pane 1", "alt-1"),
     (Shortcut::FocusPane(1), "Focus pane 2", "alt-2"),
@@ -1508,50 +1665,150 @@ const ACTIONS: &[(Shortcut, &str, &str)] = &[
     (Shortcut::FocusPane(7), "Focus pane 8", "alt-8"),
     (Shortcut::FocusPane(8), "Focus last pane", "alt-9"),
     (Shortcut::CyclePane(true), "Focus next pane", "alt-pagedown"),
-    (Shortcut::CyclePane(false), "Focus previous pane", "alt-pageup"),
+    (
+        Shortcut::CyclePane(false),
+        "Focus previous pane",
+        "alt-pageup",
+    ),
     (Shortcut::FocusBack, "Focus back", "ctrl-alt-left"),
     (Shortcut::FocusForward, "Focus forward", "ctrl-alt-right"),
-    (Shortcut::SplitBefore(true), "Split left", "ctrl-alt-shift-d"),
+    (
+        Shortcut::SplitBefore(true),
+        "Split left",
+        "ctrl-alt-shift-d",
+    ),
     (Shortcut::SplitBefore(false), "Split up", "ctrl-alt-shift-e"),
-    (Shortcut::CloseWorkspace, "Close workspace", "ctrl-alt-shift-w"),
-    (Shortcut::ReopenWorkspace, "Reopen closed workspace", "ctrl-alt-shift-t"),
-    (Shortcut::MoveWorkspace(true), "Move workspace up", "ctrl-alt-pageup"),
-    (Shortcut::MoveWorkspace(false), "Move workspace down", "ctrl-alt-pagedown"),
+    (
+        Shortcut::CloseWorkspace,
+        "Close workspace",
+        "ctrl-alt-shift-w",
+    ),
+    (
+        Shortcut::ReopenWorkspace,
+        "Reopen closed workspace",
+        "ctrl-alt-shift-t",
+    ),
+    (
+        Shortcut::MoveWorkspace(true),
+        "Move workspace up",
+        "ctrl-alt-pageup",
+    ),
+    (
+        Shortcut::MoveWorkspace(false),
+        "Move workspace down",
+        "ctrl-alt-pagedown",
+    ),
     (Shortcut::Flash, "Flash the focused pane", "ctrl-shift-h"),
     (Shortcut::Pin, "Pin or unpin workspace", "ctrl-alt-shift-p"),
     (Shortcut::Color, "Next workspace color", "ctrl-alt-shift-c"),
-    (Shortcut::Describe, "Edit workspace description", "ctrl-alt-shift-r"),
-    (Shortcut::Lane, "Next workspace status lane", "ctrl-alt-shift-m"),
+    (
+        Shortcut::Describe,
+        "Edit workspace description",
+        "ctrl-alt-shift-r",
+    ),
+    (
+        Shortcut::Lane,
+        "Next workspace status lane",
+        "ctrl-alt-shift-m",
+    ),
     (Shortcut::CloseOtherTabs, "Close other tabs", "ctrl-alt-w"),
     (Shortcut::ReopenTab, "Reopen closed tab", "ctrl-alt-shift-z"),
-    (Shortcut::OpenFolder, "Open folder as workspace", "ctrl-shift-o"),
-    (Shortcut::FocusSidebar, "Move the keys to the sidebar (J K H L)", "ctrl-alt-s"),
+    (
+        Shortcut::OpenFolder,
+        "Open folder as workspace",
+        "ctrl-shift-o",
+    ),
+    (
+        Shortcut::FocusSidebar,
+        "Move the keys to the sidebar (J K H L)",
+        "ctrl-alt-s",
+    ),
     (Shortcut::MinimalMode, "Minimal mode", "ctrl-alt-m"),
-    (Shortcut::BreakPane, "Break pane out to its own workspace", "ctrl-alt-shift-b"),
-    (Shortcut::SwapPane, "Swap pane with the next one", "ctrl-alt-shift-s"),
+    (
+        Shortcut::BreakPane,
+        "Break pane out to its own workspace",
+        "ctrl-alt-shift-b",
+    ),
+    (
+        Shortcut::SwapPane,
+        "Swap pane with the next one",
+        "ctrl-alt-shift-s",
+    ),
     // The TextBox, pasting, finding and the settings (see 30 to 32).
     (Shortcut::TextBox, "Show or hide the TextBox", "ctrl-alt-b"),
-    (Shortcut::TextBoxFocus, "Move the keys between the TextBox and the program", "ctrl-alt-j"),
-    (Shortcut::PasteOneLine, "Paste as one line", "ctrl-alt-shift-v"),
-    (Shortcut::PasteScreenshot, "Paste the last screenshot", "ctrl-alt-v"),
-    (Shortcut::FindInFolder, "Find text in this folder", "ctrl-alt-f"),
+    (
+        Shortcut::TextBoxFocus,
+        "Move the keys between the TextBox and the program",
+        "ctrl-alt-j",
+    ),
+    (
+        Shortcut::PasteOneLine,
+        "Paste as one line",
+        "ctrl-alt-shift-v",
+    ),
+    (
+        Shortcut::PasteScreenshot,
+        "Paste the last screenshot",
+        "ctrl-alt-v",
+    ),
+    (
+        Shortcut::FindInFolder,
+        "Find text in this folder",
+        "ctrl-alt-f",
+    ),
     (Shortcut::UndoSetting, "Undo the last setting change", ""),
     (Shortcut::ConfigDoctor, "Check the settings file", ""),
     // The canvas and layout templates (see 38 and 39).
     (Shortcut::Canvas, "Canvas layout on or off", "ctrl-alt-c"),
-    (Shortcut::CanvasOverview, "Overview of every pane", "ctrl-alt-q"),
+    (
+        Shortcut::CanvasOverview,
+        "Overview of every pane",
+        "ctrl-alt-q",
+    ),
     (Shortcut::Tidy, "Tidy panes into a grid", "ctrl-alt-u"),
-    (Shortcut::SaveLayout, "Save this layout as a template", "ctrl-alt-shift-l"),
+    (
+        Shortcut::SaveLayout,
+        "Save this layout as a template",
+        "ctrl-alt-shift-l",
+    ),
     (Shortcut::SelectLayout, "Start a saved layout", "ctrl-alt-l"),
     // The right sidebar and its panels (see 36).
-    (Shortcut::Dock(None), "Show or hide the right sidebar", "ctrl-alt-d"),
-    (Shortcut::Dock(Some(dock::Panel::Find)), "Search everywhere", "ctrl-alt-g"),
-    (Shortcut::Dock(Some(dock::Panel::Tasks)), "Task manager", "ctrl-alt-y"),
-    (Shortcut::Dock(Some(dock::Panel::Vault)), "Vault: past agent sessions", "ctrl-alt-h"),
-    (Shortcut::Dock(Some(dock::Panel::Inbox)), "Agent inbox", "ctrl-alt-i"),
-    (Shortcut::Dock(Some(dock::Panel::Todo)), "Todo list", "ctrl-alt-e"),
+    (
+        Shortcut::Dock(None),
+        "Show or hide the right sidebar",
+        "ctrl-alt-d",
+    ),
+    (
+        Shortcut::Dock(Some(dock::Panel::Find)),
+        "Search everywhere",
+        "ctrl-alt-g",
+    ),
+    (
+        Shortcut::Dock(Some(dock::Panel::Tasks)),
+        "Task manager",
+        "ctrl-alt-y",
+    ),
+    (
+        Shortcut::Dock(Some(dock::Panel::Vault)),
+        "Vault: past agent sessions",
+        "ctrl-alt-h",
+    ),
+    (
+        Shortcut::Dock(Some(dock::Panel::Inbox)),
+        "Agent inbox",
+        "ctrl-alt-i",
+    ),
+    (
+        Shortcut::Dock(Some(dock::Panel::Todo)),
+        "Todo list",
+        "ctrl-alt-e",
+    ),
     (Shortcut::Dock(Some(dock::Panel::Files)), "Files panel", ""),
-    (Shortcut::Dock(Some(dock::Panel::Sessions)), "Conversations panel", ""),
+    (
+        Shortcut::Dock(Some(dock::Panel::Sessions)),
+        "Conversations panel",
+        "",
+    ),
     (Shortcut::Dock(Some(dock::Panel::Feed)), "Feed panel", ""),
 ];
 
@@ -1593,11 +1850,17 @@ fn default_shortcut(keystroke: &Keystroke) -> Option<Shortcut> {
     if let Some(dir) = keys.strip_prefix("ctrl-alt-shift-").and_then(arrow) {
         return Some(Shortcut::MoveTab(dir));
     }
-    let number = keys.strip_prefix("ctrl-alt-").and_then(|n| n.parse::<usize>().ok());
+    let number = keys
+        .strip_prefix("ctrl-alt-")
+        .and_then(|n| n.parse::<usize>().ok());
     if let Some(number) = number {
-        return (1..=9).contains(&number).then(|| Shortcut::Workspace(number - 1));
+        return (1..=9)
+            .contains(&number)
+            .then(|| Shortcut::Workspace(number - 1));
     }
-    let number = keys.strip_prefix("ctrl-").and_then(|n| n.parse::<usize>().ok());
+    let number = keys
+        .strip_prefix("ctrl-")
+        .and_then(|n| n.parse::<usize>().ok());
     if let Some(number) = number
         && (1..=9).contains(&number)
     {
@@ -1962,8 +2225,15 @@ impl LiveChat {
         let (cell_w, cell_h) = self.cell_px;
         let width = u32::from(self.terminal.cols().unwrap_or(COLS)) * cell_w;
         let height = u32::from(self.terminal.rows().unwrap_or(ROWS)) * cell_h;
-        let button = if up { mouse::Button::Four } else { mouse::Button::Five };
-        let middle = mouse::Position { x: width as f32 / 2., y: height as f32 / 2. };
+        let button = if up {
+            mouse::Button::Four
+        } else {
+            mouse::Button::Five
+        };
+        let middle = mouse::Position {
+            x: width as f32 / 2.,
+            y: height as f32 / 2.,
+        };
 
         let once = self.mouse_bytes(mouse::Action::Press, button, middle, false);
         once.repeat(clicks)
@@ -2023,7 +2293,9 @@ impl LiveChat {
     /// Leaves the view at the newest lines.
     fn history_lines(&mut self) -> Vec<String> {
         let rows = self.all_rows();
-        rows.iter().map(|row| row.text.trim_end().to_string()).collect()
+        rows.iter()
+            .map(|row| row.text.trim_end().to_string())
+            .collect()
     }
 
     /// Every row the terminal still holds, oldest first. Leaves the view at the newest lines.
@@ -2059,7 +2331,10 @@ impl LiveChat {
     /// Ctrl+Shift+Up or Down: show the shell prompt above or below the top line, as the
     /// shell marked them (OSC 133). Below the last prompt is the newest line.
     fn jump_to_prompt(&mut self, up: bool) {
-        let top = self.terminal.scrollbar().map_or(0, |bar| bar.offset as usize);
+        let top = self
+            .terminal
+            .scrollbar()
+            .map_or(0, |bar| bar.offset as usize);
         let prompts = prompt_rows(&self.terminal);
 
         let place = match prompt_target(&prompts, top, up) {
@@ -2079,7 +2354,10 @@ impl LiveChat {
         let y = f32::from(spot.y - from.y) - cfg.pad_y;
         let row = (y / config::row_height()).max(0.) as usize;
         let cols = usize::from(self.terminal.cols().unwrap_or(COLS));
-        (col.min(cols - 1), row.min(self.screen.len().saturating_sub(1)))
+        (
+            col.min(cols - 1),
+            row.min(self.screen.len().saturating_sub(1)),
+        )
     }
 
     /// The mouse went down. A program that asked for the mouse hears it (the bytes come
@@ -2165,8 +2443,7 @@ impl LiveChat {
                     let held = event.pressed_button == Some(MouseButton::Left);
                     let ctrl = event.modifiers.control;
                     let _ = console.update(cx, |console, cx| {
-                        let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id)
-                        else {
+                        let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) else {
                             return;
                         };
 
@@ -2265,7 +2542,9 @@ impl LiveChat {
                         // copy-on-select: letting go of a pick copies it.
                         let picked = chat.picked().map(|pick| pick.text.clone());
                         if let (true, Some(text)) = (config::now().copy_on_select, picked) {
-                            cx.write_to_clipboard(ClipboardItem::new_string(comforts::copy_text(text)));
+                            cx.write_to_clipboard(ClipboardItem::new_string(comforts::copy_text(
+                                text,
+                            )));
                         }
                     }
                 }),
@@ -2287,7 +2566,10 @@ impl LiveChat {
 
         // Each row is one line of text drawn in pieces, each with its own colors.
         let picked = self.picked();
-        let top = self.terminal.scrollbar().map_or(0, |bar| bar.offset as usize);
+        let top = self
+            .terminal
+            .scrollbar()
+            .map_or(0, |bar| bar.offset as usize);
         let rows = self.screen.iter().enumerate().map(|(y, row)| {
             let range = picked.and_then(|pick| selected_bytes(row, y, pick.from, pick.to));
 
@@ -2308,9 +2590,15 @@ impl LiveChat {
 
         // Pictures lie over the text, at their cells (see 27).
         let cell = (media::cell_width(), config::row_height());
-        let pictures = self.reader.pics.views((cfg.pad_x, cfg.pad_y), cell, self.cell_px.0 as f32);
+        let pictures = self
+            .reader
+            .pics
+            .views((cfg.pad_x, cfg.pad_y), cell, self.cell_px.0 as f32);
 
-        screen.children(rows).children(pictures).children(self.scroll_bar(cx))
+        screen
+            .children(rows)
+            .children(pictures)
+            .children(self.scroll_bar(cx))
     }
 }
 
@@ -2328,7 +2616,11 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 fn dropped_paths(paths: &[PathBuf]) -> String {
     let quoted = paths.iter().map(|path| {
         let path = path.display().to_string();
-        if path.contains(' ') { format!("\"{path}\"") } else { path }
+        if path.contains(' ') {
+            format!("\"{path}\"")
+        } else {
+            path
+        }
     });
 
     quoted.collect::<Vec<_>>().join(" ")
@@ -2341,7 +2633,10 @@ fn prompt_rows(terminal: &Terminal) -> Vec<usize> {
     let starts_prompt = |y: usize| {
         let point = TermPoint::Screen(PointCoordinate { x: 0, y: y as u32 });
         let row = terminal.grid_ref(point).and_then(|cell| cell.row());
-        matches!(row.and_then(|row| row.semantic_prompt()), Ok(RowSemanticPrompt::Prompt))
+        matches!(
+            row.and_then(|row| row.semantic_prompt()),
+            Ok(RowSemanticPrompt::Prompt)
+        )
     };
 
     (0..total).filter(|&y| starts_prompt(y)).collect()
@@ -2377,7 +2672,11 @@ fn answers_no(screen: &[ScreenRow], key: &str) -> bool {
         let Some((number, label)) = answer.split_once(". ") else {
             return false;
         };
-        let chosen = if key == "enter" { picked } else { number == key };
+        let chosen = if key == "enter" {
+            picked
+        } else {
+            number == key
+        };
         chosen && (label == "No" || label.starts_with("No,"))
     })
 }
@@ -2433,7 +2732,12 @@ struct Rect {
 
 /// The room inside an area `w` by `h`, after the gap around its edge.
 fn room(w: f32, h: f32) -> Rect {
-    Rect { x: GAP, y: GAP, w: w - 2. * GAP, h: h - 2. * GAP }
+    Rect {
+        x: GAP,
+        y: GAP,
+        w: w - 2. * GAP,
+        h: h - 2. * GAP,
+    }
 }
 
 /// How many terminal columns and rows fit inside a box of this size.
@@ -2457,9 +2761,18 @@ fn grid_rects(panes: &[u64], area_w: f32, area_h: f32) -> Vec<(u64, Rect)> {
     let place = |index: usize| {
         let col = (index % across) as f32;
         let row = (index / across) as f32;
-        Rect { x: GAP + col * (w + GAP), y: GAP + row * (h + GAP), w, h }
+        Rect {
+            x: GAP + col * (w + GAP),
+            y: GAP + row * (h + GAP),
+            w,
+            h,
+        }
     };
-    panes.iter().enumerate().map(|(index, &id)| (id, place(index))).collect()
+    panes
+        .iter()
+        .enumerate()
+        .map(|(index, &id)| (id, place(index)))
+        .collect()
 }
 
 // 8b. Splits
@@ -2527,7 +2840,12 @@ impl Node {
             Node::Pane(id) if *id == target => {
                 let (old, new) = (Box::new(Node::Pane(target)), Box::new(Node::Pane(new)));
                 let (first, second) = if before { (new, old) } else { (old, new) };
-                *self = Node::Split { across, share: 0.5, first, second };
+                *self = Node::Split {
+                    across,
+                    share: 0.5,
+                    first,
+                    second,
+                };
             }
             Node::Pane(_) => {}
             Node::Split { first, second, .. } => {
@@ -2539,14 +2857,25 @@ impl Node {
 
     /// Take a pane out; the part beside it takes its room. None when nothing is left.
     fn remove(self, gone: u64) -> Option<Node> {
-        let Node::Split { across, share, first, second } = self else {
+        let Node::Split {
+            across,
+            share,
+            first,
+            second,
+        } = self
+        else {
             return (self != Node::Pane(gone)).then_some(self);
         };
 
         match ((*first).remove(gone), (*second).remove(gone)) {
             (Some(first), Some(second)) => {
                 let (first, second) = (Box::new(first), Box::new(second));
-                Some(Node::Split { across, share, first, second })
+                Some(Node::Split {
+                    across,
+                    share,
+                    first,
+                    second,
+                })
             }
             (one, other) => one.or(other),
         }
@@ -2556,7 +2885,13 @@ impl Node {
     /// like Windows Terminal. A step is `step_px` pixels of the split's `room`, or a twentieth
     /// of it when none is given. Says whether there was one.
     fn resize(&mut self, pane: u64, dir: Dir, step_px: Option<f32>, room: Rect) -> bool {
-        let Node::Split { across, share, first, second } = self else {
+        let Node::Split {
+            across,
+            share,
+            first,
+            second,
+        } = self
+        else {
             return false;
         };
 
@@ -2582,7 +2917,12 @@ impl Node {
     fn rects(&self, room: Rect, out: &mut Vec<(u64, Rect)>) {
         match self {
             Node::Pane(id) => out.push((*id, room)),
-            Node::Split { across, share, first, second } => {
+            Node::Split {
+                across,
+                share,
+                first,
+                second,
+            } => {
                 let (one, two) = halves(room, *across, *share);
                 first.rects(one, out);
                 second.rects(two, out);
@@ -2592,18 +2932,37 @@ impl Node {
 
     /// Every divider inside `room`. `path` is the turns taken from the top to get here.
     fn dividers(&self, room: Rect, path: &mut Vec<bool>, out: &mut Vec<Divider>) {
-        let Node::Split { across, share, first, second } = self else {
+        let Node::Split {
+            across,
+            share,
+            first,
+            second,
+        } = self
+        else {
             return;
         };
         let (one, two) = halves(room, *across, *share);
 
         // The strip is the gap between the two parts.
         let strip = if *across {
-            Rect { x: one.x + one.w, w: GAP, ..room }
+            Rect {
+                x: one.x + one.w,
+                w: GAP,
+                ..room
+            }
         } else {
-            Rect { y: one.y + one.h, h: GAP, ..room }
+            Rect {
+                y: one.y + one.h,
+                h: GAP,
+                ..room
+            }
         };
-        out.push(Divider { path: path.clone(), room, across: *across, strip });
+        out.push(Divider {
+            path: path.clone(),
+            room,
+            across: *across,
+            strip,
+        });
 
         path.push(false);
         first.dividers(one, path, out);
@@ -2623,7 +2982,11 @@ impl Node {
             return None;
         };
 
-        if second_part { second.at(rest) } else { first.at(rest) }
+        if second_part {
+            second.at(rest)
+        } else {
+            first.at(rest)
+        }
     }
 }
 
@@ -2631,11 +2994,19 @@ impl Node {
 fn halves(room: Rect, across: bool, share: f32) -> (Rect, Rect) {
     if across {
         let w = (room.w - GAP) * share;
-        let second = Rect { x: room.x + w + GAP, w: room.w - GAP - w, ..room };
+        let second = Rect {
+            x: room.x + w + GAP,
+            w: room.w - GAP - w,
+            ..room
+        };
         (Rect { w, ..room }, second)
     } else {
         let h = (room.h - GAP) * share;
-        let second = Rect { y: room.y + h + GAP, h: room.h - GAP - h, ..room };
+        let second = Rect {
+            y: room.y + h + GAP,
+            h: room.h - GAP - h,
+            ..room
+        };
         (Rect { h, ..room }, second)
     }
 }
@@ -2682,7 +3053,12 @@ fn equal_parts(mut parts: Vec<Node>, across: bool) -> Option<Node> {
     let first = Box::new(parts.remove(0));
     let share = 1. / (parts.len() + 1) as f32;
     let second = Box::new(equal_parts(parts, across)?);
-    Some(Node::Split { across, share, first, second })
+    Some(Node::Split {
+        across,
+        share,
+        first,
+        second,
+    })
 }
 
 /// The pane next to `from` toward `dir`. Panes that line up with it come first, then the
@@ -2711,7 +3087,9 @@ fn neighbor(places: &[(u64, Rect)], from: u64, dir: Dir) -> Option<u64> {
     });
 
     let nearest = |a: &(u64, bool, f32), b: &(u64, bool, f32)| {
-        (a.1, a.2).partial_cmp(&(b.1, b.2)).unwrap_or(std::cmp::Ordering::Equal)
+        (a.1, a.2)
+            .partial_cmp(&(b.1, b.2))
+            .unwrap_or(std::cmp::Ordering::Equal)
     };
     candidates.min_by(nearest).map(|(id, _, _)| id)
 }
@@ -2739,7 +3117,10 @@ fn neighbor_back(
         here.x < place.x + place.w && place.x < here.x + here.w
     };
 
-    Some(back.filter(|(_, place)| lined_up(place)).map_or(found, |(id, _)| *id))
+    Some(
+        back.filter(|(_, place)| lined_up(place))
+            .map_or(found, |(id, _)| *id),
+    )
 }
 
 // 8c. Workspaces
@@ -2809,7 +3190,10 @@ impl Workspace {
     /// The name to save: the one given, or a numbered one (a plain folder name is made again
     /// from the folder).
     fn saved_name(&self) -> Option<SharedString> {
-        let numbered = self.auto_name.clone().filter(|auto| auto.as_ref() != folder_name(&self.folder));
+        let numbered = self
+            .auto_name
+            .clone()
+            .filter(|auto| auto.as_ref() != folder_name(&self.folder));
         self.name.clone().or(numbered)
     }
 
@@ -2868,10 +3252,13 @@ impl Workspace {
     fn tile(&mut self, pane: u64, w: f32, h: f32) {
         self.zoomed = None;
         let area = |place: &Rect| place.w * place.h;
-        let biggest = self
-            .places(w, h)
-            .into_iter()
-            .reduce(|big, next| if area(&next.1) > area(&big.1) { next } else { big });
+        let biggest = self.places(w, h).into_iter().reduce(|big, next| {
+            if area(&next.1) > area(&big.1) {
+                next
+            } else {
+                big
+            }
+        });
 
         match &mut self.layout {
             Layout::Grid(panes) => panes.push(pane),
@@ -2943,7 +3330,11 @@ impl Workspace {
 /// one shown gives its own back (or its first pane). A number past the end does nothing.
 /// Ctrl+Alt+1 to 8 pick that workspace (0 to 7), and Ctrl+Alt+9 (8) the last, as in cmux.
 fn workspace_slot(index: usize, count: usize) -> usize {
-    if index == 8 { count.saturating_sub(1) } else { index }
+    if index == 8 {
+        count.saturating_sub(1)
+    } else {
+        index
+    }
 }
 
 fn switch_workspace(
@@ -3006,7 +3397,9 @@ impl Lane {
     }
 
     fn from_label(label: &str) -> Option<Lane> {
-        [Lane::Todo, Lane::Doing, Lane::Done].into_iter().find(|lane| lane.label() == label)
+        [Lane::Todo, Lane::Doing, Lane::Done]
+            .into_iter()
+            .find(|lane| lane.label() == label)
     }
 
     /// The lane after `lane`: To do, Doing, Done, then none, then To do again.
@@ -3113,14 +3506,19 @@ impl AiConsole {
         let look = &mut self.workspaces[self.active].look;
         look.pinned = !look.pinned;
 
-        self.workspaces.sort_by_key(|workspace| !workspace.look.pinned);
+        self.workspaces
+            .sort_by_key(|workspace| !workspace.look.pinned);
         self.active = self.workspace_index(shown).unwrap_or(0);
     }
 
     /// Alt+1 to Alt+9: the keys go to that pane of the workspace on screen; 9 is the last.
     fn focus_pane_number(&mut self, number: usize) {
         let panes = self.workspaces[self.active].panes();
-        let pane = if number == 8 { panes.last() } else { panes.get(number) };
+        let pane = if number == 8 {
+            panes.last()
+        } else {
+            panes.get(number)
+        };
         if let Some(&pane) = pane {
             self.focus_chat(pane);
         }
@@ -3132,7 +3530,9 @@ impl AiConsole {
         if panes.is_empty() {
             return;
         }
-        let at = self.focused.and_then(|id| panes.iter().position(|&pane| pane == id));
+        let at = self
+            .focused
+            .and_then(|id| panes.iter().position(|&pane| pane == id));
         let step = if next { 1 } else { panes.len() - 1 };
         let to = at.map_or(0, |at| (at + step) % panes.len());
         if let Some(&pane) = panes.get(to) {
@@ -3147,7 +3547,11 @@ impl AiConsole {
                 || self.web.get(id).is_some()
                 || self.panels.get(id).is_some()
         };
-        let to = if forward { self.trail.forward(alive) } else { self.trail.back(alive) };
+        let to = if forward {
+            self.trail.forward(alive)
+        } else {
+            self.trail.back(alive)
+        };
         if let Some(pane) = to {
             self.focus_chat(pane);
         }
@@ -3238,7 +3642,9 @@ const SMALL: Face = (".SystemUIFont", 12.);
 /// style only clipped a name (checked on the rig), so the cut is made before drawing.
 fn ellipsized(text: &str, width: Pixels, face: Face, cx: &App) -> String {
     let mut wrapper = cx.text_system().line_wrapper(font(face.0), px(face.1));
-    wrapper.truncate_line(text.to_string().into(), width, "…", &mut Vec::new()).to_string()
+    wrapper
+        .truncate_line(text.to_string().into(), width, "…", &mut Vec::new())
+        .to_string()
 }
 
 /// `text` cut to `lines` lines of `width`, the last ending in "…" when there was more. The
@@ -3253,7 +3659,10 @@ fn clamped(text: &str, lines: usize, width: Pixels, face: Face, cx: &App) -> Str
 
     // Everything before the last allowed line stays; that line and the rest become one line.
     let at = breaks[lines - 2];
-    let (kept, rest) = (text.get(..at).unwrap_or_default(), text.get(at..).unwrap_or(text));
+    let (kept, rest) = (
+        text.get(..at).unwrap_or_default(),
+        text.get(at..).unwrap_or(text),
+    );
     format!("{kept}{}", ellipsized(rest, width, face, cx))
 }
 
@@ -3317,7 +3726,13 @@ impl Node {
     /// cmux's Equalize splits: each split shares its room by how many parts each side has
     /// that way, so a row of three gets thirds, not a half and two quarters.
     fn equalize(&mut self) {
-        let Node::Split { across, share, first, second } = self else {
+        let Node::Split {
+            across,
+            share,
+            first,
+            second,
+        } = self
+        else {
             return;
         };
         let (one, two) = (first.parts(*across), second.parts(*across));
@@ -3330,9 +3745,12 @@ impl Node {
     /// How many parts it has side by side (`across`) or stacked.
     fn parts(&self, across: bool) -> usize {
         match self {
-            Node::Split { across: same, first, second, .. } if *same == across => {
-                first.parts(across) + second.parts(across)
-            }
+            Node::Split {
+                across: same,
+                first,
+                second,
+                ..
+            } if *same == across => first.parts(across) + second.parts(across),
             _ => 1,
         }
     }
@@ -3356,13 +3774,18 @@ impl Workspace {
 
     /// Every chat in it, pane by pane, each pane's tabs in order.
     fn chats(&self) -> Vec<u64> {
-        self.panes().into_iter().flat_map(|pane| self.tabs_of(pane)).collect()
+        self.panes()
+            .into_iter()
+            .flat_map(|pane| self.tabs_of(pane))
+            .collect()
     }
 
     /// The tab shown by the pane that holds `chat`. None when no pane here holds it.
     fn shown_of(&self, chat: u64) -> Option<u64> {
         let panes = self.panes();
-        self.tabs_of(chat).into_iter().find(|tab| panes.contains(tab))
+        self.tabs_of(chat)
+            .into_iter()
+            .find(|tab| panes.contains(tab))
     }
 
     /// Hand a pane's place, zoom and remembered focus from one tab to another, both ways.
@@ -3374,7 +3797,8 @@ impl Workspace {
 
     /// Keep a pane's new list of tabs, or none when one tab is left.
     fn set_tabs(&mut self, tabs: Vec<u64>) {
-        self.tabs.retain(|old| !old.iter().any(|id| tabs.contains(id)));
+        self.tabs
+            .retain(|old| !old.iter().any(|id| tabs.contains(id)));
         if tabs.len() > 1 {
             self.tabs.push(tabs);
         }
@@ -3635,7 +4059,10 @@ impl AiConsole {
             panels: panel::Panels::default(),
             alerts,
             number,
-            handle: window.window_handle().downcast().expect("the window shows an AiConsole"),
+            handle: window
+                .window_handle()
+                .downcast()
+                .expect("the window shows an AiConsole"),
             leaving: None,
             leave_ok: false,
             update: None,
@@ -3776,7 +4203,10 @@ impl AiConsole {
             }
         };
         let body = live.last.to_string();
-        let agent = AgentNews { kind: hook_agent(json), category };
+        let agent = AgentNews {
+            kind: hook_agent(json),
+            category,
+        };
         self.bump_for_chat(chat, true);
         self.deliver(chat, title, body, Some(agent));
     }
@@ -3825,7 +4255,10 @@ impl AiConsole {
             loop {
                 // Chats that ended need no more looking.
                 let Ok(targets) = this.update(cx, |console, _| {
-                    let live = console.chats.iter().filter(|chat| chat.status != Status::Ended);
+                    let live = console
+                        .chats
+                        .iter()
+                        .filter(|chat| chat.status != Status::Ended);
                     live.map(|chat| (chat.id, chat.info.pid, chat.info.folder.clone()))
                         .collect::<Vec<_>>()
                 }) else {
@@ -3840,8 +4273,7 @@ impl AiConsole {
                 let _ = this.update(cx, |console, cx| {
                     let mut changed = false;
                     for (id, git, ports) in found {
-                        let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id)
-                        else {
+                        let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) else {
                             continue;
                         };
                         changed |= chat.info.set(git, ports);
@@ -3871,7 +4303,9 @@ impl AiConsole {
             let _ = this.update(cx, |console, cx| {
                 console.connections = answers;
 
-                let none_ready = answers.iter().all(|&answer| answer != Connection::Connected);
+                let none_ready = answers
+                    .iter()
+                    .all(|&answer| answer != Connection::Connected);
                 if at_open && none_ready {
                     console.start_setup(cx);
                 }
@@ -3962,13 +4396,21 @@ impl AiConsole {
 
     /// `open_terminal` with a side: the second flag puts the new pane left or above.
     /// Gives the new pane's id, or None when it could not start.
-    fn open_terminal_at(&mut self, split: Option<(bool, bool)>, cx: &mut Context<Self>) -> Option<u64> {
+    fn open_terminal_at(
+        &mut self,
+        split: Option<(bool, bool)>,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         let workspace = &self.workspaces[self.active];
         let folder = workspace.folder.clone();
         let target = self.focused.filter(|id| workspace.panes().contains(id));
 
         let (words, shell, name) = match &workspace.remote {
-            Some(remote) => (self.ssh_command(remote, self.next_id), "ssh", remote.target.clone()),
+            Some(remote) => (
+                self.ssh_command(remote, self.next_id),
+                "ssh",
+                remote.target.clone(),
+            ),
             None => {
                 let (words, shell) = shell_command();
                 (words, shell, folder_name(&folder))
@@ -3996,7 +4438,9 @@ impl AiConsole {
 
     /// Where a workspace is in the list now.
     fn workspace_index(&self, id: u64) -> Option<usize> {
-        self.workspaces.iter().position(|workspace| workspace.id == id)
+        self.workspaces
+            .iter()
+            .position(|workspace| workspace.id == id)
     }
 
     /// Bring a workspace on screen, with the keys going to the pane that last had them.
@@ -4017,7 +4461,11 @@ impl AiConsole {
     /// Send the keys to a chat, bringing its workspace on screen and its tab to the front. If
     /// another pane of it is zoomed, the zoom ends so the chat shows.
     fn focus_chat(&mut self, chat: u64) {
-        let Some(index) = self.workspaces.iter().position(|w| w.chats().contains(&chat)) else {
+        let Some(index) = self
+            .workspaces
+            .iter()
+            .position(|w| w.chats().contains(&chat))
+        else {
             return;
         };
         self.switch_to(index);
@@ -4059,7 +4507,9 @@ impl AiConsole {
         };
 
         // Going back the way it came returns to the pane it left (see neighbor_back).
-        let came_from = self.came.filter(|&(_, to, went)| to == from && went.opposite() == dir);
+        let came_from = self
+            .came
+            .filter(|&(_, to, went)| to == from && went.opposite() == dir);
         let places = workspace.places(w, h);
         if let Some(next) = neighbor_back(&places, from, dir, came_from.map(|(prev, _, _)| prev)) {
             workspace.zoomed = None;
@@ -4214,7 +4664,12 @@ impl AiConsole {
                 }
             }
             Shortcut::MarkAllRead => {
-                let unread: Vec<u64> = self.chats.iter().filter(|c| c.unread > 0).map(|c| c.id).collect();
+                let unread: Vec<u64> = self
+                    .chats
+                    .iter()
+                    .filter(|c| c.unread > 0)
+                    .map(|c| c.id)
+                    .collect();
                 unread.into_iter().for_each(|id| self.mark_read(id));
             }
             Shortcut::ClearNotifications => {
@@ -4236,7 +4691,11 @@ impl AiConsole {
             }
             Shortcut::ReopenWorkspace => self.reopen_workspace(cx),
             Shortcut::MoveWorkspace(up) => {
-                let to = if up { self.active.saturating_sub(1) } else { self.active + 1 };
+                let to = if up {
+                    self.active.saturating_sub(1)
+                } else {
+                    self.active + 1
+                };
                 self.move_workspace(self.active, to.min(count - 1));
             }
             Shortcut::Flash => self.flash_focused(cx),
@@ -4406,14 +4865,21 @@ impl AiConsole {
             ("CMUX_SURFACE_ID", id.to_string()),
             ("CMUX_WORKSPACE_ID", workspace.to_string()),
             ("TERM_PROGRAM", "aiconsole".to_string()),
-            ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION").to_string()),
+            (
+                "TERM_PROGRAM_VERSION",
+                env!("CARGO_PKG_VERSION").to_string(),
+            ),
             // Ghostty draws every color, so programs may use all of them.
             ("COLORTERM", "truecolor".to_string()),
             ("TERM", "xterm-256color".to_string()),
         ];
         // The ports this workspace may use, as cmux hands them out (see 30.4).
         let look = comforts::current();
-        let slot = self.workspaces.iter().position(|w| w.id == workspace).unwrap_or(0);
+        let slot = self
+            .workspaces
+            .iter()
+            .position(|w| w.id == workspace)
+            .unwrap_or(0);
         if let Some((first, last)) = comforts::port_slice(look.port_base, look.port_range, slot) {
             env.push(("CMUX_PORT", first.to_string()));
             env.push(("CMUX_PORT_END", last.to_string()));
@@ -4430,7 +4896,11 @@ impl AiConsole {
     /// Way 2, the doorbell: a task that sleeps until the chat's threads ring, so the window
     /// never waits on Claude and never freezes. A reconnect starts a new one.
     fn watch_chat(&mut self, id: u64, output: Receiver<Ring>, cx: &mut Context<Self>) {
-        let generation = self.chats.iter().find(|chat| chat.id == id).map_or(0, |chat| chat.generation);
+        let generation = self
+            .chats
+            .iter()
+            .find(|chat| chat.id == id)
+            .map_or(0, |chat| chat.generation);
         cx.spawn(async move |this, cx| {
             let mut last_feed: Option<Instant> = None;
             while let Ok(first) = output.recv().await {
@@ -4523,7 +4993,11 @@ impl AiConsole {
             let last = self.workspaces[self.active].panes().last().copied();
             self.focused = shown.or(last);
         }
-        if self.renaming.as_ref().is_some_and(|(renaming, _)| *renaming == id) {
+        if self
+            .renaming
+            .as_ref()
+            .is_some_and(|(renaming, _)| *renaming == id)
+        {
             self.renaming = None;
         }
 
@@ -4664,7 +5138,10 @@ impl AiConsole {
 
         // Ctrl+C with letters picked copies them. With none, it goes to the program as usual.
         let picked = chat.picked().map(|pick| pick.text.clone());
-        if keystroke.modifiers.control && keystroke.key == "c" && let Some(text) = picked {
+        if keystroke.modifiers.control
+            && keystroke.key == "c"
+            && let Some(text) = picked
+        {
             cx.write_to_clipboard(ClipboardItem::new_string(comforts::copy_text(text)));
             chat.selection = None;
             return;
@@ -4732,7 +5209,9 @@ impl AiConsole {
         let palette = self.palette_button(cx);
 
         // Minimal mode has no top bar, so its ☰ sits here (see 29).
-        let menu_button = sidebar::current().minimal.then(|| self.sidebar_menu_button(cx));
+        let menu_button = sidebar::current()
+            .minimal
+            .then(|| self.sidebar_menu_button(cx));
 
         let top = if open {
             let first = div()
@@ -4756,7 +5235,13 @@ impl AiConsole {
                 .child(new_terminal)
                 .child(new_workspace);
             let third = div().flex().text_sm().child(new_browser.flex_1());
-            div().flex().flex_col().gap_2().child(first).child(second).child(third)
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(first)
+                .child(second)
+                .child(third)
         } else {
             // Less padding, so ">_" fits on one line in the narrow sidebar.
             div()
@@ -4770,7 +5255,11 @@ impl AiConsole {
                 .child(new_browser.px_1())
         };
 
-        let width = if open { sidebar_open_width() } else { SIDEBAR_CLOSED };
+        let width = if open {
+            sidebar_open_width()
+        } else {
+            SIDEBAR_CLOSED
+        };
 
         // flex_none keeps the width when the right side has a long line, like an error.
         div()
@@ -4822,7 +5311,11 @@ impl AiConsole {
         let open = self.sidebar_open;
         let active = index == self.active;
         let own = workspace.look.color;
-        let rail = own.unwrap_or(if active { 0x388bfd } else { row_background(false) });
+        let rail = own.unwrap_or(if active {
+            0x388bfd
+        } else {
+            row_background(false)
+        });
 
         let head = div()
             .id(("workspace", id))
@@ -4851,19 +5344,24 @@ impl AiConsole {
             )
             // Dragged onto another row, a workspace takes that row's place.
             .on_drag(
-                DraggedWorkspace { id: workspace_id, label: workspace.title() },
+                DraggedWorkspace {
+                    id: workspace_id,
+                    label: workspace.title(),
+                },
                 |dragged, _, _, cx| cx.new(|_| dragged.clone()),
             )
             .drag_over::<DraggedWorkspace>(|style, _, _, _| style.bg(rgb(SELECTED)))
-            .on_drop(cx.listener(move |console, dragged: &DraggedWorkspace, window, cx| {
-                let from = console.workspace_index(dragged.id);
-                let to = console.workspace_index(workspace_id);
-                if let (Some(from), Some(to)) = (from, to) {
-                    console.move_workspace(from, to);
-                }
-                window.focus(&console.focus);
-                cx.notify();
-            }));
+            .on_drop(
+                cx.listener(move |console, dragged: &DraggedWorkspace, window, cx| {
+                    let from = console.workspace_index(dragged.id);
+                    let to = console.workspace_index(workspace_id);
+                    if let (Some(from), Some(to)) = (from, to) {
+                        console.move_workspace(from, to);
+                    }
+                    window.focus(&console.focus);
+                    cx.notify();
+                }),
+            );
 
         // Like cmux, the row shows a badge while any of its panes has an unread notice.
         let unread = self.unread_in(workspace);
@@ -4880,7 +5378,10 @@ impl AiConsole {
                 room += SIGN_ROW_WIDTH;
             }
             let pin = workspace.look.pinned.then(|| {
-                div().flex_none().text_color(rgb(Status::NeedsYou.color())).child("★")
+                div()
+                    .flex_none()
+                    .text_color(rgb(Status::NeedsYou.color()))
+                    .child("★")
             });
             // An SSH workspace says so on its row.
             let ssh = workspace.remote.is_some().then(sidebar::ssh_tag);
@@ -4902,14 +5403,16 @@ impl AiConsole {
                         cx.notify();
                     },
                 )))
-                .child(icon(("close-workspace", id), "×", CLOSE_HOVER).on_click(cx.listener(
-                    move |console, _, window, cx| {
-                        console.ask_close_workspace(workspace_id, cx);
-                        window.focus(&console.focus);
-                        cx.stop_propagation();
-                        cx.notify();
-                    },
-                )))
+                .child(
+                    icon(("close-workspace", id), "×", CLOSE_HOVER).on_click(cx.listener(
+                        move |console, _, window, cx| {
+                            console.ask_close_workspace(workspace_id, cx);
+                            window.focus(&console.focus);
+                            cx.stop_propagation();
+                            cx.notify();
+                        },
+                    )),
+                )
         } else {
             let letter: String = workspace.title().chars().take(1).collect();
             head.justify_center().child(letter)
@@ -4946,14 +5449,23 @@ impl AiConsole {
             .collect();
 
         let detail = open.then(|| self.workspace_detail(workspace, cx)).flatten();
-        div().flex().flex_col().gap_1().child(head).children(detail).children(panes)
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(head)
+            .children(detail)
+            .children(panes)
     }
 
     /// The line under a workspace's title: its status lane and its description, or the
     /// description as it is typed.
     fn workspace_detail(&self, workspace: &Workspace, cx: &App) -> Option<Div> {
         let look = &workspace.look;
-        let typing = self.describing.as_ref().filter(|(id, _)| *id == workspace.id);
+        let typing = self
+            .describing
+            .as_ref()
+            .filter(|(id, _)| *id == workspace.id);
         if look.note.is_empty() && look.lane.is_none() && typing.is_none() {
             return None;
         }
@@ -4962,7 +5474,10 @@ impl AiConsole {
         }
 
         let tag = look.lane.map(|lane| {
-            div().flex_none().text_color(rgb(lane.color())).child(lane.label())
+            div()
+                .flex_none()
+                .text_color(rgb(lane.color()))
+                .child(lane.label())
         });
         let room = detail_width() - if look.lane.is_some() { LANE_WIDTH } else { 0. };
 
@@ -4973,7 +5488,12 @@ impl AiConsole {
                 .border_1()
                 .border_color(rgb(0x388bfd))
                 .text_color(rgb(TEXT))
-                .child(sidebar::tail_fit(&format!("{typed}▏"), px(room - 10.), SMALL, cx)),
+                .child(sidebar::tail_fit(
+                    &format!("{typed}▏"),
+                    px(room - 10.),
+                    SMALL,
+                    cx,
+                )),
             None => {
                 let note = ellipsized(&look.note, px(room), SMALL, cx);
                 div().flex_1().text_color(rgb(0x8b949e)).child(note)
@@ -5074,7 +5594,10 @@ impl AiConsole {
 
         // The invisible canvas tells where the area starts in the window, for dragging.
         let panes_at = self.panes_at.clone();
-        let place = canvas(move |bounds, _, _| panes_at.set(bounds.origin), |_, _, _, _| {});
+        let place = canvas(
+            move |bounds, _, _| panes_at.set(bounds.origin),
+            |_, _, _, _| {},
+        );
 
         div()
             .id("panes")
@@ -5115,10 +5638,18 @@ impl AiConsole {
             look.border.unwrap_or(0x30363d)
         };
         // An unread notice puts a thicker, brighter ring on the box.
-        let (border, ring) = if chat.unread > 0 { (RING, true) } else { (border, false) };
+        let (border, ring) = if chat.unread > 0 {
+            (RING, true)
+        } else {
+            (border, false)
+        };
         // trigger-flash lights the box for a moment.
         let flashing = chat.flashed.is_some_and(|at| at.elapsed() < cli::FLASH);
-        let (border, ring) = if flashing { (0xffd33d, true) } else { (border, ring) };
+        let (border, ring) = if flashing {
+            (0xffd33d, true)
+        } else {
+            (border, ring)
+        };
 
         // The panes he is not typing in are dimmed, while there is more than one.
         let dim = self.focused != Some(id) && self.workspaces[self.active].panes().len() > 1;
@@ -5177,7 +5708,10 @@ impl AiConsole {
             .border_b_1()
             .border_color(rgb(0x30363d))
             .text_color(rgb(0x8b949e))
-            .on_mouse_down(MouseButton::Right, Self::right_click(menu::Target::Pane(id), cx))
+            .on_mouse_down(
+                MouseButton::Right,
+                Self::right_click(menu::Target::Pane(id), cx),
+            )
             .child(title)
             .children(signs)
             .child(self.new_tab_icon(id, cx))
@@ -5188,15 +5722,19 @@ impl AiConsole {
 
         // A picture behind the pane, when the settings name one (see 30).
         let look_now = comforts::current();
-        let wall = look_now.image.clone().filter(|path| path.is_file()).map(|path| {
-            gpui::img(path)
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .object_fit(gpui::ObjectFit::Cover)
-                .opacity(look_now.image_opacity)
-        });
+        let wall = look_now
+            .image
+            .clone()
+            .filter(|path| path.is_file())
+            .map(|path| {
+                gpui::img(path)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .opacity(look_now.image_opacity)
+            });
 
         div()
             .id(("box", id as usize))
@@ -5242,23 +5780,27 @@ impl AiConsole {
                 cx.notify();
             }))
             // A past session from the vault, let go here, continues in this pane.
-            .on_drop(cx.listener(move |console, dragged: &dock::DraggedSession, _, cx| {
-                console.resume_dropped(dragged, id, cx);
-                cx.notify();
-            }))
+            .on_drop(
+                cx.listener(move |console, dragged: &dock::DraggedSession, _, cx| {
+                    console.resume_dropped(dragged, id, cx);
+                    cx.notify();
+                }),
+            )
             .on_click(cx.listener(move |console, _, window, cx| {
                 console.focused = Some(id);
                 console.dock.typing = false;
                 window.focus(&console.focus);
                 cx.notify();
             }))
-            .on_scroll_wheel(cx.listener(move |console, event: &ScrollWheelEvent, _, cx| {
-                let pixels = event.delta.pixel_delta(px(config::row_height())).y;
-                if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
-                    chat.scroll(f32::from(pixels));
-                }
-                cx.notify();
-            }))
+            .on_scroll_wheel(
+                cx.listener(move |console, event: &ScrollWheelEvent, _, cx| {
+                    let pixels = event.delta.pixel_delta(px(config::row_height())).y;
+                    if let Some(chat) = console.chats.iter_mut().find(|chat| chat.id == id) {
+                        chat.scroll(f32::from(pixels));
+                    }
+                    cx.notify();
+                }),
+            )
     }
 
     fn folder_picker(&self, folders: &[PathBuf], cx: &mut Context<Self>) -> Div {
@@ -5281,11 +5823,10 @@ impl AiConsole {
             })
             .collect();
 
-        let other = button("other-folder", "Other folder…").on_click(cx.listener(
-            |console, _, _, cx| {
+        let other =
+            button("other-folder", "Other folder…").on_click(cx.listener(|console, _, _, cx| {
                 console.pick_other_folder(cx);
-            },
-        ));
+            }));
 
         div()
             .flex()
@@ -5306,13 +5847,12 @@ impl AiConsole {
             .map(|(tool, connection)| self.model_group(tool, connection, folder, cx))
             .collect();
 
-        let connect = button("connect", "Connect tools…").on_click(cx.listener(
-            |console, _, window, cx| {
+        let connect =
+            button("connect", "Connect tools…").on_click(cx.listener(|console, _, window, cx| {
                 console.start_setup(cx);
                 window.focus(&console.focus);
                 cx.notify();
-            },
-        ));
+            }));
 
         div()
             .flex()
@@ -5400,14 +5940,15 @@ impl AiConsole {
     fn notes_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         // The panel lies over the panes, so each button keeps its click from the pane
         // under it (the × sits right on a pane's ×).
-        let clear = button("notes-clear", "Clear all").on_click(cx.listener(|console, _, _, cx| {
-            console.notes.clear();
-            for chat in &mut console.chats {
-                chat.unread = 0;
-            }
-            cx.stop_propagation();
-            cx.notify();
-        }));
+        let clear =
+            button("notes-clear", "Clear all").on_click(cx.listener(|console, _, _, cx| {
+                console.notes.clear();
+                for chat in &mut console.chats {
+                    chat.unread = 0;
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
         let close = button("notes-close", "×").on_click(cx.listener(|console, _, _, cx| {
             console.notes_open = false;
             cx.stop_propagation();
@@ -5429,7 +5970,11 @@ impl AiConsole {
             .map(|(index, note)| {
                 let chat = note.chat;
                 let heading = format!("{} · {}", note.chat_name, ago(note.at.elapsed().as_secs()));
-                let title = if note.title.is_empty() { note.body.clone() } else { note.title.clone() };
+                let title = if note.title.is_empty() {
+                    note.body.clone()
+                } else {
+                    note.title.clone()
+                };
 
                 let mut row = div()
                     .id(("note", index))
@@ -5440,7 +5985,12 @@ impl AiConsole {
                     .child(div().text_sm().text_color(rgb(0x8b949e)).child(heading))
                     .child(div().child(title));
                 if !note.title.is_empty() && !note.body.is_empty() {
-                    row = row.child(div().text_sm().text_color(rgb(0x8b949e)).child(note.body.clone()));
+                    row = row.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0x8b949e))
+                            .child(note.body.clone()),
+                    );
                 }
                 row.on_click(cx.listener(move |console, _, window, cx| {
                     console.focus_chat(chat);
@@ -5454,7 +6004,10 @@ impl AiConsole {
             })
             .collect();
 
-        let empty = self.notes.is_empty().then(|| div().text_color(rgb(0x8b949e)).child("Nothing yet."));
+        let empty = self
+            .notes
+            .is_empty()
+            .then(|| div().text_color(rgb(0x8b949e)).child("Nothing yet."));
 
         div()
             .id("notes-panel")
@@ -5517,9 +6070,16 @@ impl Render for AiConsole {
         let viewport = window.viewport_size();
         let side = sidebar_share(f32::from(viewport.width));
         SIDEBAR_NOW.store(side.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        let sidebar_w = if self.sidebar_open { side } else { SIDEBAR_CLOSED };
+        let sidebar_w = if self.sidebar_open {
+            side
+        } else {
+            SIDEBAR_CLOSED
+        };
         let sidebar_w = sidebar_w + self.dock.width();
-        let (w, h) = (f32::from(viewport.width) - sidebar_w, f32::from(viewport.height));
+        let (w, h) = (
+            f32::from(viewport.width) - sidebar_w,
+            f32::from(viewport.height),
+        );
         let h = h - self.top_bar_height() - self.update_room();
         self.area = (w, h);
         self.canvas_frame();
@@ -5550,7 +6110,11 @@ impl Render for AiConsole {
             || self.bsurf.naming.is_some()
             || self.leaving.is_some();
         let covered = overlays || cx.has_active_drag();
-        let shown: Vec<u64> = drawn.iter().map(|&(id, _)| id).filter(|_| !covered).collect();
+        let shown: Vec<u64> = drawn
+            .iter()
+            .map(|&(id, _)| id)
+            .filter(|_| !covered)
+            .collect();
         self.web.before_draw(window, &shown, self.focused);
 
         // The right side: a picker while setting up a chat, else the workspace's panes.
@@ -5741,8 +6305,16 @@ impl AiConsole {
             return;
         };
         let workspace = &mut self.workspaces[self.active];
-        let at = workspace.tabs_of(tab).iter().position(|&id| id == tab).unwrap_or(0);
-        let index = if dir == Dir::Left { at.saturating_sub(1) } else { at + 1 };
+        let at = workspace
+            .tabs_of(tab)
+            .iter()
+            .position(|&id| id == tab)
+            .unwrap_or(0);
+        let index = if dir == Dir::Left {
+            at.saturating_sub(1)
+        } else {
+            at + 1
+        };
         workspace.reorder_tab(tab, index);
     }
 
@@ -5784,7 +6356,11 @@ impl AiConsole {
             Some(chat) => chat.label(),
             None => match self.panels.get(id) {
                 Some(panel) => panel.label(),
-                None => self.web.get(id).map(browser::Browser::label).unwrap_or_default(),
+                None => self
+                    .web
+                    .get(id)
+                    .map(browser::Browser::label)
+                    .unwrap_or_default(),
             },
         }
     }
@@ -5820,7 +6396,11 @@ impl AiConsole {
         if strip.shown != id || strip.width != width as i32 {
             (strip.shown, strip.width, strip.wheeled) = (id, width as i32, false);
         }
-        if let Some(shown) = tabs.iter().position(|&tab| tab == id).filter(|_| !strip.wheeled) {
+        if let Some(shown) = tabs
+            .iter()
+            .position(|&tab| tab == id)
+            .filter(|_| !strip.wheeled)
+        {
             strip.handle.scroll_to_item(shown);
         }
         let scroll = strip.handle.clone();
@@ -5848,9 +6428,19 @@ impl AiConsole {
     /// One tab on a pane's top line: its name, a blue dot while it is hidden with unread
     /// news, and × to close it. The shown tab is lighter.
     fn tab(&self, id: u64, shown: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let unread = self.chats.iter().find(|chat| chat.id == id).map_or(0, |chat| chat.unread);
-        let dot = (unread > 0 && !shown)
-            .then(|| div().flex_none().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(RING)));
+        let unread = self
+            .chats
+            .iter()
+            .find(|chat| chat.id == id)
+            .map_or(0, |chat| chat.unread);
+        let dot = (unread > 0 && !shown).then(|| {
+            div()
+                .flex_none()
+                .w(px(8.))
+                .h(px(8.))
+                .rounded_full()
+                .bg(rgb(RING))
+        });
 
         let close = (!settings::panes().hide_tab_close).then(|| {
             icon(("close-tab", id as usize), "×", CLOSE_HOVER).on_click(cx.listener(
@@ -5863,7 +6453,11 @@ impl AiConsole {
             ))
         });
 
-        let (background, color) = if shown { (0x30363d, TEXT) } else { (0x161b22, 0x8b949e) };
+        let (background, color) = if shown {
+            (0x30363d, TEXT)
+        } else {
+            (0x161b22, 0x8b949e)
+        };
         let look = div()
             .flex()
             .items_center()
@@ -5888,30 +6482,40 @@ impl AiConsole {
     /// What makes a tab act like one: a click shows it, a double click renames it, and it
     /// can be dragged. Another tab let go on it goes just before it.
     fn tab_handle(&self, id: u64, look: Div, cx: &mut Context<Self>) -> Stateful<Div> {
-        let dragged = DraggedTab { chat: id, label: self.tab_label(id) };
+        let dragged = DraggedTab {
+            chat: id,
+            label: self.tab_label(id),
+        };
 
         look.id(("tab", id as usize))
             .cursor_pointer()
-            .on_mouse_down(MouseButton::Right, Self::right_click(menu::Target::Pane(id), cx))
-            .on_click(cx.listener(move |console, event: &gpui::ClickEvent, window, cx| {
-                if event.click_count() == 2 {
-                    console.start_tab_rename(id);
-                } else {
-                    console.focus_chat(id);
-                }
-                window.focus(&console.focus);
-                // The box under the tab would take the click too and give the keys back to
-                // the tab it showed before.
-                cx.stop_propagation();
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                Self::right_click(menu::Target::Pane(id), cx),
+            )
+            .on_click(
+                cx.listener(move |console, event: &gpui::ClickEvent, window, cx| {
+                    if event.click_count() == 2 {
+                        console.start_tab_rename(id);
+                    } else {
+                        console.focus_chat(id);
+                    }
+                    window.focus(&console.focus);
+                    // The box under the tab would take the click too and give the keys back to
+                    // the tab it showed before.
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
             .drag_over::<DraggedTab>(|style, _, _, _| style.bg(rgb(SELECTED)))
-            .on_drop(cx.listener(move |console, dragged: &DraggedTab, window, cx| {
-                console.drop_tab(dragged.chat, id, Place::Before);
-                window.focus(&console.focus);
-                cx.notify();
-            }))
+            .on_drop(
+                cx.listener(move |console, dragged: &DraggedTab, window, cx| {
+                    console.drop_tab(dragged.chat, id, Place::Before);
+                    window.focus(&console.focus);
+                    cx.notify();
+                }),
+            )
     }
 
     /// The + on a pane's top line: a new tab in that pane.
@@ -5938,20 +6542,22 @@ impl AiConsole {
                 .w(gpui::relative(w))
                 .h(gpui::relative(h))
                 .drag_over::<DraggedTab>(|style, _, _, _| style.bg(gpui::rgba(0x58a6ff40)))
-                .on_drop(cx.listener(move |console, dragged: &DraggedTab, window, cx| {
-                    console.drop_tab(dragged.chat, pane, place);
-                    window.focus(&console.focus);
-                    cx.notify();
-                }))
+                .on_drop(
+                    cx.listener(move |console, dragged: &DraggedTab, window, cx| {
+                        console.drop_tab(dragged.chat, pane, place);
+                        window.focus(&console.focus);
+                        cx.notify();
+                    }),
+                )
                 // A workspace row let go here brings all its tabs into this pane (see 29).
-                .drag_over::<DraggedWorkspace>(|style, _, _, _| {
-                    style.bg(gpui::rgba(0x58a6ff40))
-                })
-                .on_drop(cx.listener(move |console, dragged: &DraggedWorkspace, window, cx| {
-                    console.merge_workspace(dragged.id, pane);
-                    window.focus(&console.focus);
-                    cx.notify();
-                }))
+                .drag_over::<DraggedWorkspace>(|style, _, _, _| style.bg(gpui::rgba(0x58a6ff40)))
+                .on_drop(
+                    cx.listener(move |console, dragged: &DraggedWorkspace, window, cx| {
+                        console.merge_workspace(dragged.id, pane);
+                        window.focus(&console.focus);
+                        cx.notify();
+                    }),
+                )
         };
 
         // Below the top line: the middle half, then a quarter along each edge.
@@ -6111,7 +6717,10 @@ impl Drop for Served {
 
 /// One line from a connection, without waiting past `wait` in all (a client that dribbles a
 /// byte at a time runs out of time) or growing past MAX_LINE. None if it did neither.
-pub(crate) fn read_line_within(reader: &mut std::io::BufReader<TcpStream>, wait: Duration) -> Option<String> {
+pub(crate) fn read_line_within(
+    reader: &mut std::io::BufReader<TcpStream>,
+    wait: Duration,
+) -> Option<String> {
     use std::io::BufRead;
 
     let end = Instant::now() + wait;
@@ -6252,15 +6861,27 @@ fn read_hook(json: &str) -> Option<(Status, Option<String>)> {
             // Only a question for him counts: a tool's or a teammate's, or one from an
             // older Claude that names no type.
             let kind = field("notification_type").unwrap_or_default();
-            let asks = ["", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"];
-            asks.contains(&kind).then(|| (Status::NeedsYou, words("message")))
+            let asks = [
+                "",
+                "elicitation_dialog",
+                "elicitation_url_dialog",
+                "agent_needs_input",
+            ];
+            asks.contains(&kind)
+                .then(|| (Status::NeedsYou, words("message")))
         }
         "Stop" => {
             // Background work still running wakes Claude for another turn (cmux calls
             // this pending), so the chat isn't done yet.
-            let tasks = news.get("background_tasks").and_then(serde_json::Value::as_array);
+            let tasks = news
+                .get("background_tasks")
+                .and_then(serde_json::Value::as_array);
             let pending = tasks.is_some_and(|tasks| !tasks.is_empty());
-            let status = if pending { Status::Working } else { Status::Done };
+            let status = if pending {
+                Status::Working
+            } else {
+                Status::Done
+            };
             Some((status, words("last_assistant_message")))
         }
         // The turn ended on an API error; its text is the error, like "Rate limit reached".
@@ -6453,7 +7074,11 @@ enum Mark {
 
 impl OscScan {
     fn new() -> Self {
-        Self { state: Scan::Ground, chunked: None, marks: Vec::new() }
+        Self {
+            state: Scan::Ground,
+            chunked: None,
+            marks: Vec::new(),
+        }
     }
 
     /// Every notice that finished in these bytes, in order.
@@ -6501,7 +7126,10 @@ impl OscScan {
 
         if let Some(rest) = payload.strip_prefix("777;notify;") {
             let (title, body) = rest.split_once(';').unwrap_or((rest, ""));
-            return Some(Notice { title: title.into(), body: body.into() });
+            return Some(Notice {
+                title: title.into(),
+                body: body.into(),
+            });
         }
 
         if let Some(text) = payload.strip_prefix("9;") {
@@ -6513,7 +7141,10 @@ impl OscScan {
             if text.is_empty() || is_other_form {
                 return None;
             }
-            return Some(Notice { title: String::new(), body: text.into() });
+            return Some(Notice {
+                title: String::new(),
+                body: text.into(),
+            });
         }
 
         self.read_kitty(payload.strip_prefix("99;")?)
@@ -6561,7 +7192,10 @@ impl OscScan {
         if notice.1.is_empty() && notice.2.is_empty() {
             return None;
         }
-        Some(Notice { title: notice.1, body: notice.2 })
+        Some(Notice {
+            title: notice.1,
+            body: notice.2,
+        })
     }
 }
 
@@ -6592,7 +7226,11 @@ fn is_unread(chat_focused: bool, window_active: bool) -> bool {
 
 /// The chat of the newest note that is still unread. `unread` says whether a chat is.
 fn latest_unread(notes: &[Note], unread: impl Fn(u64) -> bool) -> Option<u64> {
-    notes.iter().rev().map(|note| note.chat).find(|&chat| unread(chat))
+    notes
+        .iter()
+        .rev()
+        .map(|note| note.chat)
+        .find(|&chat| unread(chat))
 }
 
 /// "now", "5s ago", "3m ago", "2h ago".
@@ -6661,12 +7299,14 @@ struct NoteHook {
 fn read_note_settings(text: &str) -> NoteSettings {
     let all = config::read_json(text).unwrap_or_default();
     let notes = &all["notifications"];
-    let words = |value: &serde_json::Value, default: &str| {
-        value.as_str().unwrap_or(default).to_string()
-    };
+    let words =
+        |value: &serde_json::Value, default: &str| value.as_str().unwrap_or(default).to_string();
     let on = |value: &serde_json::Value| value.as_bool().unwrap_or(true);
 
-    let hooks = notes["hooks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let hooks = notes["hooks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let hooks = hooks
         .iter()
         .filter(|hook| on(&hook["enabled"]))
@@ -6727,7 +7367,10 @@ struct Effects {
 /// While the notifications panel is open it shows each notice itself, so there is no popup
 /// as well, as in cmux.
 fn without_popup_when(panel_open: bool, effects: Effects) -> Effects {
-    Effects { desktop: effects.desktop && !panel_open, ..effects }
+    Effects {
+        desktop: effects.desktop && !panel_open,
+        ..effects
+    }
 }
 
 /// cmux's defaults: every notice is recorded. One he isn't looking at is unread, plays
@@ -6767,7 +7410,10 @@ fn note_vars(delivery: &Delivery) -> Vec<(&'static str, String)> {
     ];
     if let Some(agent) = &delivery.agent {
         vars.push(("AICONSOLE_NOTIFICATION_AGENT_KIND", agent.kind.clone()));
-        vars.push(("AICONSOLE_NOTIFICATION_AGENT_CATEGORY", agent.category.to_string()));
+        vars.push((
+            "AICONSOLE_NOTIFICATION_AGENT_CATEGORY",
+            agent.category.to_string(),
+        ));
     }
     vars
 }
@@ -6828,7 +7474,11 @@ fn take_hook_answer(envelope: &mut serde_json::Value, answer: &str) -> bool {
             continue;
         };
         for (key, value) in changes {
-            let fits = if keep { value.is_boolean() } else { value.is_string() };
+            let fits = if keep {
+                value.is_boolean()
+            } else {
+                value.is_string()
+            };
             if fits && envelope[section].get(key).is_some() {
                 envelope[section][key] = value.clone();
             }
@@ -6839,7 +7489,12 @@ fn take_hook_answer(envelope: &mut serde_json::Value, answer: &str) -> bool {
 
 /// The notice as the hooks left it.
 fn from_envelope(mut delivery: Delivery, envelope: &serde_json::Value) -> Delivery {
-    let text = |key: &str| envelope["notification"][key].as_str().unwrap_or_default().to_string();
+    let text = |key: &str| {
+        envelope["notification"][key]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
     let effect = |key: &str| envelope["effects"][key].as_bool().unwrap_or(false);
 
     delivery.title = text("title");
@@ -6882,7 +7537,10 @@ fn quiet_command(command: &str) -> std::process::Command {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let mut program = std::process::Command::new("cmd.exe");
-    program.args(["/d", "/c"]).raw_arg(command).creation_flags(CREATE_NO_WINDOW);
+    program
+        .args(["/d", "/c"])
+        .raw_arg(command)
+        .creation_flags(CREATE_NO_WINDOW);
     program
 }
 
@@ -6933,7 +7591,10 @@ fn run_note_command(delivery: &Delivery) {
 
     let mut command = quiet_command(&delivery.settings.command);
     command.envs(note_vars(delivery));
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
 
     if let Ok(mut child) = command.spawn() {
         std::thread::spawn(move || child.wait());
@@ -7128,7 +7789,10 @@ impl AiConsole {
     /// them. Hooks can take seconds, so with any set they run off the window thread.
     fn deliver(&mut self, chat: u64, title: String, body: String, agent: Option<AgentNews>) {
         // The same words again from a host's flaky connection are not shown twice.
-        if self.remote_of(chat).is_some_and(|host| ssh::repeated(&host.target, &title, &body)) {
+        if self
+            .remote_of(chat)
+            .is_some_and(|host| ssh::repeated(&host.target, &title, &body))
+        {
             return;
         }
         let settings = note_settings();
@@ -7138,7 +7802,15 @@ impl AiConsole {
         let effects = without_popup_when(self.notes_open, effects);
         let hooked = !settings.hooks.is_empty();
         let failed = Vec::new();
-        let delivery = Delivery { chat, title, body, agent, effects, settings, failed };
+        let delivery = Delivery {
+            chat,
+            title,
+            body,
+            agent,
+            effects,
+            settings,
+            failed,
+        };
 
         if !hooked {
             self.apply(delivery);
@@ -7199,7 +7871,11 @@ impl AiConsole {
             live.unread += 1;
         }
         if effects.desktop {
-            let title = if title.is_empty() { live.label().to_string() } else { title.clone() };
+            let title = if title.is_empty() {
+                live.label().to_string()
+            } else {
+                title.clone()
+            };
             live.toast = show_toast(&title, body, delivery.chat, self.clicked.clone()).ok();
         }
         if effects.taskbar_flash {
@@ -7228,8 +7904,13 @@ impl AiConsole {
 
         let title = format!("{} is waiting for you", live.label());
         let news = serde_json::from_str::<serde_json::Value>(json).unwrap_or_default();
-        let body = news["message"].as_str().map_or_else(|| live.last.to_string(), String::from);
-        let agent = AgentNews { kind: hook_agent(json), category: "idle-reminder" };
+        let body = news["message"]
+            .as_str()
+            .map_or_else(|| live.last.to_string(), String::from);
+        let agent = AgentNews {
+            kind: hook_agent(json),
+            category: "idle-reminder",
+        };
         self.deliver(chat, title, body, Some(agent));
     }
 
@@ -7238,7 +7919,10 @@ impl AiConsole {
     /// The taskbar button's count follows.
     fn look_at_focused(&mut self) {
         let focused = self.focused;
-        self.alerts.kept_unread = self.alerts.kept_unread.filter(|&kept| Some(kept) == focused);
+        self.alerts.kept_unread = self
+            .alerts
+            .kept_unread
+            .filter(|&kept| Some(kept) == focused);
 
         if self.window_active
             && let Some(id) = focused
@@ -7298,7 +7982,10 @@ impl AiConsole {
     /// The × or Ctrl+Shift+W: a pane whose agent is mid-turn asks first, inside the
     /// app (cmux's app.warnBeforeClosingAgentSession). Any other closes at once.
     fn ask_to_close(&mut self, id: u64, cx: &mut Context<Self>) {
-        let busy = self.chats.iter().any(|chat| chat.id == id && mid_turn(chat.status));
+        let busy = self
+            .chats
+            .iter()
+            .any(|chat| chat.id == id && mid_turn(chat.status));
         let asks = (busy && note_settings().warn_close) || settings::panes().warn_close_tab;
         if asks {
             self.focus_chat(id);
@@ -7329,7 +8016,11 @@ impl AiConsole {
         if self.alerts.closing != Some(id) {
             return None;
         }
-        let name = self.chats.iter().find(|chat| chat.id == id).map(LiveChat::label);
+        let name = self
+            .chats
+            .iter()
+            .find(|chat| chat.id == id)
+            .map(LiveChat::label);
 
         let close = button(("close-anyway", id as usize), "Close (Enter)")
             .text_color(rgb(CLOSE_HOVER))
@@ -7350,7 +8041,10 @@ impl AiConsole {
         ));
 
         let name = name.unwrap_or_default();
-        let busy = self.chats.iter().any(|chat| chat.id == id && mid_turn(chat.status));
+        let busy = self
+            .chats
+            .iter()
+            .any(|chat| chat.id == id && mid_turn(chat.status));
         let question = if busy {
             format!("{name} is still working. Close it anyway?")
         } else {
@@ -7390,14 +8084,14 @@ impl AiConsole {
     fn alert_signs(&self, chat: &LiveChat, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let id = chat.id;
         let unread_sign = if chat.unread > 0 { "●" } else { "○" };
-        let toggle = icon(("toggle-unread", id as usize), unread_sign, RING).on_click(
-            cx.listener(move |console, _, window, cx| {
+        let toggle = icon(("toggle-unread", id as usize), unread_sign, RING).on_click(cx.listener(
+            move |console, _, window, cx| {
                 console.toggle_unread(id);
                 window.focus(&console.focus);
                 cx.stop_propagation();
                 cx.notify();
-            }),
-        );
+            },
+        ));
         let mut signs = vec![toggle];
         // Where a password is asked, a lock says what is typed there stays hidden (see 30.3).
         if comforts::current().password_sign && chat.asks_secret() {
@@ -7424,18 +8118,17 @@ impl AiConsole {
 
     /// The panel's second row: mark all read, the sound on or off, and the last prompt.
     fn panel_tools(&self, cx: &mut Context<Self>) -> Div {
-        let read_all = button("notes-read-all", "Mark all read").on_click(cx.listener(
-            |console, _, _, cx| {
+        let read_all =
+            button("notes-read-all", "Mark all read").on_click(cx.listener(|console, _, _, cx| {
                 console.mark_all_read();
                 cx.stop_propagation();
                 cx.notify();
-            },
-        ));
+            }));
 
         let sound_on = note_settings().sound != "none";
         let sound_label = if sound_on { "Sound: on" } else { "Sound: off" };
-        let sound = button("notes-sound", sound_label).on_click(cx.listener(
-            move |console, _, _, cx| {
+        let sound =
+            button("notes-sound", sound_label).on_click(cx.listener(move |console, _, _, cx| {
                 let next = if sound_on { "none" } else { "default" };
                 let saved = save_setting(&settings_file(), "notifications", "sound", next.into());
                 if let Err(err) = saved {
@@ -7443,8 +8136,7 @@ impl AiConsole {
                 }
                 cx.stop_propagation();
                 cx.notify();
-            },
-        ));
+            }));
 
         let last = button("notes-last-prompt", "Last prompt").on_click(cx.listener(
             |console, _, window, cx| {
@@ -7456,7 +8148,13 @@ impl AiConsole {
             },
         ));
 
-        div().flex().gap_2().text_sm().child(read_all).child(sound).child(last)
+        div()
+            .flex()
+            .gap_2()
+            .text_sm()
+            .child(read_all)
+            .child(sound)
+            .child(last)
     }
 }
 
@@ -7585,7 +8283,10 @@ fn shown_program(programs: &[Program]) -> Option<&Program> {
     let order = ["done", "working", "error", "blocked"];
     let rank = |program: &&Program| order.iter().position(|state| *state == program.state);
 
-    programs.iter().filter(|program| rank(program).is_some()).max_by_key(rank)
+    programs
+        .iter()
+        .filter(|program| rank(program).is_some())
+        .max_by_key(rank)
 }
 
 /// The row's words for a record: "app: msg" (the app comes from the nearest record above
@@ -7605,13 +8306,19 @@ fn program_text(programs: &[Program], shown: &Program) -> String {
         "working" => "Working",
         _ => "Done",
     };
-    let what = [&shown.msg, &shown.title].into_iter().find(|text| !text.is_empty());
+    let what = [&shown.msg, &shown.title]
+        .into_iter()
+        .find(|text| !text.is_empty());
     let mut text = what.map_or(label.to_string(), |what| short(what));
     if let Some(percent) = shown.progress.filter(|_| shown.state != "done") {
         text = format!("{text} {percent}%");
     }
 
-    if app.is_empty() { text } else { format!("{app}: {text}") }
+    if app.is_empty() {
+        text
+    } else {
+        format!("{app}: {text}")
+    }
 }
 
 /// The sidebar row's line for the pane's programs, in the state's color.
@@ -7624,7 +8331,12 @@ fn program_line(programs: &[Program], cx: &App) -> Option<Div> {
         _ => Status::Done.color(),
     };
 
-    let text = ellipsized(&program_text(programs, shown), px(row_text_width()), SMALL, cx);
+    let text = ellipsized(
+        &program_text(programs, shown),
+        px(row_text_width()),
+        SMALL,
+        cx,
+    );
     Some(div().text_xs().text_color(rgb(color)).child(text))
 }
 
@@ -7707,7 +8419,10 @@ fn main() {
         // to open the window.
         Some(word) => {
             let mut err = cli::outputs().1;
-            let _ = writeln!(err, "aiconsole: unknown command: {word} (try `aiconsole help`)");
+            let _ = writeln!(
+                err,
+                "aiconsole: unknown command: {word} (try `aiconsole help`)"
+            );
             std::process::exit(2);
         }
         None if shell::hand_over_start() => return,
@@ -7798,7 +8513,9 @@ fn open_numbered_window(cx: &mut App, number: u32, restore: bool) {
     let saved = restore.then(|| session::load_from(&session::session_file_for(number)));
     let saved = saved.flatten();
     let screens: Vec<_> = cx.displays().iter().map(|screen| screen.bounds()).collect();
-    let placed = saved.as_ref().and_then(|saved| session::saved_window(saved, &screens));
+    let placed = saved
+        .as_ref()
+        .and_then(|saved| session::saved_window(saved, &screens));
 
     let mut bounds = Bounds::centered(None, size(px(1360.), px(760.)), cx);
     let step = px(32. * ((number - 1) % 6) as f32);
@@ -7871,7 +8588,10 @@ struct RowInfo {
 
 impl RowInfo {
     fn new(pid: Option<u32>) -> Self {
-        Self { pid, ..Self::default() }
+        Self {
+            pid,
+            ..Self::default()
+        }
     }
 
     /// Take a fresh look-up. True when the row would look different.
@@ -7914,9 +8634,20 @@ fn row_details(info: &RowInfo, cx: &App) -> Option<Div> {
     }
 
     // Vertical layout puts each part on a line of its own.
-    let lines = if sidebar::current().branch_vertical { parts } else { vec![parts.join("  ")] };
-    let lines = lines.iter().map(|line| ellipsized(line, px(row_text_width()), SMALL, cx));
-    Some(div().text_xs().text_color(rgb(0x6e7681)).children(lines.map(|line| div().child(line))))
+    let lines = if sidebar::current().branch_vertical {
+        parts
+    } else {
+        vec![parts.join("  ")]
+    };
+    let lines = lines
+        .iter()
+        .map(|line| ellipsized(line, px(row_text_width()), SMALL, cx));
+    Some(
+        div()
+            .text_xs()
+            .text_color(rgb(0x6e7681))
+            .children(lines.map(|line| div().child(line))),
+    )
 }
 
 // 12c. Pull request status
@@ -7934,9 +8665,19 @@ fn pr_label(json: &str) -> Option<String> {
     let found: serde_json::Value = serde_json::from_str(json).ok()?;
     let number = found.get("number")?.as_u64()?;
     let state = found.get("state")?.as_str()?.to_lowercase();
-    let draft = found.get("isDraft").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let draft = found
+        .get("isDraft")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
 
-    Some(format!("#{number} {}", if draft && state == "open" { "draft" } else { &state }))
+    Some(format!(
+        "#{number} {}",
+        if draft && state == "open" {
+            "draft"
+        } else {
+            &state
+        }
+    ))
 }
 
 /// The pull request of the branch checked out in `folder`. None with no pull request, or
@@ -7972,10 +8713,15 @@ impl AiConsole {
 
         cx.spawn(async move |this, cx| {
             // The first look waits, so start up stays quiet.
-            cx.background_executor().timer(Duration::from_secs(20)).await;
+            cx.background_executor()
+                .timer(Duration::from_secs(20))
+                .await;
             loop {
                 let Ok(branches) = this.update(cx, |console, _| {
-                    let live = console.chats.iter().filter(|chat| chat.status != Status::Ended);
+                    let live = console
+                        .chats
+                        .iter()
+                        .filter(|chat| chat.status != Status::Ended);
                     let mut found: Vec<(PathBuf, String)> = Vec::new();
                     for chat in live {
                         let Some(branch) = chat.info.branch.clone() else {
@@ -7996,7 +8742,10 @@ impl AiConsole {
                     .background_executor()
                     .spawn(async move {
                         let ask = |(folder, _): &(PathBuf, String)| pull_request(&gh, folder);
-                        branches.into_iter().map(|pair| (ask(&pair), pair)).collect::<Vec<_>>()
+                        branches
+                            .into_iter()
+                            .map(|pair| (ask(&pair), pair))
+                            .collect::<Vec<_>>()
                     })
                     .await;
 
@@ -8086,7 +8835,9 @@ fn unescape_uri(path: &str) -> Option<String> {
     let mut raw = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok());
         match (bytes[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
             (b'%', Some(byte)) => {
                 raw.push(byte);
@@ -8108,7 +8859,9 @@ fn osc7_folder(uri: &str) -> Option<PathBuf> {
 
     // "/C:/Users" is C:\Users on Windows.
     let text = unescape_uri(path)?;
-    let text = text.strip_prefix('/').filter(|t| t.as_bytes().get(1) == Some(&b':'));
+    let text = text
+        .strip_prefix('/')
+        .filter(|t| t.as_bytes().get(1) == Some(&b':'));
     let text = text?.replace('/', "\\");
     Some(PathBuf::from(text))
 }
@@ -8176,7 +8929,14 @@ fn listening_ports() -> Vec<(u32, u16)> {
             buf.resize(size as usize, 0u8);
             let pointer = (!buf.is_empty()).then(|| buf.as_mut_ptr().cast());
             let error = unsafe {
-                GetExtendedTcpTable(pointer, &mut size, false, family, TCP_TABLE_OWNER_PID_LISTENER, 0)
+                GetExtendedTcpTable(
+                    pointer,
+                    &mut size,
+                    false,
+                    family,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
             };
             if error == 0 {
                 break;
@@ -8195,13 +8955,19 @@ fn listening_ports() -> Vec<(u32, u16)> {
         for i in 0..count {
             if family == AF_INET.0 as u32 {
                 let size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
-                let Some(bytes) = rows.get(i * size..(i + 1) * size) else { break };
-                let row: MIB_TCPROW_OWNER_PID = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+                let Some(bytes) = rows.get(i * size..(i + 1) * size) else {
+                    break;
+                };
+                let row: MIB_TCPROW_OWNER_PID =
+                    unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
                 found.push((row.dwOwningPid, port_of(row.dwLocalPort)));
             } else {
                 let size = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
-                let Some(bytes) = rows.get(i * size..(i + 1) * size) else { break };
-                let row: MIB_TCP6ROW_OWNER_PID = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+                let Some(bytes) = rows.get(i * size..(i + 1) * size) else {
+                    break;
+                };
+                let row: MIB_TCP6ROW_OWNER_PID =
+                    unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
                 found.push((row.dwOwningPid, port_of(row.dwLocalPort)));
             }
         }
@@ -8243,7 +9009,11 @@ mod tests {
     #[test]
     fn a_narrow_window_caps_the_sidebar_at_a_share_of_its_width() {
         assert_eq!(sidebar_share(1600.), SIDEBAR_OPEN);
-        assert!(sidebar_share(560.) <= 560. * SIDEBAR_SHARE + 0.01, "{}", sidebar_share(560.));
+        assert!(
+            sidebar_share(560.) <= 560. * SIDEBAR_SHARE + 0.01,
+            "{}",
+            sidebar_share(560.)
+        );
         assert_eq!(sidebar_share(100.), SIDEBAR_LEAST);
     }
 
@@ -8265,7 +9035,11 @@ mod tests {
 
     #[test]
     fn a_clean_screen_returns_the_old_rows() {
-        let size = TerminalOptions { cols: 20, rows: 3, max_scrollback: 0 };
+        let size = TerminalOptions {
+            cols: 20,
+            rows: 3,
+            max_scrollback: 0,
+        };
         let mut terminal = Terminal::new(size).unwrap();
         terminal.vt_write(b"one\r\n\x1b[31mtwo\x1b[0m");
         let mut reader = ScreenReader::new();
@@ -8273,7 +9047,12 @@ mod tests {
         let first = reader.read_changes(&terminal, Vec::new());
         let second = reader.read_changes(&terminal, first.clone());
         assert_eq!(second.len(), 3);
-        assert!(second.iter().zip(&first).all(|(a, b)| a.text == b.text && a.pieces == b.pieces));
+        assert!(
+            second
+                .iter()
+                .zip(&first)
+                .all(|(a, b)| a.text == b.text && a.pieces == b.pieces)
+        );
 
         // Another kind of read clears Ghostty's flags without keeping rows, so the next
         // incremental read must not trust the rows it is given.
@@ -8285,7 +9064,11 @@ mod tests {
 
     #[test]
     fn a_scrolled_view_is_read_whole() {
-        let size = TerminalOptions { cols: 20, rows: 3, max_scrollback: 50 };
+        let size = TerminalOptions {
+            cols: 20,
+            rows: 3,
+            max_scrollback: 50,
+        };
         let mut terminal = Terminal::new(size).unwrap();
         let mut reader = ScreenReader::new();
         let mut screen = Vec::new();
@@ -8300,12 +9083,20 @@ mod tests {
 
         terminal.scroll_viewport(ScrollViewport::Bottom);
         screen = reader.read_changes(&terminal, screen);
-        assert!(screen[0].text.starts_with("line 18"), "{:?}", screen[0].text);
+        assert!(
+            screen[0].text.starts_with("line 18"),
+            "{:?}",
+            screen[0].text
+        );
     }
 
     #[test]
     fn a_resize_is_read_whole() {
-        let size = TerminalOptions { cols: 20, rows: 3, max_scrollback: 0 };
+        let size = TerminalOptions {
+            cols: 20,
+            rows: 3,
+            max_scrollback: 0,
+        };
         let mut terminal = Terminal::new(size).unwrap();
         terminal.vt_write(b"one two three four five six");
         let mut reader = ScreenReader::new();
@@ -8321,7 +9112,12 @@ mod tests {
         let taller = reader.read_changes(&terminal, narrower);
         assert_eq!(taller.len(), 5);
         let fresh = ScreenReader::new().read(&terminal);
-        assert!(taller.iter().zip(&fresh).all(|(a, b)| a.text == b.text && a.wrapped == b.wrapped));
+        assert!(
+            taller
+                .iter()
+                .zip(&fresh)
+                .all(|(a, b)| a.text == b.text && a.wrapped == b.wrapped)
+        );
     }
 
     #[test]
@@ -8337,7 +9133,12 @@ mod tests {
         // So does a find match.
         chat.link = None;
         chat.find = find::Find::new(&chat.terminal);
-        chat.find.as_mut().unwrap().hits.push(find::Hit { row: 1, from: 0, to: 2, current: true });
+        chat.find.as_mut().unwrap().hits.push(find::Hit {
+            row: 1,
+            from: 0,
+            to: 2,
+            current: true,
+        });
         assert!(chat.row_is_plain(0));
         assert!(!chat.row_is_plain(1));
     }
@@ -8347,7 +9148,11 @@ mod tests {
     #[test]
     #[ignore]
     fn a_row_draw_costs_are_measured() {
-        let size = TerminalOptions { cols: 200, rows: 50, max_scrollback: 0 };
+        let size = TerminalOptions {
+            cols: 200,
+            rows: 50,
+            max_scrollback: 0,
+        };
         let mut terminal = Terminal::new(size).unwrap();
         for line in 0..50 {
             let color = line % 8;
@@ -8410,11 +9215,20 @@ mod tests {
     fn paste_line_breaks() {
         assert_eq!(paste_bytes("one\r\ntwo", false), b"one\rtwo");
         assert_eq!(paste_bytes("one\ntwo", false), b"one\rtwo");
-        assert_eq!(paste_bytes("one\r\ntwo", true), b"\x1b[200~one\ntwo\x1b[201~");
+        assert_eq!(
+            paste_bytes("one\r\ntwo", true),
+            b"\x1b[200~one\ntwo\x1b[201~"
+        );
 
         // Dropped files type their paths, quoted only when they hold a space.
-        let dropped = [PathBuf::from(r"C:\a\shot.png"), PathBuf::from(r"C:\my files\b.txt")];
-        assert_eq!(dropped_paths(&dropped), r#"C:\a\shot.png "C:\my files\b.txt""#);
+        let dropped = [
+            PathBuf::from(r"C:\a\shot.png"),
+            PathBuf::from(r"C:\my files\b.txt"),
+        ];
+        assert_eq!(
+            dropped_paths(&dropped),
+            r#"C:\a\shot.png "C:\my files\b.txt""#
+        );
     }
 
     #[test]
@@ -8436,7 +9250,10 @@ mod tests {
 
         // Trailing spaces go; whole middle rows come in full, even past the text's end.
         assert_eq!(selected_text(&screen, (0, 1), (19, 1)), "ab\u{4f60}cd");
-        assert_eq!(selected_text(&screen, (8, 0), (1, 2)), "rld\r\nab\u{4f60}cd\r\nxy");
+        assert_eq!(
+            selected_text(&screen, (8, 0), (1, 2)),
+            "rld\r\nab\u{4f60}cd\r\nxy"
+        );
     }
 
     #[test]
@@ -8453,19 +9270,40 @@ mod tests {
     #[test]
     fn picked_letters_are_highlighted() {
         let plain = Look::default();
-        let picked = Look { bg: Some(SELECTED), ..plain };
-        let pieces = [Piece { len: 10, look: plain }];
+        let picked = Look {
+            bg: Some(SELECTED),
+            ..plain
+        };
+        let pieces = [Piece {
+            len: 10,
+            look: plain,
+        }];
 
         let marked = highlight(&pieces, 2..5);
         let expected = [
-            Piece { len: 2, look: plain },
-            Piece { len: 3, look: picked },
-            Piece { len: 5, look: plain },
+            Piece {
+                len: 2,
+                look: plain,
+            },
+            Piece {
+                len: 3,
+                look: picked,
+            },
+            Piece {
+                len: 5,
+                look: plain,
+            },
         ];
         assert_eq!(marked, expected);
 
         // The run lengths still add up to the row's text.
-        assert_eq!(highlight(&pieces, 0..10), [Piece { len: 10, look: picked }]);
+        assert_eq!(
+            highlight(&pieces, 0..10),
+            [Piece {
+                len: 10,
+                look: picked
+            }]
+        );
     }
 
     #[test]
@@ -8477,23 +9315,54 @@ mod tests {
         let first = &screen[0];
         assert_eq!(first.text.trim_end(), "red plain");
         let plain = Look::default();
-        let red = Look { fg: Some(0xff0000), ..plain };
-        let expected = [Piece { len: 3, look: red }, Piece { len: 17, look: plain }];
+        let red = Look {
+            fg: Some(0xff0000),
+            ..plain
+        };
+        let expected = [
+            Piece { len: 3, look: red },
+            Piece {
+                len: 17,
+                look: plain,
+            },
+        ];
         assert_eq!(first.pieces, expected);
 
         // A row of plain text is one piece.
-        assert_eq!(screen[2].pieces, [Piece { len: 20, look: plain }]);
+        assert_eq!(
+            screen[2].pieces,
+            [Piece {
+                len: 20,
+                look: plain
+            }]
+        );
     }
 
     #[test]
     fn inverse_cursor_and_wide_letters() {
         // Inverse swaps the normal colors.
         let screen = small_screen(b"\x1b[7mX\x1b[0m\r\n");
-        let swapped = Look { fg: Some(BACKGROUND), bg: Some(TEXT), ..Look::default() };
-        assert_eq!(screen[0].pieces[0], Piece { len: 1, look: swapped });
+        let swapped = Look {
+            fg: Some(BACKGROUND),
+            bg: Some(TEXT),
+            ..Look::default()
+        };
+        assert_eq!(
+            screen[0].pieces[0],
+            Piece {
+                len: 1,
+                look: swapped
+            }
+        );
 
         // The cursor (start of row 2) swaps colors too, and leaves the letter readable.
-        assert_eq!(screen[1].pieces[0], Piece { len: 1, look: swapped });
+        assert_eq!(
+            screen[1].pieces[0],
+            Piece {
+                len: 1,
+                look: swapped
+            }
+        );
 
         // Wide letters take two cells each, but add no extra spaces to the text.
         let screen = small_screen("日本x".as_bytes());
@@ -8565,7 +9434,9 @@ mod tests {
         add_folder(&file, Path::new(r"c:\ONE\")).unwrap();
         add_folder(&file, Path::new(r"C:\Zoë")).unwrap();
         add_folder(&file, Path::new(r"c:\ZOË")).unwrap();
-        let both = [r"C:\one", r"C:\two", r"C:\Zoë"].map(PathBuf::from).to_vec();
+        let both = [r"C:\one", r"C:\two", r"C:\Zoë"]
+            .map(PathBuf::from)
+            .to_vec();
         assert_eq!(read_folders(&file), both);
 
         // Spaces and blank lines from a hand-written file are skipped.
@@ -8587,7 +9458,11 @@ mod tests {
 
         let fable = chat_command(None, CLAUDE, "Fable", app);
         assert_eq!(fable[..4], ["claude", "--model", "fable", "--settings"]);
-        assert!(fable[4].ends_with(r"AIConsole\claude-hooks.json"), "{}", fable[4]);
+        assert!(
+            fable[4].ends_with(r"AIConsole\claude-hooks.json"),
+            "{}",
+            fable[4]
+        );
 
         let astra = chat_command(None, CODEX, "gpt-6-astra", app);
         let notify = "notify=['C:/Apps/aiconsole.exe','notify']";
@@ -8598,16 +9473,31 @@ mod tests {
     }
 
     fn notice(title: &str, body: &str) -> Notice {
-        Notice { title: title.into(), body: body.into() }
+        Notice {
+            title: title.into(),
+            body: body.into(),
+        }
     }
 
     #[test]
     fn every_notice_form_is_read() {
         let mut scan = OscScan::new();
-        assert_eq!(scan.scan(b"\x1b]777;notify;Build;All green\x07"), [notice("Build", "All green")]);
-        assert_eq!(scan.scan(b"\x1b]777;notify;Only title\x07"), [notice("Only title", "")]);
-        assert_eq!(scan.scan(b"\x1b]777;notify;T;a;b\x1b\\"), [notice("T", "a;b")]);
-        assert_eq!(scan.scan(b"\x1b]9;Hello there\x07"), [notice("", "Hello there")]);
+        assert_eq!(
+            scan.scan(b"\x1b]777;notify;Build;All green\x07"),
+            [notice("Build", "All green")]
+        );
+        assert_eq!(
+            scan.scan(b"\x1b]777;notify;Only title\x07"),
+            [notice("Only title", "")]
+        );
+        assert_eq!(
+            scan.scan(b"\x1b]777;notify;T;a;b\x1b\\"),
+            [notice("T", "a;b")]
+        );
+        assert_eq!(
+            scan.scan(b"\x1b]9;Hello there\x07"),
+            [notice("", "Hello there")]
+        );
         assert_eq!(scan.scan(b"\x1b]99;;Plain\x1b\\"), [notice("Plain", "")]);
 
         // Kitty chunks: title first (more coming), then the body finishes it.
@@ -8693,7 +9583,10 @@ mod tests {
         // Claude's Stop news, cut down from what it sent a test hook on 2026-12-10.
         let stop = r#"{"session_id":"79c2","hook_event_name":"Stop",
             "stop_hook_active":false,"last_assistant_message":"hello there"}"#;
-        assert_eq!(read_hook(stop), Some((Status::Done, Some("hello there".into()))));
+        assert_eq!(
+            read_hook(stop),
+            Some((Status::Done, Some("hello there".into())))
+        );
 
         let prompt = r#"{"hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
         assert_eq!(read_hook(prompt), Some((Status::Working, None)));
@@ -8718,7 +9611,10 @@ mod tests {
 
         // Codex's notify, shaped like its docs show it.
         let codex = r#"{"type":"agent-turn-complete","last-assistant-message":"All set"}"#;
-        assert_eq!(read_hook(codex), Some((Status::Done, Some("All set".into()))));
+        assert_eq!(
+            read_hook(codex),
+            Some((Status::Done, Some("All set".into())))
+        );
 
         assert_eq!(read_hook("not json"), None);
         let started = r#"{"hook_event_name":"SessionStart"}"#;
@@ -8768,7 +9664,10 @@ mod tests {
         ];
         for event in events {
             let hook = &settings["hooks"][event][0]["hooks"][0];
-            assert_eq!(hook["command"], "\"C:/Apps/aiconsole.exe\" notify", "{event}");
+            assert_eq!(
+                hook["command"], "\"C:/Apps/aiconsole.exe\" notify",
+                "{event}"
+            );
             assert_eq!(hook["async"], true, "{event}");
         }
 
@@ -8777,7 +9676,11 @@ mod tests {
 
     #[test]
     fn scrolling_shows_older_lines() {
-        let size = TerminalOptions { cols: 20, rows: 3, ..TerminalOptions::default() };
+        let size = TerminalOptions {
+            cols: 20,
+            rows: 3,
+            ..TerminalOptions::default()
+        };
         let mut terminal = Terminal::new(size).unwrap();
         let mut reader = ScreenReader::new();
         for n in 1..=10 {
@@ -8923,10 +9826,16 @@ mod tests {
         chat.press_at(spot_in(7, 0), 10., false);
         chat.pick_run(spot_in(7, 0), 10., 2);
         assert_eq!(chat.picked().map(|pick| pick.text.as_str()), Some("big"));
-        assert!(chat.pressed.is_none(), "a drag after the pick must not replace it");
+        assert!(
+            chat.pressed.is_none(),
+            "a drag after the pick must not replace it"
+        );
 
         chat.pick_run(spot_in(7, 0), 10., 3);
-        assert_eq!(chat.picked().map(|pick| pick.text.as_str()), Some("hello big world"));
+        assert_eq!(
+            chat.picked().map(|pick| pick.text.as_str()),
+            Some("hello big world")
+        );
 
         // A program that has the mouse hears the clicks; only Shift picks.
         let mut chat = chat_with_mouse(b"\x1b[?1000h\x1b[?1006h");
@@ -8945,7 +9854,8 @@ mod tests {
     fn copy_mode_picks_across_the_scrollback_and_copies() {
         let mut chat = chat_with_mouse(b"");
         for line in 0..100 {
-            chat.terminal.vt_write(format!("line {line}\r\n").as_bytes());
+            chat.terminal
+                .vt_write(format!("line {line}\r\n").as_bytes());
         }
         chat.refresh_screen();
         assert!(chat.terminal.scrollbar().unwrap().total > chat.terminal.scrollbar().unwrap().len);
@@ -8958,7 +9868,11 @@ mod tests {
 
         chat.toggle_copy();
         assert!(chat.copy_key(&typed("g", "g")).is_some());
-        assert_eq!(chat.terminal.scrollbar().unwrap().offset, 0, "g shows the oldest lines");
+        assert_eq!(
+            chat.terminal.scrollbar().unwrap().offset,
+            0,
+            "g shows the oldest lines"
+        );
 
         // Pick from the start of "line 0" to the end of "line 2".
         chat.copy_key(&typed("v", "v"));
@@ -8983,18 +9897,33 @@ mod tests {
 
         // From column 2 to column 6 of the empty middle row (cells 10 px wide).
         chat.pressed = Some((2, 1));
-        chat.drag_to(Point { x: px(65.), y: px(20.) }, 10.);
+        chat.drag_to(
+            Point {
+                x: px(65.),
+                y: px(20.),
+            },
+            10.,
+        );
         assert!(chat.picked().is_none());
 
         // A drag over letters still picks them.
         chat.pressed = Some((0, 0));
-        chat.drag_to(Point { x: px(45.), y: px(5.) }, 10.);
+        chat.drag_to(
+            Point {
+                x: px(45.),
+                y: px(5.),
+            },
+            10.,
+        );
         assert_eq!(chat.picked().map(|pick| pick.text.as_str()), Some("hello"));
     }
 
     #[test]
     fn messages_are_shortened() {
-        assert_eq!(short("**Done.** Fixed `main.rs`\n\nand  more"), "Done. Fixed main.rs and more");
+        assert_eq!(
+            short("**Done.** Fixed `main.rs`\n\nand  more"),
+            "Done. Fixed main.rs and more"
+        );
 
         let long = "word ".repeat(100);
         let cut = short(&long);
@@ -9015,10 +9944,16 @@ mod tests {
         let signed_in = "{\n  \"loggedIn\": true,\n  \"authMethod\": \"claude.ai\"\n}";
         let signed_out = "{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}";
         assert_eq!(read_status(CLAUDE, true, signed_in), Connection::Connected);
-        assert_eq!(read_status(CLAUDE, true, signed_out), Connection::NotSignedIn);
+        assert_eq!(
+            read_status(CLAUDE, true, signed_out),
+            Connection::NotSignedIn
+        );
 
         // Codex printed "Not logged in" and failed on 2026-12-07.
-        assert_eq!(read_status(CODEX, false, "Not logged in"), Connection::NotSignedIn);
+        assert_eq!(
+            read_status(CODEX, false, "Not logged in"),
+            Connection::NotSignedIn
+        );
         assert_eq!(read_status(CODEX, true, "Logged in"), Connection::Connected);
     }
 
@@ -9125,7 +10060,10 @@ mod tests {
             lane = Lane::after(lane);
             seen.push(lane);
         }
-        assert_eq!(seen, [Some(Lane::Todo), Some(Lane::Doing), Some(Lane::Done), None]);
+        assert_eq!(
+            seen,
+            [Some(Lane::Todo), Some(Lane::Doing), Some(Lane::Done), None]
+        );
         assert_eq!(Lane::from_label("Doing"), Some(Lane::Doing));
     }
 
@@ -9138,7 +10076,10 @@ mod tests {
         assert_eq!(key("alt-left"), Some(Shortcut::Focus(Dir::Left)));
         assert_eq!(key("alt-pagedown"), Some(Shortcut::CyclePane(true)));
         assert_eq!(key("ctrl-alt-left"), Some(Shortcut::FocusBack));
-        assert_eq!(key("ctrl-alt-shift-left"), Some(Shortcut::MoveTab(Dir::Left)));
+        assert_eq!(
+            key("ctrl-alt-shift-left"),
+            Some(Shortcut::MoveTab(Dir::Left))
+        );
         assert_eq!(key("ctrl-alt-3"), Some(Shortcut::Workspace(2)));
     }
 
@@ -9156,7 +10097,10 @@ mod tests {
     #[test]
     fn a_pull_request_link_is_kept_only_when_it_is_a_web_address() {
         let found = r#"{"isDraft":false,"number":12,"state":"OPEN","url":"https://github.com/o/r/pull/12"}"#;
-        assert_eq!(pr_url(found).as_deref(), Some("https://github.com/o/r/pull/12"));
+        assert_eq!(
+            pr_url(found).as_deref(),
+            Some("https://github.com/o/r/pull/12")
+        );
         assert_eq!(pr_url(r#"{"number":12,"url":"file:///C:/x"}"#), None);
         assert_eq!(pr_url(r#"{"number":12}"#), None);
         assert_eq!(pr_url("not json"), None);
@@ -9190,7 +10134,12 @@ mod tests {
         // width (1000 - 3 gaps of 8) / 2 = 488; inside 488 - 16 - 2 = 470, so 47 columns.
         // height (600 - 24) / 2 = 288; inside 288 - 16 - 2 - 28 = 242, so 13 rows of 18 px.
         let places = grid_rects(&[1, 2, 3, 4], 1000., 600.);
-        let last = Rect { x: 8. + 488. + 8., y: 8. + 288. + 8., w: 488., h: 288. };
+        let last = Rect {
+            x: 8. + 488. + 8.,
+            y: 8. + 288. + 8.,
+            w: 488.,
+            h: 288.,
+        };
 
         assert_eq!(places[3], (4, last));
         assert_eq!(cells_in(488., 288., 10.), (47, 13));
@@ -9218,15 +10167,58 @@ mod tests {
     fn panes_split_right_and_down() {
         let workspace = one_beside_two();
         let pane = |id| Box::new(Node::Pane(id));
-        let right = Node::Split { across: false, share: 0.5, first: pane(2), second: pane(3) };
-        let whole = Node::Split { across: true, share: 0.5, first: pane(1), second: right.into() };
+        let right = Node::Split {
+            across: false,
+            share: 0.5,
+            first: pane(2),
+            second: pane(3),
+        };
+        let whole = Node::Split {
+            across: true,
+            share: 0.5,
+            first: pane(1),
+            second: right.into(),
+        };
         assert_eq!(workspace.layout, Layout::Splits(whole));
 
         // The room is 984 x 584 from (8, 8), and each split leaves an 8 px gap.
         let places = workspace.places(1000., 600.);
-        assert_eq!(places[0], (1, Rect { x: 8., y: 8., w: 488., h: 584. }));
-        assert_eq!(places[1], (2, Rect { x: 504., y: 8., w: 488., h: 288. }));
-        assert_eq!(places[2], (3, Rect { x: 504., y: 304., w: 488., h: 288. }));
+        assert_eq!(
+            places[0],
+            (
+                1,
+                Rect {
+                    x: 8.,
+                    y: 8.,
+                    w: 488.,
+                    h: 584.
+                }
+            )
+        );
+        assert_eq!(
+            places[1],
+            (
+                2,
+                Rect {
+                    x: 504.,
+                    y: 8.,
+                    w: 488.,
+                    h: 288.
+                }
+            )
+        );
+        assert_eq!(
+            places[2],
+            (
+                3,
+                Rect {
+                    x: 504.,
+                    y: 304.,
+                    w: 488.,
+                    h: 288.
+                }
+            )
+        );
     }
 
     #[test]
@@ -9236,7 +10228,18 @@ mod tests {
         // 3 takes 2's room: the whole right half.
         workspace.remove(2);
         let places = workspace.places(1000., 600.);
-        assert_eq!(places[1], (3, Rect { x: 504., y: 8., w: 488., h: 584. }));
+        assert_eq!(
+            places[1],
+            (
+                3,
+                Rect {
+                    x: 504.,
+                    y: 8.,
+                    w: 488.,
+                    h: 584.
+                }
+            )
+        );
 
         // Down to one pane, it is a grid again, so the next pane tiles beside it.
         workspace.remove(1);
@@ -9345,7 +10348,12 @@ mod tests {
         assert!((share_of(&grid) - 0.55).abs() < 1e-6);
 
         // Dragging a divider: its middle sits at 500 when the share is half.
-        let room = Rect { x: 0., y: 0., w: 1000., h: 600. };
+        let room = Rect {
+            x: 0.,
+            y: 0.,
+            w: 1000.,
+            h: 600.,
+        };
         assert_eq!(share_at(room, true, (500., 0.)), 0.5);
         assert_eq!(share_at(room, true, (-50., 0.)), MIN_SHARE);
         assert_eq!(share_at(room, false, (0., 2000.)), 1. - MIN_SHARE);
@@ -9358,9 +10366,25 @@ mod tests {
         node.dividers(room(1000., 600.), &mut Vec::new(), &mut dividers);
 
         // The middle one first, then the one between 2 and 3 (second part, path [true]).
-        assert_eq!(dividers[0].strip, Rect { x: 496., y: 8., w: 8., h: 584. });
+        assert_eq!(
+            dividers[0].strip,
+            Rect {
+                x: 496.,
+                y: 8.,
+                w: 8.,
+                h: 584.
+            }
+        );
         assert_eq!(dividers[1].path, [true]);
-        assert_eq!(dividers[1].strip, Rect { x: 504., y: 296., w: 488., h: 8. });
+        assert_eq!(
+            dividers[1].strip,
+            Rect {
+                x: 504.,
+                y: 296.,
+                w: 488.,
+                h: 8.
+            }
+        );
 
         if let Some(Node::Split { share, .. }) = node.at(&dividers[1].path) {
             *share = 0.25;
@@ -9396,8 +10420,30 @@ mod tests {
 
         let places = workspace.places(1000., 600.);
         assert_eq!(workspace.panes(), [1, 4, 2, 3]);
-        assert_eq!(places[0], (1, Rect { x: 8., y: 8., w: 488., h: 288. }));
-        assert_eq!(places[1], (4, Rect { x: 8., y: 304., w: 488., h: 288. }));
+        assert_eq!(
+            places[0],
+            (
+                1,
+                Rect {
+                    x: 8.,
+                    y: 8.,
+                    w: 488.,
+                    h: 288.
+                }
+            )
+        );
+        assert_eq!(
+            places[1],
+            (
+                4,
+                Rect {
+                    x: 8.,
+                    y: 304.,
+                    w: 488.,
+                    h: 288.
+                }
+            )
+        );
     }
 
     #[test]
@@ -9410,7 +10456,10 @@ mod tests {
 
         // A 2x2 grid turned into splits puts every pane where it was.
         let mut splits = Vec::new();
-        workspace.as_splits().unwrap().rects(room(1000., 600.), &mut splits);
+        workspace
+            .as_splits()
+            .unwrap()
+            .rects(room(1000., 600.), &mut splits);
         assert_eq!(splits, grid);
 
         // Splitting pane 4 down leaves 1 to 3 in place.
@@ -9487,8 +10536,14 @@ mod tests {
         assert_eq!(key("ctrl-alt-r"), Some(Shortcut::RenameTab));
         assert_eq!(key("ctrl-alt-{"), Some(Shortcut::ReorderTab(Dir::Left)));
         assert_eq!(key("ctrl-alt-}"), Some(Shortcut::ReorderTab(Dir::Right)));
-        assert_eq!(key("ctrl-alt-shift-left"), Some(Shortcut::MoveTab(Dir::Left)));
-        assert_eq!(key("ctrl-alt-shift-down"), Some(Shortcut::MoveTab(Dir::Down)));
+        assert_eq!(
+            key("ctrl-alt-shift-left"),
+            Some(Shortcut::MoveTab(Dir::Left))
+        );
+        assert_eq!(
+            key("ctrl-alt-shift-down"),
+            Some(Shortcut::MoveTab(Dir::Down))
+        );
         assert_eq!(key("ctrl-alt-+"), Some(Shortcut::Equalize));
 
         // Ctrl+0 is the font's normal size beside the tab numbers, and Ctrl+Alt+Shift+= (which
@@ -9500,12 +10555,35 @@ mod tests {
 
         // These stay the program's: Ctrl with a plain letter, Claude's Alt keys, Ctrl+arrows.
         let programs = [
-            "ctrl-c", "ctrl-d", "ctrl-t", "ctrl-w", "ctrl-e", "ctrl-n", "ctrl-r", "ctrl-b",
-            "ctrl-u", "ctrl-i",
-            "ctrl-l", "ctrl-v", "alt-v", "alt-enter", "alt-b", "ctrl-left", "shift-tab",
-            "tab", "enter", "shift-enter", "ctrl-alt-0", "ctrl-alt-x", "a", "shift-a",
+            "ctrl-c",
+            "ctrl-d",
+            "ctrl-t",
+            "ctrl-w",
+            "ctrl-e",
+            "ctrl-n",
+            "ctrl-r",
+            "ctrl-b",
+            "ctrl-u",
+            "ctrl-i",
+            "ctrl-l",
+            "ctrl-v",
+            "alt-v",
+            "alt-enter",
+            "alt-b",
+            "ctrl-left",
+            "shift-tab",
+            "tab",
+            "enter",
+            "shift-enter",
+            "ctrl-alt-0",
+            "ctrl-alt-x",
+            "a",
+            "shift-a",
             // Ctrl+@ (Ctrl+Shift+2) stays the program's next to Ctrl+1 to 9.
-            "ctrl-@", "ctrl-[", "ctrl-]", "ctrl-alt-shift-x",
+            "ctrl-@",
+            "ctrl-[",
+            "ctrl-]",
+            "ctrl-alt-shift-x",
         ];
         for text in programs {
             assert_eq!(key(text), None, "{text}");
@@ -9543,7 +10621,11 @@ mod tests {
 
         let app = "C:/Program Files/My App/aiconsole.exe";
         let mut words = vec![dir.join("aic-shim.cmd").display().to_string()];
-        words.extend(chat_command(None, CODEX, "gpt-6-astra", app).into_iter().skip(1));
+        words.extend(
+            chat_command(None, CODEX, "gpt-6-astra", app)
+                .into_iter()
+                .skip(1),
+        );
         // Started from another folder, so cmd finds the shim through PATH.
         let (mut hidden, output) = start_hidden_terminal(&words, &root, &[]).unwrap();
 
@@ -9559,7 +10641,8 @@ mod tests {
         let clean = "# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n";
         assert_eq!(parse_git_status(clean), Some(("main".into(), false)));
 
-        let dirty = "# branch.oid abc\n# branch.head dev\n1 .M N... 100644 100644 100644 a b src/x.rs\n";
+        let dirty =
+            "# branch.oid abc\n# branch.head dev\n1 .M N... 100644 100644 100644 a b src/x.rs\n";
         assert_eq!(parse_git_status(dirty), Some(("dev".into(), true)));
 
         let untracked = "# branch.oid abc\n# branch.head main\n? new.txt\n";
@@ -9636,7 +10719,10 @@ mod tests {
         // A new tab goes where it is put, and shows. Showing another hands the place over.
         let mut workspace = tabbed();
         workspace.add_tab(2, 6, 0);
-        assert_eq!((workspace.panes(), workspace.tabs_of(2)), (vec![4, 6], vec![6, 2]));
+        assert_eq!(
+            (workspace.panes(), workspace.tabs_of(2)),
+            (vec![4, 6], vec![6, 2])
+        );
         assert_eq!(workspace.show_tab(2), Some(6));
         assert_eq!(workspace.show_tab(2), None);
         assert_eq!(workspace.panes(), vec![4, 2]);
@@ -9659,7 +10745,10 @@ mod tests {
         // A hidden tab goes: nothing else moves.
         let mut workspace = tabbed();
         assert_eq!(workspace.remove(1), None);
-        assert_eq!((workspace.panes(), workspace.tabs_of(4)), (vec![4, 2], vec![4, 5]));
+        assert_eq!(
+            (workspace.panes(), workspace.tabs_of(4)),
+            (vec![4, 2], vec![4, 5])
+        );
 
         // The pane's last tab goes: the pane goes, as before tabs.
         workspace.remove(4);
@@ -9672,12 +10761,18 @@ mod tests {
         // Before another tab in its own pane: only the order changes, and it shows.
         let mut workspace = tabbed();
         assert!(workspace.move_tab(5, 1, Some(1)));
-        assert_eq!((workspace.tabs_of(1), workspace.panes()), (vec![5, 1, 4], vec![5, 2]));
+        assert_eq!(
+            (workspace.tabs_of(1), workspace.panes()),
+            (vec![5, 1, 4], vec![5, 2])
+        );
 
         // Into another pane, last: it shows there, and its old pane shows the next tab.
         let mut workspace = tabbed();
         assert!(workspace.move_tab(4, 2, None));
-        assert_eq!((workspace.tabs_of(2), workspace.panes()), (vec![2, 4], vec![5, 4]));
+        assert_eq!(
+            (workspace.tabs_of(2), workspace.panes()),
+            (vec![2, 4], vec![5, 4])
+        );
         assert_eq!(workspace.tabs_of(1), vec![1, 5]);
 
         // A pane's only tab moved away takes its pane with it.
@@ -9734,7 +10829,10 @@ mod tests {
     #[test]
     fn tabs_are_named_by_their_terminal_title() {
         assert_eq!(tab_title("build"), Some("build".into()));
-        assert_eq!(tab_title("  ✳ Fix the tests\u{7} "), Some("✳ Fix the tests".into()));
+        assert_eq!(
+            tab_title("  ✳ Fix the tests\u{7} "),
+            Some("✳ Fix the tests".into())
+        );
         assert_eq!(tab_title(r"C:\Program Files\PowerShell\7\pwsh.exe"), None);
         assert_eq!(tab_title(r"C:\Windows\system32\cmd.exe"), None);
         assert_eq!(tab_title(""), None);
@@ -9793,7 +10891,10 @@ mod tests {
         let said = Some("API Error: Rate limit reached".into());
         assert_eq!(read_hook(failed), Some((Status::Error, said)));
         let bare = r#"{"hook_event_name":"StopFailure","error":"server_error"}"#;
-        assert_eq!(read_hook(bare), Some((Status::Error, Some("server_error".into()))));
+        assert_eq!(
+            read_hook(bare),
+            Some((Status::Error, Some("server_error".into())))
+        );
 
         // A session starting or ending leaves the chat ready, except after a compaction.
         let start = r#"{"hook_event_name":"SessionStart","source":"startup"}"#;
@@ -9807,8 +10908,10 @@ mod tests {
 
         // Notices that tell him something but don't ask him anything change nothing.
         for kind in ["agent_completed", "auth_success", "plugin_notification"] {
-            let told = format!(r#"{{"hook_event_name":"Notification","notification_type":"{kind}",
-                "message":"x"}}"#);
+            let told = format!(
+                r#"{{"hook_event_name":"Notification","notification_type":"{kind}",
+                "message":"x"}}"#
+            );
             assert_eq!(read_hook(&told), None, "{kind}");
         }
         let teammate = r#"{"hook_event_name":"Notification",
@@ -9819,7 +10922,10 @@ mod tests {
         // Background tasks still running keep the turn going (cmux's "pending").
         let pending = r#"{"hook_event_name":"Stop","last_assistant_message":"Started it",
             "background_tasks":[{"id":"b1","type":"shell","status":"running"}]}"#;
-        assert_eq!(read_hook(pending), Some((Status::Working, Some("Started it".into()))));
+        assert_eq!(
+            read_hook(pending),
+            Some((Status::Working, Some("Started it".into())))
+        );
         let none_left = r#"{"hook_event_name":"Stop","background_tasks":[]}"#;
         assert_eq!(read_hook(none_left), Some((Status::Done, None)));
     }
@@ -9852,11 +10958,20 @@ mod tests {
 
         // A tool hook landing after the question doesn't hide it.
         assert_eq!(hook_status(Status::NeedsYou, tool), None);
-        assert_eq!(hook_status(Status::Working, tool), Some((Status::Working, None)));
+        assert_eq!(
+            hook_status(Status::Working, tool),
+            Some((Status::Working, None))
+        );
 
         // The turn ending, or a new message, does.
-        assert_eq!(hook_status(Status::NeedsYou, stop), Some((Status::Done, Some("ok".into()))));
-        assert_eq!(hook_status(Status::NeedsYou, prompt), Some((Status::Working, None)));
+        assert_eq!(
+            hook_status(Status::NeedsYou, stop),
+            Some((Status::Done, Some("ok".into())))
+        );
+        assert_eq!(
+            hook_status(Status::NeedsYou, prompt),
+            Some((Status::Working, None))
+        );
 
         // An ended program stays ended.
         assert_eq!(hook_status(Status::Ended, stop), None);
@@ -9891,7 +11006,13 @@ mod tests {
         // Only a turn in progress makes closing its pane ask first.
         assert!(mid_turn(Status::Working));
         assert!(mid_turn(Status::NeedsYou));
-        for status in [Status::Ready, Status::Done, Status::Idle, Status::Error, Status::Ended] {
+        for status in [
+            Status::Ready,
+            Status::Done,
+            Status::Idle,
+            Status::Error,
+            Status::Ended,
+        ] {
             assert!(!mid_turn(status), "{status:?}");
         }
     }
@@ -9948,7 +11069,10 @@ mod tests {
 
         // No file yet: one is made.
         save_setting(&file, "notifications", "sound", "none".into()).unwrap();
-        assert_eq!(read_note_settings(&std::fs::read_to_string(&file).unwrap()).sound, "none");
+        assert_eq!(
+            read_note_settings(&std::fs::read_to_string(&file).unwrap()).sound,
+            "none"
+        );
 
         // Other settings stay.
         let kept = r#"{"browser":{"home":"x"},"notifications":{"command":"echo hi"}}"#;
@@ -9997,7 +11121,10 @@ mod tests {
     fn shift_enter_in_claude_is_a_line_feed_and_nothing_else_changes() {
         let key = |text: &str| Keystroke::parse(text).unwrap();
 
-        assert_eq!(newline_bytes(Some(CLAUDE), &key("shift-enter")), Some(vec![b'\n']));
+        assert_eq!(
+            newline_bytes(Some(CLAUDE), &key("shift-enter")),
+            Some(vec![b'\n'])
+        );
 
         // Plain Enter still sends, and Codex and plain terminals keep Ghostty's own bytes.
         assert_eq!(newline_bytes(Some(CLAUDE), &key("enter")), None);
@@ -10042,7 +11169,10 @@ mod tests {
             chat: 7,
             title: "repo is done".into(),
             body: "All tests pass".into(),
-            agent: Some(AgentNews { kind: "claude".into(), category: "turn-complete" }),
+            agent: Some(AgentNews {
+                kind: "claude".into(),
+                category: "turn-complete",
+            }),
             effects: effects_for(true, false, &settings),
             settings,
             failed: Vec::new(),
@@ -10095,7 +11225,11 @@ mod tests {
         assert_eq!(back.failed, ["fails", "slow"]);
         assert!(!back.effects.sound);
         assert!(back.effects.desktop);
-        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -10117,7 +11251,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             text = std::fs::read_to_string(&out).unwrap_or_default();
         }
-        assert_eq!(text.trim(), "repo is done|All tests pass|claude|turn-complete");
+        assert_eq!(
+            text.trim(),
+            "repo is done|All tests pass|claude|turn-complete"
+        );
         let _ = std::fs::remove_file(&out);
     }
 
@@ -10155,7 +11292,12 @@ mod tests {
         assert_eq!(scan.scan(b"\x1b]7501;?\x07"), []);
 
         let program = |text: &str| Mark::Program(text.into());
-        let seen = [Mark::Prompt, Mark::Prompt, program("state=working:msg=SGk"), program("?")];
+        let seen = [
+            Mark::Prompt,
+            Mark::Prompt,
+            program("state=working:msg=SGk"),
+            program("?"),
+        ];
         assert_eq!(scan.marks, seen);
 
         // Notices still come through.
@@ -10164,7 +11306,11 @@ mod tests {
 
     #[test]
     fn the_shell_prompts_are_found_and_jumped_to() {
-        let size = TerminalOptions { cols: 20, rows: 4, max_scrollback: 1000 };
+        let size = TerminalOptions {
+            cols: 20,
+            rows: 4,
+            max_scrollback: 1000,
+        };
         let mut terminal = Terminal::new(size).unwrap();
         for n in 0..3 {
             terminal.vt_write(format!("\x1b]133;A\x07PS> cmd{n}\r\n").as_bytes());
@@ -10207,14 +11353,20 @@ mod tests {
         assert_eq!(read_report("state=sleeping"), None);
         assert_eq!(read_report("state=done:id=a//b"), None);
         assert_eq!(read_report("msg=SGk"), None);
-        assert_eq!(read_report("state=done:progress=140").unwrap().progress, None);
+        assert_eq!(
+            read_report("state=done:progress=140").unwrap().progress,
+            None
+        );
     }
 
     #[test]
     fn program_records_follow_the_protocol() {
         let mut programs = Vec::new();
         take_report(&mut programs, "state=working:id=build:app=cargo");
-        take_report(&mut programs, "state=working:id=build/test:msg=dGVzdHM:progress=50");
+        take_report(
+            &mut programs,
+            "state=working:id=build/test:msg=dGVzdHM:progress=50",
+        );
         take_report(&mut programs, "state=done:id=lint:app=clippy");
 
         // Working beats done; the child takes its app from its parent.
@@ -10232,7 +11384,10 @@ mod tests {
         assert_eq!(programs.len(), 1);
         take_report(&mut programs, "state=working:id=x");
         programs.retain(Program::lasts);
-        assert_eq!(program_text(&programs, shown_program(&programs).unwrap()), "clippy: Done");
+        assert_eq!(
+            program_text(&programs, shown_program(&programs).unwrap()),
+            "clippy: Done"
+        );
 
         // Idle isn't shown, and clear with no id takes everything.
         take_report(&mut programs, "state=idle:id=y");
@@ -10291,11 +11446,22 @@ mod props {
     }
 
     fn dir() -> impl Strategy<Value = Dir> {
-        prop_oneof![Just(Dir::Left), Just(Dir::Right), Just(Dir::Up), Just(Dir::Down)]
+        prop_oneof![
+            Just(Dir::Left),
+            Just(Dir::Right),
+            Just(Dir::Up),
+            Just(Dir::Down)
+        ]
     }
 
     fn shares(node: &Node, out: &mut Vec<f32>) {
-        if let Node::Split { share, first, second, .. } = node {
+        if let Node::Split {
+            share,
+            first,
+            second,
+            ..
+        } = node
+        {
             out.push(*share);
             shares(first, out);
             shares(second, out);
@@ -10313,10 +11479,32 @@ mod props {
     /// Bytes a program might print: letters, colors, wide letters, wrapping, line feeds that
     /// scroll, cursor jumps, erasing and hiding the cursor.
     const WRITES: &[&str] = &[
-        "hello", "x", "\r\n", "\r\n\r\n", "\x1b[31m", "\x1b[1;4m", "\x1b[7m", "\x1b[0m",
-        "\u{65e5}\u{672c}", "abcdefghijklmnopqrstuvwxyz0123456789", "\x1b[2J", "\x1b[H",
-        "\x1b[3;7H", "\x1b[5;20H", "\x1b[2A", "\x1b[3B", "\x1b[2K", "\x1b[K", "\x08",
-        "\x1b[?25l", "\x1b[?25h", "\x1b[1L", "\x1b[1M", "\x1b[2S", "\x1b[1T", "\x1b[3P",
+        "hello",
+        "x",
+        "\r\n",
+        "\r\n\r\n",
+        "\x1b[31m",
+        "\x1b[1;4m",
+        "\x1b[7m",
+        "\x1b[0m",
+        "\u{65e5}\u{672c}",
+        "abcdefghijklmnopqrstuvwxyz0123456789",
+        "\x1b[2J",
+        "\x1b[H",
+        "\x1b[3;7H",
+        "\x1b[5;20H",
+        "\x1b[2A",
+        "\x1b[3B",
+        "\x1b[2K",
+        "\x1b[K",
+        "\x08",
+        "\x1b[?25l",
+        "\x1b[?25h",
+        "\x1b[1L",
+        "\x1b[1M",
+        "\x1b[2S",
+        "\x1b[1T",
+        "\x1b[3P",
     ];
 
     proptest! {
@@ -10525,17 +11713,111 @@ mod fuzz {
 
     /// Pieces that look like what the readers expect, so the input gets past the first check.
     const BITS: &[&str] = &[
-        "{", "}", "[", "]", ":", ",", "\"", "\\", "'", "//", "\n", "\r\n", " ", "\t", "\0", "-", "--",
-        "-p", "-i", "@", "ssh", "user@host", "..", "../", "\\\\", "C:\\", "/", "%", "%41", "?", "&",
-        "=", "#", ";", "|", "&&", "$(x)", "`", "\u{e9}", "\u{65e5}\u{672c}", "\u{1f600}", "\u{202e}",
-        "null", "true", "false", "0", "-1", "1e999", "99999999999", "0.5", "NaN", "\"a\"", "[]",
-        "{}", "\"panes\"", "\"commands\"", "\"keys\"", "\"theme\"", "\"browser\"", "\"panels\"",
-        "\"width\"", "\"items\"", "\"each\"", "\"row\"", "\"button\"", "\"run\"", "\"text\"",
-        "\"title\"", "\"tag_name\"", "\"assets\"", "\"method\"", "\"params\"", "\"id\"",
-        "\"version\"", "http://", "https://a.b/c?d=e", "file://host/C:/x", "aiconsole://open",
-        "aiconsole://run?command=", "con", "nul", "com1", "lpt0", "aux", "{status}", "{name}",
-        "{x}", "$1\t", "dev:", "%1", "%2", "- ", "* ", "attached", "(created ", "EXITED",
-        "\x1b]", "\x1b[", "\x07", "\x1b\\", "aiconsole", ".exe", ".sha256", "Netscape", "name",
+        "{",
+        "}",
+        "[",
+        "]",
+        ":",
+        ",",
+        "\"",
+        "\\",
+        "'",
+        "//",
+        "\n",
+        "\r\n",
+        " ",
+        "\t",
+        "\0",
+        "-",
+        "--",
+        "-p",
+        "-i",
+        "@",
+        "ssh",
+        "user@host",
+        "..",
+        "../",
+        "\\\\",
+        "C:\\",
+        "/",
+        "%",
+        "%41",
+        "?",
+        "&",
+        "=",
+        "#",
+        ";",
+        "|",
+        "&&",
+        "$(x)",
+        "`",
+        "\u{e9}",
+        "\u{65e5}\u{672c}",
+        "\u{1f600}",
+        "\u{202e}",
+        "null",
+        "true",
+        "false",
+        "0",
+        "-1",
+        "1e999",
+        "99999999999",
+        "0.5",
+        "NaN",
+        "\"a\"",
+        "[]",
+        "{}",
+        "\"panes\"",
+        "\"commands\"",
+        "\"keys\"",
+        "\"theme\"",
+        "\"browser\"",
+        "\"panels\"",
+        "\"width\"",
+        "\"items\"",
+        "\"each\"",
+        "\"row\"",
+        "\"button\"",
+        "\"run\"",
+        "\"text\"",
+        "\"title\"",
+        "\"tag_name\"",
+        "\"assets\"",
+        "\"method\"",
+        "\"params\"",
+        "\"id\"",
+        "\"version\"",
+        "http://",
+        "https://a.b/c?d=e",
+        "file://host/C:/x",
+        "aiconsole://open",
+        "aiconsole://run?command=",
+        "con",
+        "nul",
+        "com1",
+        "lpt0",
+        "aux",
+        "{status}",
+        "{name}",
+        "{x}",
+        "$1\t",
+        "dev:",
+        "%1",
+        "%2",
+        "- ",
+        "* ",
+        "attached",
+        "(created ",
+        "EXITED",
+        "\x1b]",
+        "\x1b[",
+        "\x07",
+        "\x1b\\",
+        "aiconsole",
+        ".exe",
+        ".sha256",
+        "Netscape",
+        "name",
     ];
 
     fn text(rng: &mut Rng) -> String {
@@ -10569,13 +11851,44 @@ mod fuzz {
     /// A settings-file-shaped object: real section and key names holding made-up values.
     fn settings(rng: &mut Rng) -> Value {
         const SECTIONS: &[&str] = &[
-            "panes", "browser", "commands", "keys", "theme", "comforts", "workspaces", "sidebar",
-            "dock", "updates", "settings", "terminal", "notifications", "ssh", "agents",
+            "panes",
+            "browser",
+            "commands",
+            "keys",
+            "theme",
+            "comforts",
+            "workspaces",
+            "sidebar",
+            "dock",
+            "updates",
+            "settings",
+            "terminal",
+            "notifications",
+            "ssh",
+            "agents",
         ];
         const KEYS: &[&str] = &[
-            "unfocusedOpacity", "borderColor", "resizeStepPixels", "tabBar", "equalizeOnCreate",
-            "allowlist", "external", "proxy", "sshRoute", "name", "run", "key", "keys", "color",
-            "newPlacement", "defaultPath", "reorderOn", "width", "panels", "channel", "url",
+            "unfocusedOpacity",
+            "borderColor",
+            "resizeStepPixels",
+            "tabBar",
+            "equalizeOnCreate",
+            "allowlist",
+            "external",
+            "proxy",
+            "sshRoute",
+            "name",
+            "run",
+            "key",
+            "keys",
+            "color",
+            "newPlacement",
+            "defaultPath",
+            "reorderOn",
+            "width",
+            "panels",
+            "channel",
+            "url",
         ];
         let mut all = serde_json::Map::new();
         for _ in 0..rng.below(5) {
@@ -10584,7 +11897,11 @@ mod fuzz {
             for _ in 0..rng.below(5) {
                 inner.insert(rng.pick(KEYS).to_string(), json(rng, 2));
             }
-            let value = if rng.below(6) == 0 { json(rng, 2) } else { Value::Object(inner) };
+            let value = if rng.below(6) == 0 {
+                json(rng, 2)
+            } else {
+                Value::Object(inner)
+            };
             all.insert(section, value);
         }
         Value::Object(all)
@@ -10632,7 +11949,12 @@ mod fuzz {
                 Err(_) => bad.push(format!("panic on {input:?}")),
             }
         }
-        assert!(bad.is_empty(), "{name}: {} of {count} failed, first: {:#?}", bad.len(), &bad[..bad.len().min(3)]);
+        assert!(
+            bad.is_empty(),
+            "{name}: {} of {count} failed, first: {:#?}",
+            bad.len(),
+            &bad[..bad.len().min(3)]
+        );
     }
 
     fn ok<T>(_: T) -> Result<(), String> {
@@ -10647,7 +11969,11 @@ mod fuzz {
             30_000,
             |rng| {
                 let text = settings(rng).to_string();
-                if rng.below(2) == 0 { damage(rng, text) } else { text }
+                if rng.below(2) == 0 {
+                    damage(rng, text)
+                } else {
+                    text
+                }
             },
             |text| ok(settings::Loaded::from_text(text)),
         );
@@ -10655,19 +11981,13 @@ mod fuzz {
 
     #[test]
     fn section_parsers_survive_random_values() {
-        drive(
-            "section parsers",
-            2,
-            30_000,
-            settings,
-            |all| {
-                let mut problems = Vec::new();
-                panes::parse(all, &mut problems);
-                browsercfg::parse(all, &mut problems);
-                comforts::Comforts::parse(all, &mut problems);
-                Ok(())
-            },
-        );
+        drive("section parsers", 2, 30_000, settings, |all| {
+            let mut problems = Vec::new();
+            panes::parse(all, &mut problems);
+            browsercfg::parse(all, &mut problems);
+            comforts::Comforts::parse(all, &mut problems);
+            Ok(())
+        });
     }
 
     #[test]
@@ -10677,7 +11997,11 @@ mod fuzz {
             3,
             30_000,
             |rng| {
-                let text = if rng.below(2) == 0 { text(rng) } else { settings(rng).to_string() };
+                let text = if rng.below(2) == 0 {
+                    text(rng)
+                } else {
+                    settings(rng).to_string()
+                };
                 damage(rng, text)
             },
             |text| {
@@ -10706,7 +12030,11 @@ mod fuzz {
                     let key = *rng.pick(&["text", "each", "button", "row", "run", "x"]);
                     let mut o = serde_json::Map::new();
                     for _ in 0..1 + rng.below(3) {
-                        let key = if rng.below(3) == 0 { key } else { *rng.pick(&["text", "each", "row", "button", "run", "color"]) };
+                        let key = if rng.below(3) == 0 {
+                            key
+                        } else {
+                            *rng.pick(&["text", "each", "row", "button", "run", "color"])
+                        };
                         o.insert(key.to_string(), json(rng, 1));
                     }
                     Value::Object(o)
@@ -10735,8 +12063,11 @@ mod fuzz {
             |name| match layouts::clean_name(name) {
                 Err(_) => Ok(()),
                 Ok(clean) => {
-                    let safe = clean.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'));
-                    let device = ["con", "prn", "aux", "nul"].contains(&clean.to_lowercase().as_str());
+                    let safe = clean
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'));
+                    let device =
+                        ["con", "prn", "aux", "nul"].contains(&clean.to_lowercase().as_str());
                     if !safe || device || clean.is_empty() || clean.chars().count() > 40 {
                         Err(format!("took {clean:?}"))
                     } else {
@@ -10753,13 +12084,24 @@ mod fuzz {
             "ssh::Remote::parse",
             6,
             60_000,
-            |rng| (0..rng.below(5)).map(|_| text(rng)).collect::<Vec<String>>(),
+            |rng| {
+                (0..rng.below(5))
+                    .map(|_| text(rng))
+                    .collect::<Vec<String>>()
+            },
             |words| match ssh::Remote::parse(words) {
                 Err(_) => Ok(()),
                 Ok(remote) => {
                     let bad = remote.target.starts_with('-')
-                        || remote.target.chars().any(|c| c.is_whitespace() || c.is_control());
-                    if bad { Err(format!("took host {:?}", remote.target)) } else { Ok(()) }
+                        || remote
+                            .target
+                            .chars()
+                            .any(|c| c.is_whitespace() || c.is_control());
+                    if bad {
+                        Err(format!("took host {:?}", remote.target))
+                    } else {
+                        Ok(())
+                    }
                 }
             },
         );
@@ -10781,16 +12123,14 @@ mod fuzz {
             }
             out
         }
-        drive(
-            "mux::shell_quote",
-            7,
-            60_000,
-            text,
-            |word| {
-                let back = unquote(&mux::shell_quote(word));
-                if back == *word || (word == ";" && back == ";") { Ok(()) } else { Err(format!("came back {back:?}")) }
-            },
-        );
+        drive("mux::shell_quote", 7, 60_000, text, |word| {
+            let back = unquote(&mux::shell_quote(word));
+            if back == *word || (word == ";" && back == ";") {
+                Ok(())
+            } else {
+                Err(format!("came back {back:?}"))
+            }
+        });
     }
 
     #[test]
@@ -10802,7 +12142,12 @@ mod fuzz {
             |rng| {
                 let lines: Vec<String> = (0..rng.below(6))
                     .map(|_| match rng.below(3) {
-                        0 => format!("{}: {} windows (created {})", text(rng), text(rng), text(rng)),
+                        0 => format!(
+                            "{}: {} windows (created {})",
+                            text(rng),
+                            text(rng),
+                            text(rng)
+                        ),
                         1 => format!("{} [Created {}] {}", text(rng), text(rng), text(rng)),
                         _ => text(rng),
                     })
@@ -10813,7 +12158,11 @@ mod fuzz {
                 let _ = mux::parse_tmux(text);
                 let all = mux::parse_zellij(text);
                 let back = mux::from_json(&mux::to_json(&all));
-                if back.len() != all.len() { Err("to_json then from_json lost sessions".into()) } else { Ok(()) }
+                if back.len() != all.len() {
+                    Err("to_json then from_json lost sessions".into())
+                } else {
+                    Ok(())
+                }
             },
         );
     }
@@ -10829,7 +12178,11 @@ mod fuzz {
                     "tag_name": json(rng, 1), "html_url": json(rng, 1), "published_at": json(rng, 1),
                     "assets": json(rng, 2),
                 });
-                if rng.below(2) == 0 { damage(rng, release.to_string()) } else { text(rng) }
+                if rng.below(2) == 0 {
+                    damage(rng, release.to_string())
+                } else {
+                    text(rng)
+                }
             },
             |text| {
                 updater::channel_in(text);
@@ -10867,23 +12220,17 @@ mod fuzz {
 
     #[test]
     fn links_found_in_text_are_real_slices() {
-        drive(
-            "links::urls_in",
-            11,
-            60_000,
-            text,
-            |text| {
-                let mut end = 0;
-                for range in links::urls_in(text) {
-                    let ok = range.start >= end && range.end <= text.len() && range.start < range.end;
-                    if !ok || !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) {
-                        return Err(format!("range {range:?} is not a clean piece"));
-                    }
-                    end = range.end;
+        drive("links::urls_in", 11, 60_000, text, |text| {
+            let mut end = 0;
+            for range in links::urls_in(text) {
+                let ok = range.start >= end && range.end <= text.len() && range.start < range.end;
+                if !ok || !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) {
+                    return Err(format!("range {range:?} is not a clean piece"));
                 }
-                Ok(())
-            },
-        );
+                end = range.end;
+            }
+            Ok(())
+        });
     }
 
     #[test]
@@ -10898,7 +12245,11 @@ mod fuzz {
                     "version": json(rng, 0), "hook_event_name": json(rng, 0),
                     "message": json(rng, 0), "type": json(rng, 0),
                 });
-                if rng.below(2) == 0 { damage(rng, line.to_string()) } else { text(rng) }
+                if rng.below(2) == 0 {
+                    damage(rng, line.to_string())
+                } else {
+                    text(rng)
+                }
             },
             |text| {
                 let _ = cli::parse_request(text);
@@ -10962,7 +12313,8 @@ mod fuzz {
                 all.push(Step::Resize(at, d));
             }
             if panes < 5 {
-                for (across, before) in [(true, false), (true, true), (false, false), (false, true)] {
+                for (across, before) in [(true, false), (true, true), (false, false), (false, true)]
+                {
                     all.push(Step::Split(at, across, before));
                 }
             }
@@ -10973,7 +12325,10 @@ mod fuzz {
     const AREA: (f32, f32) = (1000., 600.);
 
     fn overlap(a: &Rect, b: &Rect) -> bool {
-        a.x + 0.5 < b.x + b.w && b.x + 0.5 < a.x + a.w && a.y + 0.5 < b.y + b.h && b.y + 0.5 < a.y + a.h
+        a.x + 0.5 < b.x + b.w
+            && b.x + 0.5 < a.x + a.w
+            && a.y + 0.5 < b.y + b.h
+            && b.y + 0.5 < a.y + a.h
     }
 
     /// What must hold after any step. `expect` is the panes there should be.
@@ -11019,7 +12374,13 @@ mod fuzz {
         if let Layout::Splits(node) = &space.layout {
             let mut all = Vec::new();
             fn shares(n: &Node, out: &mut Vec<f32>) {
-                if let Node::Split { share, first, second, .. } = n {
+                if let Node::Split {
+                    share,
+                    first,
+                    second,
+                    ..
+                } = n
+                {
                     out.push(*share);
                     shares(first, out);
                     shares(second, out);
@@ -11036,7 +12397,12 @@ mod fuzz {
         Ok(())
     }
 
-    fn apply(space: &mut Workspace, expect: &mut Vec<u64>, step: Step, next: &mut u64) -> Result<(), String> {
+    fn apply(
+        space: &mut Workspace,
+        expect: &mut Vec<u64>,
+        step: Step,
+        next: &mut u64,
+    ) -> Result<(), String> {
         let order = space.panes();
         let at = |i: usize| order[i.min(order.len().saturating_sub(1))];
         match step {
@@ -11091,7 +12457,10 @@ mod fuzz {
         // Breadth first from three starting grids, skipping a state already seen (by its layout,
         // its canvas and its pane set), until no new state appears or the cap is hit.
         // AIC_BOUNDED_CAP raises the cap for a deeper walk (1500000 reaches depth 5 in full).
-        let cap = std::env::var("AIC_BOUNDED_CAP").ok().and_then(|n| n.parse().ok()).unwrap_or(150_000usize);
+        let cap = std::env::var("AIC_BOUNDED_CAP")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(150_000usize);
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut frontier: Vec<(Workspace, Vec<u64>, u64, Vec<String>)> = Vec::new();
         for n in 1..=3 {
@@ -11141,6 +12510,9 @@ mod fuzz {
             seen.len(),
             frontier.len()
         );
-        assert!(checked > 10_000, "the walk was too small to mean anything: {checked}");
+        assert!(
+            checked > 10_000,
+            "the walk was too small to mean anything: {checked}"
+        );
     }
 }

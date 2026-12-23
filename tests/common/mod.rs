@@ -27,12 +27,23 @@ pub fn scratch(name: &str) -> PathBuf {
 
 pub fn run(args: &[&str], home: &Path) -> Ran {
     let mut command = Command::new(env!("CARGO_BIN_EXE_aiconsole"));
-    command.args(args).env("APPDATA", home).env("LOCALAPPDATA", home).env("USERPROFILE", home);
+    command
+        .args(args)
+        .env("APPDATA", home)
+        .env("LOCALAPPDATA", home)
+        .env("USERPROFILE", home);
     // A run inside the app must not reach the app that runs this test.
-    for name in ["AICONSOLE_PORT", "AICONSOLE_TOKEN", "AICONSOLE_CHAT", "AICONSOLE_WORKSPACE"] {
+    for name in [
+        "AICONSOLE_PORT",
+        "AICONSOLE_TOKEN",
+        "AICONSOLE_CHAT",
+        "AICONSOLE_WORKSPACE",
+    ] {
         command.env_remove(name);
     }
-    command.env_remove("CMUX_SURFACE_ID").env_remove("CMUX_WORKSPACE_ID");
+    command
+        .env_remove("CMUX_SURFACE_ID")
+        .env_remove("CMUX_WORKSPACE_ID");
 
     let started = Instant::now();
     let output = command.output().unwrap();

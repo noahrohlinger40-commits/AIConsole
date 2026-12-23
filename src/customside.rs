@@ -587,9 +587,18 @@ mod tests {
         let known = ["name", "status"];
         assert_eq!(unknown_field("{name} {status}", &known), None);
         assert_eq!(unknown_field("{oops}", &known).as_deref(), Some("oops"));
-        assert_eq!(unknown_field("{name}{oops}", &known).as_deref(), Some("oops"));
-        assert_eq!(unknown_field("x {name} y {bad} z {worse}", &known).as_deref(), Some("bad"));
-        assert_eq!(unknown_field("{name} and {status} and {bad}", &known).as_deref(), Some("bad"));
+        assert_eq!(
+            unknown_field("{name}{oops}", &known).as_deref(),
+            Some("oops")
+        );
+        assert_eq!(
+            unknown_field("x {name} y {bad} z {worse}", &known).as_deref(),
+            Some("bad")
+        );
+        assert_eq!(
+            unknown_field("{name} and {status} and {bad}", &known).as_deref(),
+            Some("bad")
+        );
         assert_eq!(unknown_field("no braces {open", &known), None);
     }
 

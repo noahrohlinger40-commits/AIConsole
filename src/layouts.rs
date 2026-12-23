@@ -402,10 +402,14 @@ mod tests {
 
     #[test]
     fn only_the_real_windows_device_names_are_refused() {
-        for bad in ["con", "CON", "Prn", "aux", "NUL", "com1", "COM9", "lpt1", "Lpt5", " com3 "] {
+        for bad in [
+            "con", "CON", "Prn", "aux", "NUL", "com1", "COM9", "lpt1", "Lpt5", " com3 ",
+        ] {
             assert!(clean_name(bad).is_err(), "{bad} should be refused");
         }
-        for fine in ["com0", "lpt0", "com10", "lpt12", "comma", "console", "com", "lpt", "my con"] {
+        for fine in [
+            "com0", "lpt0", "com10", "lpt12", "comma", "console", "com", "lpt", "my con",
+        ] {
             assert!(clean_name(fine).is_ok(), "{fine} should be accepted");
         }
     }

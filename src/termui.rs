@@ -46,7 +46,9 @@ impl AiConsole {
         let id = self.workspaces[self.active].id;
         let zoom = self.term.zooms.get(&id).copied().unwrap_or(0.);
         let base = config::base_size();
-        self.term.zooms.insert(id, config::zoom_step(base, zoom, step));
+        self.term
+            .zooms
+            .insert(id, config::zoom_step(base, zoom, step));
     }
 
     /// Tell the measuring code which zoom is on screen. Every draw does it, so the panes of
@@ -185,7 +187,11 @@ mod tests {
 
     #[test]
     fn clearing_removes_the_scrollback() {
-        let size = TerminalOptions { cols: 20, rows: 3, max_scrollback: 100_000 };
+        let size = TerminalOptions {
+            cols: 20,
+            rows: 3,
+            max_scrollback: 100_000,
+        };
         let mut terminal = Terminal::new(size).unwrap();
         terminal.vt_write(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n");
         assert!(terminal.scrollback_rows().unwrap() > 0);

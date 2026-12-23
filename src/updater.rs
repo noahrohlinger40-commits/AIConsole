@@ -429,7 +429,15 @@ impl AiConsole {
                     cx.notify();
                 }));
         }
-        Some(div().px_4().pt_2().h(px(PILL_ROOM)).flex_none().flex().child(sign))
+        Some(
+            div()
+                .px_4()
+                .pt_2()
+                .h(px(PILL_ROOM))
+                .flex_none()
+                .flex()
+                .child(sign),
+        )
     }
 
     /// A click on the pill: install an offer, try a failure again, restart after an install.
@@ -661,7 +669,10 @@ mod tests {
         ] {
             assert_eq!(base_for(Some(bad)), BASE, "{bad}");
         }
-        assert_eq!(base_for(Some("http://localhost:9/x")), "http://localhost:9/x");
+        assert_eq!(
+            base_for(Some("http://localhost:9/x")),
+            "http://localhost:9/x"
+        );
         assert_eq!(base_for(Some("http://127.0.0.1")), "http://127.0.0.1");
         assert_eq!(base_for(None), BASE);
     }
@@ -843,8 +854,13 @@ mod tests {
         let exe = folder.join("who ami.exe");
         std::fs::copy(r"C:\Windows\System32\whoami.exe", &exe).unwrap();
 
-        let done = restart_command(&exe.display().to_string()).output().unwrap();
-        let (out, err) = (String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+        let done = restart_command(&exe.display().to_string())
+            .output()
+            .unwrap();
+        let (out, err) = (
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr),
+        );
         assert!(out.contains('\\'), "stdout {out:?}, stderr {err:?}");
         assert!(!err.contains("not recognized"), "{err}");
         let _ = std::fs::remove_dir_all(&folder);
@@ -869,7 +885,10 @@ mod tests {
 
         swap_in(&new, &exe).unwrap();
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "third");
-        assert_eq!(std::fs::read_to_string(folder.join("aiconsole.old-1.exe")).unwrap(), "second");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("aiconsole.old-1.exe")).unwrap(),
+            "second"
+        );
         drop(held);
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -928,9 +947,17 @@ mod tests {
 
     #[test]
     fn the_hash_file_is_the_aiconsole_sha256_and_is_optional() {
-        let text = release_with(&["other.exe.sha256", "aiconsole.sha256", "aiconsole.exe", "aiconsole.exe.sha256"]);
+        let text = release_with(&[
+            "other.exe.sha256",
+            "aiconsole.sha256",
+            "aiconsole.exe",
+            "aiconsole.exe.sha256",
+        ]);
         let found = release_found(&text).unwrap();
-        assert_eq!(found.sha_url.as_deref(), Some("http://x/aiconsole.exe.sha256"));
+        assert_eq!(
+            found.sha_url.as_deref(),
+            Some("http://x/aiconsole.exe.sha256")
+        );
 
         let none = release_found(&release_with(&["aiconsole.exe", "other.exe.sha256"])).unwrap();
         assert_eq!(none.sha_url, None);

@@ -24,8 +24,8 @@ use crate::cli::number_param;
 use crate::groups::{Line, sidebar_lines};
 use crate::menu::{Act, Item};
 use crate::{
-    AiConsole, CLOSE_HOVER, Face, Layout, MAX_CHATS, RING, TEXT, UI, Workspace, button,
-    config, ellipsized, home_folder, mid_turn, note_settings, reorder_target, rgb, settings,
+    AiConsole, CLOSE_HOVER, Face, Layout, MAX_CHATS, RING, TEXT, UI, Workspace, button, config,
+    ellipsized, home_folder, mid_turn, note_settings, reorder_target, rgb, settings,
 };
 
 // 29.1 Settings
@@ -80,7 +80,9 @@ impl Default for Settings {
 /// A color written as #rrggbb or rrggbb.
 fn hex_color(value: &Value) -> Option<u32> {
     let digits = value.as_str()?.trim().trim_start_matches('#');
-    (digits.len() == 6).then(|| u32::from_str_radix(digits, 16).ok()).flatten()
+    (digits.len() == 6)
+        .then(|| u32::from_str_radix(digits, 16).ok())
+        .flatten()
 }
 
 impl Settings {
@@ -95,7 +97,9 @@ impl Settings {
             Some("top") => Placement::Top,
             _ => now.placement,
         };
-        now.inherit_folder = spaces["inheritFolder"].as_bool().unwrap_or(now.inherit_folder);
+        now.inherit_folder = spaces["inheritFolder"]
+            .as_bool()
+            .unwrap_or(now.inherit_folder);
         now.default_path = spaces["defaultPath"].as_str().map(PathBuf::from);
         now.reorder_on = match spaces["reorderOn"].as_str() {
             Some("never") => ReorderOn::Never,
@@ -177,7 +181,10 @@ pub fn start_folder(
 ) -> PathBuf {
     let usable = |folder: &std::path::Path| folder.is_dir().then(|| folder.to_path_buf());
     let inherited = if inherit { usable(on_screen) } else { None };
-    inherited.or_else(|| default.and_then(usable)).or_else(|| usable(on_screen)).unwrap_or(home)
+    inherited
+        .or_else(|| default.and_then(usable))
+        .or_else(|| usable(on_screen))
+        .unwrap_or(home)
 }
 
 /// Where a workspace that got news goes: the top of the unpinned ones. None when it is
@@ -192,7 +199,12 @@ impl AiConsole {
     pub fn new_workspace_folder(&self) -> PathBuf {
         let now = current();
         let shown = &self.workspaces[self.active].folder;
-        start_folder(now.inherit_folder, shown, now.default_path.as_deref(), home_folder())
+        start_folder(
+            now.inherit_folder,
+            shown,
+            now.default_path.as_deref(),
+            home_folder(),
+        )
     }
 
     /// Put a new workspace in the list where the setting says, keeping the one on screen on
@@ -251,7 +263,11 @@ impl AiConsole {
             ReorderOn::Notification => !activity,
             ReorderOn::Activity => true,
         };
-        let Some(from) = self.workspaces.iter().position(|w| w.chats().contains(&chat)) else {
+        let Some(from) = self
+            .workspaces
+            .iter()
+            .position(|w| w.chats().contains(&chat))
+        else {
             return;
         };
         // The one he is looking at is where he wants it.
@@ -279,7 +295,10 @@ impl AiConsole {
             return workspace.look.pinned;
         };
         let own = self.groups.iter().any(|g| g.id == group && g.pinned);
-        own || self.workspaces.iter().any(|w| w.group == Some(group) && w.look.pinned)
+        own || self
+            .workspaces
+            .iter()
+            .any(|w| w.group == Some(group) && w.look.pinned)
     }
 }
 
@@ -288,7 +307,11 @@ impl AiConsole {
 impl AiConsole {
     /// The strip with ☰ above the panes is gone in minimal mode.
     pub fn top_bar_height(&self) -> f32 {
-        if current().minimal { 0. } else { crate::menu::TOP_BAR }
+        if current().minimal {
+            0.
+        } else {
+            crate::menu::TOP_BAR
+        }
     }
 
     /// Ctrl+Alt+M: minimal mode on or off, kept in the settings file.
@@ -369,7 +392,9 @@ pub struct State {
 /// The mark `by` lines from `at`, stopping at either end. With no mark yet it is the first.
 pub fn nav_step(marks: &[Mark], at: Option<Mark>, by: isize) -> Option<Mark> {
     let place = at.and_then(|mark| marks.iter().position(|&seen| seen == mark));
-    let next = place.map_or(0, |place| (place as isize + by).clamp(0, marks.len() as isize - 1));
+    let next = place.map_or(0, |place| {
+        (place as isize + by).clamp(0, marks.len() as isize - 1)
+    });
     marks.get(next as usize).copied()
 }
 
@@ -402,9 +427,11 @@ impl AiConsole {
         let at = self.side.nav;
         let group_of = |mark: Mark| match mark {
             Mark::Group(id) => Some(id),
-            Mark::Workspace(id) => {
-                self.workspaces.iter().find(|w| w.id == id).and_then(|w| w.group)
-            }
+            Mark::Workspace(id) => self
+                .workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .and_then(|w| w.group),
         };
 
         match (keystroke.key.as_str(), at) {
@@ -454,9 +481,15 @@ impl AiConsole {
 impl AiConsole {
     /// How many panes in these workspaces have an agent in the middle of a turn.
     fn busy_panes(&self, workspaces: &[u64]) -> usize {
-        let panes = self.workspaces.iter().filter(|w| workspaces.contains(&w.id));
+        let panes = self
+            .workspaces
+            .iter()
+            .filter(|w| workspaces.contains(&w.id));
         let panes: Vec<u64> = panes.flat_map(Workspace::chats).collect();
-        self.chats.iter().filter(|chat| panes.contains(&chat.id) && mid_turn(chat.status)).count()
+        self.chats
+            .iter()
+            .filter(|chat| panes.contains(&chat.id) && mid_turn(chat.status))
+            .count()
     }
 
     /// Close a workspace; with an agent mid-turn in it, ask first (see 11b).
@@ -473,8 +506,12 @@ impl AiConsole {
 
     /// Delete a group and close its workspaces; with an agent mid-turn in one, ask first.
     pub fn ask_delete_group(&mut self, id: u64, cx: &mut Context<Self>) {
-        let members: Vec<u64> =
-            self.workspaces.iter().filter(|w| w.group == Some(id)).map(|w| w.id).collect();
+        let members: Vec<u64> = self
+            .workspaces
+            .iter()
+            .filter(|w| w.group == Some(id))
+            .map(|w| w.id)
+            .collect();
         if self.busy_panes(&members) > 0 && note_settings().warn_close {
             self.side.ask = Some(Ask::DeleteGroup(id));
             return;
@@ -513,7 +550,11 @@ impl AiConsole {
     fn question(&self, ask: Ask) -> String {
         match ask {
             Ask::CloseWorkspace(id) => {
-                let name = self.workspaces.iter().find(|w| w.id == id).map(Workspace::title);
+                let name = self
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map(Workspace::title);
                 let name = name.unwrap_or_default();
                 if self.busy_panes(&[id]) == 0 {
                     return format!("Close {name}?");
@@ -521,11 +562,23 @@ impl AiConsole {
                 format!("{name} has an agent in the middle of a turn. Close it anyway?")
             }
             Ask::DeleteGroup(id) => {
-                let members: Vec<u64> =
-                    self.workspaces.iter().filter(|w| w.group == Some(id)).map(|w| w.id).collect();
+                let members: Vec<u64> = self
+                    .workspaces
+                    .iter()
+                    .filter(|w| w.group == Some(id))
+                    .map(|w| w.id)
+                    .collect();
                 let busy = self.busy_panes(&members);
-                let name = self.groups.iter().find(|g| g.id == id).map(|g| g.name.clone());
-                let agents = if busy == 1 { "an agent is" } else { "agents are" };
+                let name = self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == id)
+                    .map(|g| g.name.clone());
+                let agents = if busy == 1 {
+                    "an agent is"
+                } else {
+                    "agents are"
+                };
                 format!(
                     "In {}, {agents} in the middle of a turn. Close its {} workspaces anyway?",
                     name.unwrap_or_default(),
@@ -539,22 +592,21 @@ impl AiConsole {
     pub fn ask_view(&self, cx: &mut Context<Self>) -> Option<Div> {
         let ask = self.side.ask?;
 
-        let yes = button("ask-yes", "Close (Enter)").text_color(rgb(CLOSE_HOVER)).on_click(
-            cx.listener(|console, _, window, cx| {
+        let yes = button("ask-yes", "Close (Enter)")
+            .text_color(rgb(CLOSE_HOVER))
+            .on_click(cx.listener(|console, _, window, cx| {
                 console.answer(true, cx);
                 window.focus(&console.focus);
                 cx.stop_propagation();
                 cx.notify();
-            }),
-        );
-        let no = button("ask-no", "Keep it (Esc)").on_click(cx.listener(
-            |console, _, window, cx| {
+            }));
+        let no =
+            button("ask-no", "Keep it (Esc)").on_click(cx.listener(|console, _, window, cx| {
                 console.answer(false, cx);
                 window.focus(&console.focus);
                 cx.stop_propagation();
                 cx.notify();
-            },
-        ));
+            }));
 
         let card = div()
             .flex()
@@ -593,7 +645,11 @@ pub const SSH_WIDTH: f32 = 34.;
 
 /// The tag on the row of a workspace whose panes run ssh to a host.
 pub fn ssh_tag() -> Div {
-    div().flex_none().text_xs().text_color(rgb(0x58a6ff)).child("SSH")
+    div()
+        .flex_none()
+        .text_xs()
+        .text_color(rgb(0x58a6ff))
+        .child("SSH")
 }
 
 impl AiConsole {
@@ -612,14 +668,17 @@ impl AiConsole {
             return Some(chip);
         };
 
-        Some(chip.cursor_pointer().on_click(cx.listener(move |console, _, window, cx| {
-            if let Err(why) = console.open_url(chat, &url) {
-                console.problem = Some(why.into());
-            }
-            window.focus(&console.focus);
-            cx.stop_propagation();
-            cx.notify();
-        })))
+        Some(
+            chip.cursor_pointer()
+                .on_click(cx.listener(move |console, _, window, cx| {
+                    if let Err(why) = console.open_url(chat, &url) {
+                        console.problem = Some(why.into());
+                    }
+                    window.focus(&console.focus);
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
+        )
     }
 }
 
@@ -647,7 +706,13 @@ pub fn icon_glyph(name: &str) -> String {
         "circle" | "circle.fill" | "dot" => "●",
         "bug" | "ladybug" => "🐞",
         "eye" => "👁",
-        _ => return if name.chars().count() <= 2 { name.to_string() } else { String::new() },
+        _ => {
+            return if name.chars().count() <= 2 {
+                name.to_string()
+            } else {
+                String::new()
+            };
+        }
     };
     glyph.to_string()
 }
@@ -736,7 +801,9 @@ impl AiConsole {
     /// left with no pane goes away.
     pub fn join_pane(&mut self, chat: u64, target: u64) -> Result<(), String> {
         let (from, shown) = self.pane_place(chat)?;
-        let to = self.workspace_index(target).ok_or_else(|| format!("no workspace {target}"))?;
+        let to = self
+            .workspace_index(target)
+            .ok_or_else(|| format!("no workspace {target}"))?;
         if from == to {
             return Err("it is in that workspace already".into());
         }
@@ -748,7 +815,9 @@ impl AiConsole {
         }
 
         let (w, h) = self.area;
-        let tabs = self.workspaces[from].detach(shown).ok_or("it is not in a pane")?;
+        let tabs = self.workspaces[from]
+            .detach(shown)
+            .ok_or("it is not in a pane")?;
         self.workspaces[to].take_in(shown, tabs, w, h);
 
         if self.workspaces[from].chats().is_empty() {
@@ -776,7 +845,10 @@ impl AiConsole {
     /// The focused pane swaps places with the next one.
     pub fn swap_with_next(&mut self) {
         let panes = self.workspaces[self.active].panes();
-        let Some(here) = self.focused.and_then(|id| panes.iter().position(|&p| p == id)) else {
+        let Some(here) = self
+            .focused
+            .and_then(|id| panes.iter().position(|&p| p == id))
+        else {
             return;
         };
         if let Some(&next) = panes.get((here + 1) % panes.len()) {
@@ -815,11 +887,18 @@ impl AiConsole {
 
     /// "Move pane to workspace X" for each other workspace, as lines of a pane's menu.
     pub fn join_items(&self, pane: u64) -> Vec<Item> {
-        let own = self.workspaces.iter().position(|w| w.chats().contains(&pane));
+        let own = self
+            .workspaces
+            .iter()
+            .position(|w| w.chats().contains(&pane));
         let host = own.map(|at| &self.workspaces[at].remote);
-        let others = self.workspaces.iter().enumerate().filter(|&(at, workspace)| {
-            Some(at) != own && host.is_none_or(|host| *host == workspace.remote)
-        });
+        let others = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|&(at, workspace)| {
+                Some(at) != own && host.is_none_or(|host| *host == workspace.remote)
+            });
         let lines = others.take(8).map(|(_, workspace)| {
             let label = format!("Move pane to workspace {}", workspace.title());
             Item::new(label, Act::JoinPane(pane, workspace.id))
@@ -833,14 +912,18 @@ impl AiConsole {
             return Vec::new();
         };
         let lines = self.join_items(pane).into_iter();
-        lines.filter_map(|item| Some((item.label, item.act?))).collect()
+        lines
+            .filter_map(|item| Some((item.label, item.act?)))
+            .collect()
     }
 
     /// The `pane.break`, `pane.join` and `pane.swap` methods of the command channel.
     pub fn pane_call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         let chat = |console: &Self, name: &str| match params.get(name) {
             Some(value) if !value.is_null() => number_param(params, name),
-            _ => console.focused.ok_or_else(|| "no pane has the keys".to_string()),
+            _ => console
+                .focused
+                .ok_or_else(|| "no pane has the keys".to_string()),
         };
 
         match method {
@@ -898,9 +981,17 @@ mod tests {
     fn a_new_workspace_goes_where_the_setting_says_but_never_above_the_pinned() {
         let pinned = [true, true, false, false, false];
         assert_eq!(new_place(Placement::End, 3, &pinned), 5);
-        assert_eq!(new_place(Placement::Top, 3, &pinned), 2, "under the two pinned");
+        assert_eq!(
+            new_place(Placement::Top, 3, &pinned),
+            2,
+            "under the two pinned"
+        );
         assert_eq!(new_place(Placement::AfterCurrent, 3, &pinned), 4);
-        assert_eq!(new_place(Placement::AfterCurrent, 0, &pinned), 2, "not between pinned ones");
+        assert_eq!(
+            new_place(Placement::AfterCurrent, 0, &pinned),
+            2,
+            "not between pinned ones"
+        );
         assert_eq!(new_place(Placement::AfterCurrent, 4, &pinned), 5);
     }
 
@@ -912,7 +1003,11 @@ mod tests {
 
         assert_eq!(start_folder(true, &here, Some(gone), home.clone()), here);
         assert_eq!(start_folder(false, &here, Some(&here), home.clone()), here);
-        assert_eq!(start_folder(false, gone, None, home.clone()), home, "no default: home");
+        assert_eq!(
+            start_folder(false, gone, None, home.clone()),
+            home,
+            "no default: home"
+        );
         assert_eq!(start_folder(true, gone, Some(&here), home.clone()), here);
         assert_eq!(start_folder(true, gone, Some(gone), home.clone()), home);
     }
@@ -938,10 +1033,23 @@ mod tests {
     #[test]
     fn the_sidebar_keys_stop_at_the_ends() {
         let marks = [Mark::Workspace(1), Mark::Group(9), Mark::Workspace(2)];
-        assert_eq!(nav_step(&marks, None, 1), Some(Mark::Workspace(1)), "no mark yet: the first");
-        assert_eq!(nav_step(&marks, Some(Mark::Workspace(1)), 1), Some(Mark::Group(9)));
-        assert_eq!(nav_step(&marks, Some(Mark::Workspace(2)), 1), Some(Mark::Workspace(2)));
-        assert_eq!(nav_step(&marks, Some(Mark::Workspace(1)), -1), Some(Mark::Workspace(1)));
+        assert_eq!(
+            nav_step(&marks, None, 1),
+            Some(Mark::Workspace(1)),
+            "no mark yet: the first"
+        );
+        assert_eq!(
+            nav_step(&marks, Some(Mark::Workspace(1)), 1),
+            Some(Mark::Group(9))
+        );
+        assert_eq!(
+            nav_step(&marks, Some(Mark::Workspace(2)), 1),
+            Some(Mark::Workspace(2))
+        );
+        assert_eq!(
+            nav_step(&marks, Some(Mark::Workspace(1)), -1),
+            Some(Mark::Workspace(1))
+        );
         assert_eq!(nav_step(&[], None, 1), None);
     }
 
@@ -986,7 +1094,11 @@ mod tests {
 
         assert!(target.absorb(&source, 11));
         assert_eq!(target.panes().len(), 2, "no new pane");
-        assert_eq!(target.tabs_of(11).len(), 3, "the pane has its own tab and the two");
+        assert_eq!(
+            target.tabs_of(11).len(),
+            3,
+            "the pane has its own tab and the two"
+        );
         assert!(target.chats().contains(&20) && target.chats().contains(&21));
     }
 

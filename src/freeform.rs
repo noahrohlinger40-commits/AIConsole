@@ -813,7 +813,10 @@ mod tests {
     const AREA: (f32, f32) = (1000., 600.);
 
     fn panned(x: f32, y: f32, w: f32, h: f32, pan: (f32, f32)) -> Canvas {
-        Canvas { rects: vec![(1, at(x, y, w, h))], pan }
+        Canvas {
+            rects: vec![(1, at(x, y, w, h))],
+            pan,
+        }
     }
 
     fn shown(canvas: &Canvas) -> Rect {
@@ -822,7 +825,10 @@ mod tests {
 
     #[test]
     fn the_pan_moves_every_box_in_both_directions() {
-        let canvas = Canvas { rects: two(), pan: (30., -12.) };
+        let canvas = Canvas {
+            rects: two(),
+            pan: (30., -12.),
+        };
         let placed = canvas.placed(&two());
         assert_eq!(placed[0].1, at(38., -4., 400., 300.));
         assert_eq!(placed[1].1, at(446., -4., 400., 300.));
@@ -830,18 +836,28 @@ mod tests {
 
     #[test]
     fn a_pane_with_no_box_keeps_the_layout_place_and_a_box_with_no_pane_is_not_drawn() {
-        let canvas = Canvas { rects: vec![(1, at(8., 8., 400., 300.)), (9, at(0., 0., 5., 5.))], pan: (0., 0.) };
+        let canvas = Canvas {
+            rects: vec![(1, at(8., 8., 400., 300.)), (9, at(0., 0., 5., 5.))],
+            pan: (0., 0.),
+        };
         let base = vec![(1, at(1., 1., 1., 1.)), (2, at(416., 8., 400., 300.))];
         let placed = canvas.placed(&base);
         let ids: Vec<u64> = placed.iter().map(|p| p.0).collect();
         assert_eq!(ids, vec![1, 2]);
-        assert_eq!(placed[0].1, at(8., 8., 400., 300.), "own box wins over the layout");
+        assert_eq!(
+            placed[0].1,
+            at(8., 8., 400., 300.),
+            "own box wins over the layout"
+        );
         assert_eq!(placed[1].1, at(416., 8., 400., 300.));
     }
 
     #[test]
     fn a_pane_added_while_panned_appears_where_the_layout_put_it() {
-        let mut canvas = Canvas { rects: two(), pan: (50., 20.) };
+        let mut canvas = Canvas {
+            rects: two(),
+            pan: (50., 20.),
+        };
         let mut base = two();
         base.push((3, at(8., 316., 300., 200.)));
         canvas.sync(&base);
@@ -919,7 +935,10 @@ mod tests {
 
     #[test]
     fn tidy_resets_the_pan_and_follows_the_given_order() {
-        let mut canvas = Canvas { rects: two(), pan: (30., 30.) };
+        let mut canvas = Canvas {
+            rects: two(),
+            pan: (30., 30.),
+        };
         canvas.tidy(&[2, 1], AREA);
         assert_eq!(canvas.pan, (0., 0.));
         let ids: Vec<u64> = canvas.rects.iter().map(|r| r.0).collect();

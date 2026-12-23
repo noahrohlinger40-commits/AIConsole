@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Div, Keystroke, div, prelude::*, px, relative, rgb};
 use serde_json::{Value, json};
 
-use super::browser::{self, Later};
 use super::agentcli;
+use super::browser::{self, Later};
 use super::cmds;
 use super::{
     AiConsole, CLAUDE, CODEX, Dir, MAX_CHATS, Node, Status, TOOLS, Tool, chat_command,
@@ -100,7 +100,9 @@ fn answer(
     run: impl FnOnce(&str, &Value) -> Result<Value, String>,
 ) -> String {
     let sent = serde_json::from_str::<Value>(line).ok();
-    let heard = sent.as_ref().and_then(|request| request.get("token")?.as_str());
+    let heard = sent
+        .as_ref()
+        .and_then(|request| request.get("token")?.as_str());
     if sent.is_some() && heard != Some(token) {
         let id = sent.as_ref().and_then(|request| request.get("id")).cloned();
         return failure(&id.unwrap_or_default(), "missing or wrong token");
@@ -133,7 +135,9 @@ pub(crate) fn text_param<'a>(params: &'a Value, name: &str) -> Result<&'a str, S
 
 /// The chat or workspace a request is about: a number, or a number in quotes.
 pub(crate) fn number_param(params: &Value, name: &str) -> Result<u64, String> {
-    let value = params.get(name).ok_or_else(|| format!("missing param: {name}"))?;
+    let value = params
+        .get(name)
+        .ok_or_else(|| format!("missing param: {name}"))?;
 
     // cmux names things like "surface:3"; the number after the colon is the id here.
     let plain = |text: &str| text.rsplit(':').next().unwrap_or(text).trim().parse().ok();
@@ -162,8 +166,13 @@ impl AiConsole {
         let token = self.token.clone();
 
         // A browser command may answer later, when its page does (see 20.7).
-        let id = parse_request(&call.line).map(|(id, ..)| id).unwrap_or_default();
-        let mut later = Some(Later { id, reply: call.reply.clone() });
+        let id = parse_request(&call.line)
+            .map(|(id, ..)| id)
+            .unwrap_or_default();
+        let mut later = Some(Later {
+            id,
+            reply: call.reply.clone(),
+        });
 
         let reply = answer(&call.line, &token, |method, params| {
             if let Some(name) = method.strip_prefix("browser.") {
@@ -231,7 +240,10 @@ impl AiConsole {
                 let mut rows: Vec<String> = if params["scrollback"] == true {
                     chat.history_lines()
                 } else {
-                    chat.screen.iter().map(|row| row.text.trim_end().to_string()).collect()
+                    chat.screen
+                        .iter()
+                        .map(|row| row.text.trim_end().to_string())
+                        .collect()
                 };
                 let text = last_lines(&mut rows, params.get("lines"));
                 Ok(json!({ "text": text }))
@@ -240,8 +252,14 @@ impl AiConsole {
             "notify" => {
                 let id = self.known_chat(params)?;
                 let title = text_param(params, "title")?;
-                let body = params.get("body").and_then(Value::as_str).unwrap_or_default();
-                let subtitle = params.get("subtitle").and_then(Value::as_str).unwrap_or_default();
+                let body = params
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let subtitle = params
+                    .get("subtitle")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let body = match subtitle.is_empty() {
                     true => body.to_string(),
                     false => format!("{subtitle}: {body}"),
@@ -292,7 +310,9 @@ impl AiConsole {
             "chat.image" => {
                 let path = text_param(params, "path")?;
                 let side = |name: &str| {
-                    number_param(params, name).ok().map(|n| n.clamp(1, 500) as u32)
+                    number_param(params, name)
+                        .ok()
+                        .map(|n| n.clamp(1, 500) as u32)
                 };
                 let (cols, rows) = (side("cols"), side("rows"));
                 let chat = self.chat_mut(params)?;
@@ -320,8 +340,13 @@ impl AiConsole {
             }
 
             // Tabs and equal splits (see 14.1b).
-            "surface.list" | "pane.surfaces" | "surface.new" | "surface.rename"
-            | "surface.move" | "surface.reorder" | "surface.drag_to_split"
+            "surface.list"
+            | "pane.surfaces"
+            | "surface.new"
+            | "surface.rename"
+            | "surface.move"
+            | "surface.reorder"
+            | "surface.drag_to_split"
             | "workspace.equalize" => self.surface_call(method, params, cx),
 
             // Workspace groups (see groups.rs).
@@ -379,7 +404,11 @@ impl AiConsole {
     }
 
     fn workspace_list(&self) -> Value {
-        Value::Array((0..self.workspaces.len()).map(|index| self.workspace_json(index)).collect())
+        Value::Array(
+            (0..self.workspaces.len())
+                .map(|index| self.workspace_json(index))
+                .collect(),
+        )
     }
 
     /// A new chat in the workspace on screen: a model starts Claude or Codex, a command
@@ -403,7 +432,10 @@ impl AiConsole {
             let (tool, name) = TOOLS
                 .iter()
                 .find_map(|tool| {
-                    let name = tool.models.iter().find(|name| name.eq_ignore_ascii_case(model));
+                    let name = tool
+                        .models
+                        .iter()
+                        .find(|name| name.eq_ignore_ascii_case(model));
                     name.map(|name| (*tool, *name))
                 })
                 .ok_or_else(|| format!("unknown model: {model}"))?;
@@ -545,7 +577,11 @@ impl AiConsole {
     /// The pane a request names by any of its tabs: `pane`, else `chat`, else the one that
     /// has the keys.
     pub(crate) fn pane_param(&self, params: &Value) -> Result<u64, String> {
-        let name = if given(params, "pane").is_some() { "pane" } else { "chat" };
+        let name = if given(params, "pane").is_some() {
+            "pane"
+        } else {
+            "chat"
+        };
         self.surface_param(params, name)
     }
 
@@ -597,7 +633,7 @@ fn ports_folder(settings: &Path) -> PathBuf {
 
 /// The current user's SID as an SDDL string ("S-1-5-21-..."), for a rule naming only them.
 fn user_sid_text() -> std::io::Result<String> {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, LocalFree, HLOCAL};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -617,7 +653,9 @@ fn user_sid_text() -> std::io::Result<String> {
         let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
         let mut text = windows::core::PWSTR::null();
         ConvertSidToStringSidW(user.User.Sid, &mut text).map_err(other)?;
-        let sid = text.to_string().map_err(|err| std::io::Error::other(err.to_string()));
+        let sid = text
+            .to_string()
+            .map_err(|err| std::io::Error::other(err.to_string()));
         let _ = LocalFree(Some(HLOCAL(text.0.cast())));
         sid
     }
@@ -633,8 +671,8 @@ fn owner_only(file: &Path) -> std::io::Result<()> {
         SetNamedSecurityInfoW,
     };
     use windows::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR,
-        PROTECTED_DACL_SECURITY_INFORMATION,
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
 
     let other = |err: windows::core::Error| std::io::Error::other(err.to_string());
@@ -705,7 +743,10 @@ pub fn remove_window_port_file(settings: &Path, window: u32) {
 /// Take away every file of this app, as it ends.
 pub fn remove_port_file(settings: &Path) {
     let mine = format!("{}-", std::process::id());
-    let files = std::fs::read_dir(ports_folder(settings)).into_iter().flatten().flatten();
+    let files = std::fs::read_dir(ports_folder(settings))
+        .into_iter()
+        .flatten()
+        .flatten();
     for file in files {
         if file.file_name().to_string_lossy().starts_with(&mine) {
             let _ = std::fs::remove_file(file.path());
@@ -732,24 +773,39 @@ pub(crate) fn live_windows(settings: &Path) -> Vec<Window> {
     let running: Vec<u32> = if files.is_empty() {
         Vec::new()
     } else {
-        crate::process_pairs().into_iter().map(|(pid, _)| pid).collect()
+        crate::process_pairs()
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect()
     };
 
     let mut found = Vec::new();
     for file in files.iter().rev() {
         let text = std::fs::read_to_string(file.path()).unwrap_or_default();
         let mut lines = text.lines();
-        let port = lines.next().and_then(|port| port.trim().parse::<u16>().ok());
+        let port = lines
+            .next()
+            .and_then(|port| port.trim().parse::<u16>().ok());
         let token = lines.next().unwrap_or_default().trim().to_string();
-        let number = lines.next().and_then(|number| number.trim().parse().ok()).unwrap_or(1);
+        let number = lines
+            .next()
+            .and_then(|number| number.trim().parse().ok())
+            .unwrap_or(1);
 
         // The file is named <process id>-<window>.txt.
         let name = file.file_name().to_string_lossy().into_owned();
-        let owner = name.split(['-', '.']).next().and_then(|pid| pid.parse::<u32>().ok());
+        let owner = name
+            .split(['-', '.'])
+            .next()
+            .and_then(|pid| pid.parse::<u32>().ok());
         let alive = owner.is_some_and(|pid| running.contains(&pid));
 
         match port.filter(|&port| alive && connect(port).is_ok()) {
-            Some(port) => found.push(Window { number, port, token }),
+            Some(port) => found.push(Window {
+                number,
+                port,
+                token,
+            }),
             None => {
                 let _ = std::fs::remove_file(file.path());
             }
@@ -776,24 +832,34 @@ pub(crate) struct Target {
 pub(crate) fn find_port_for(settings: &Path, target: &Target) -> Result<(u16, String), String> {
     if let Some(port) = target.socket {
         let from_env = std::env::var("AICONSOLE_TOKEN").ok();
-        let known = || live_windows(settings).into_iter().find(|window| window.port == port);
+        let known = || {
+            live_windows(settings)
+                .into_iter()
+                .find(|window| window.port == port)
+        };
         let token = from_env.or_else(|| known().map(|window| window.token));
-        return token.map(|token| (port, token)).ok_or_else(|| {
-            format!("no token is known for port {port} (set AICONSOLE_TOKEN)")
-        });
+        return token
+            .map(|token| (port, token))
+            .ok_or_else(|| format!("no token is known for port {port} (set AICONSOLE_TOKEN)"));
     }
 
     if target.window.is_none() {
-        let port = std::env::var("AICONSOLE_PORT").ok().and_then(|port| port.parse().ok());
+        let port = std::env::var("AICONSOLE_PORT")
+            .ok()
+            .and_then(|port| port.parse().ok());
         if let (Some(port), Ok(token)) = (port, std::env::var("AICONSOLE_TOKEN")) {
             return Ok((port, token));
         }
     }
 
-    let from_env = std::env::var("AICONSOLE_WINDOW").ok().and_then(|number| number.parse().ok());
+    let from_env = std::env::var("AICONSOLE_WINDOW")
+        .ok()
+        .and_then(|number| number.parse().ok());
     let wanted = target.window.or(from_env);
     let windows = live_windows(settings);
-    let pick = windows.into_iter().find(|window| wanted.is_none_or(|n: u32| n == window.number));
+    let pick = windows
+        .into_iter()
+        .find(|window| wanted.is_none_or(|n: u32| n == window.number));
     match (pick, wanted) {
         (Some(window), _) => Ok((window.port, window.token)),
         (None, Some(number)) => Err(format!("window {number} is not open")),
@@ -816,54 +882,182 @@ pub(crate) type Entry = (&'static str, &'static str, &'static str);
 pub(crate) const HELP: &[Entry] = &[
     ("ping", "", "check that the app answers"),
     ("capabilities", "", "list the methods the app understands"),
-    ("identify", "", "say which workspace, pane and tab this is, and which has the keys"),
-    ("tree", "", "show every workspace with its split layout, panes and tabs"),
+    (
+        "identify",
+        "",
+        "say which workspace, pane and tab this is, and which has the keys",
+    ),
+    (
+        "tree",
+        "",
+        "show every workspace with its split layout, panes and tabs",
+    ),
     ("list", "", "list every tab of every workspace"),
-    ("list-panels", "[--workspace N]", "list the tabs (surfaces) of a workspace"),
-    ("list-panes", "[--workspace N]", "list the panes of a workspace, with their tabs"),
-    ("list-pane-surfaces", "[--pane N]", "list the tabs of a pane"),
-    ("new", "[--folder F] [--model M] [--command C]", "start a pane"),
-    ("new-split", "left|right|up|down [--command C]", "split this pane and start a terminal"),
-    ("new-surface", "[--pane N] [--type browser --url U]", "open a new tab in a pane"),
+    (
+        "list-panels",
+        "[--workspace N]",
+        "list the tabs (surfaces) of a workspace",
+    ),
+    (
+        "list-panes",
+        "[--workspace N]",
+        "list the panes of a workspace, with their tabs",
+    ),
+    (
+        "list-pane-surfaces",
+        "[--pane N]",
+        "list the tabs of a pane",
+    ),
+    (
+        "new",
+        "[--folder F] [--model M] [--command C]",
+        "start a pane",
+    ),
+    (
+        "new-split",
+        "left|right|up|down [--command C]",
+        "split this pane and start a terminal",
+    ),
+    (
+        "new-surface",
+        "[--pane N] [--type browser --url U]",
+        "open a new tab in a pane",
+    ),
     ("focus", "[N]", "show a tab and give it the keys"),
-    ("focus-pane", "[N | left|right|up|down]", "same as focus, or go to the pane that way"),
+    (
+        "focus-pane",
+        "[N | left|right|up|down]",
+        "same as focus, or go to the pane that way",
+    ),
     ("focus-panel", "[N]", "same as focus"),
-    ("close", "[--chat N]", "close a tab; its pane's last tab closes the pane"),
+    (
+        "close",
+        "[--chat N]",
+        "close a tab; its pane's last tab closes the pane",
+    ),
     ("close-surface", "[--chat N]", "same as close"),
-    ("rename-tab", "TITLE [--surface N]", "name a tab; no title gives back its own"),
-    ("move-surface", "--pane N [--before N] [--surface N]", "move a tab into another pane"),
-    ("reorder-surface", "--index N [--surface N]", "move a tab to a place in its pane"),
-    ("drag-surface-to-split", "left|right|up|down [--pane N]", "move a tab out to a new pane"),
-    ("equalize-splits", "[--workspace N]", "give every pane the same room"),
+    (
+        "rename-tab",
+        "TITLE [--surface N]",
+        "name a tab; no title gives back its own",
+    ),
+    (
+        "move-surface",
+        "--pane N [--before N] [--surface N]",
+        "move a tab into another pane",
+    ),
+    (
+        "reorder-surface",
+        "--index N [--surface N]",
+        "move a tab to a place in its pane",
+    ),
+    (
+        "drag-surface-to-split",
+        "left|right|up|down [--pane N]",
+        "move a tab out to a new pane",
+    ),
+    (
+        "equalize-splits",
+        "[--workspace N]",
+        "give every pane the same room",
+    ),
     ("send", "[--paste] TEXT", "type text into a pane"),
     ("paste", "TEXT", "paste text into a pane"),
-    ("send-key", "KEY", "press a key in a pane, like enter or ctrl+c"),
-    ("read-screen", "[--scrollback] [--lines N]", "print what a pane shows"),
-    ("notify", "--title T [--subtitle S] [--body B]", "raise a notification"),
+    (
+        "send-key",
+        "KEY",
+        "press a key in a pane, like enter or ctrl+c",
+    ),
+    (
+        "read-screen",
+        "[--scrollback] [--lines N]",
+        "print what a pane shows",
+    ),
+    (
+        "notify",
+        "--title T [--subtitle S] [--body B]",
+        "raise a notification",
+    ),
     ("list-notifications", "", "list the notifications"),
-    ("clear-notifications", "", "remove every notification and mark all read"),
-    ("mark-notification-read", "[--chat N]", "mark a pane's (or every) notification read"),
-    ("jump-to-unread", "", "focus the pane with the newest unread notification"),
-    ("trigger-flash", "[--chat N]", "light a pane's border for a moment"),
-    ("set-status", "KEY VALUE [--icon I] [--color C] [--priority N]", "put a pill on the row"),
+    (
+        "clear-notifications",
+        "",
+        "remove every notification and mark all read",
+    ),
+    (
+        "mark-notification-read",
+        "[--chat N]",
+        "mark a pane's (or every) notification read",
+    ),
+    (
+        "jump-to-unread",
+        "",
+        "focus the pane with the newest unread notification",
+    ),
+    (
+        "trigger-flash",
+        "[--chat N]",
+        "light a pane's border for a moment",
+    ),
+    (
+        "set-status",
+        "KEY VALUE [--icon I] [--color C] [--priority N]",
+        "put a pill on the row",
+    ),
     ("clear-status", "KEY", "remove a pill from the row"),
     ("list-status", "", "list the row's pills"),
-    ("set-progress", "0.0-1.0 [--label L]", "show a progress bar on the row"),
+    (
+        "set-progress",
+        "0.0-1.0 [--label L]",
+        "show a progress bar on the row",
+    ),
     ("clear-progress", "", "remove the progress bar"),
-    ("log", "[--level L] [--source S] MESSAGE", "add a line to the row's log"),
+    (
+        "log",
+        "[--level L] [--source S] MESSAGE",
+        "add a line to the row's log",
+    ),
     ("list-log", "[--limit N]", "list the row's log"),
     ("clear-log", "", "empty the row's log"),
-    ("sidebar-state", "[--workspace N]", "dump the sidebar: status, progress, log, git, ports"),
+    (
+        "sidebar-state",
+        "[--workspace N]",
+        "dump the sidebar: status, progress, log, git, ports",
+    ),
     ("list-workspaces", "", "list the workspaces"),
     ("current-workspace", "", "show the workspace on screen"),
-    ("new-workspace", "[--folder F]", "start a workspace, in a folder if one is given"),
-    ("break-pane", "[--pane N]", "move a pane (with its tabs) out to a workspace of its own"),
-    ("join-pane", "--workspace N [--pane N]", "move a pane (with its tabs) into another workspace"),
+    (
+        "new-workspace",
+        "[--folder F]",
+        "start a workspace, in a folder if one is given",
+    ),
+    (
+        "break-pane",
+        "[--pane N]",
+        "move a pane (with its tabs) out to a workspace of its own",
+    ),
+    (
+        "join-pane",
+        "--workspace N [--pane N]",
+        "move a pane (with its tabs) into another workspace",
+    ),
     ("swap-pane", "--with N [--pane N]", "swap two panes' places"),
-    ("ssh", "USER@HOST [-p PORT] [-i KEYFILE] [--name N]", "start a workspace of ssh panes"),
-    ("upload", "FILE [--chat N]", "copy a file to the host of an SSH pane"),
+    (
+        "ssh",
+        "USER@HOST [-p PORT] [-i KEYFILE] [--name N]",
+        "start a workspace of ssh panes",
+    ),
+    (
+        "upload",
+        "FILE [--chat N]",
+        "copy a file to the host of an SSH pane",
+    ),
     ("select-workspace", "N", "bring a workspace on screen"),
-    ("close-workspace", "N", "close a workspace and end its programs"),
+    (
+        "close-workspace",
+        "N",
+        "close a workspace and end its programs",
+    ),
     (
         "workspace-group",
         concat!(
@@ -874,23 +1068,47 @@ pub(crate) const HELP: &[Entry] = &[
     ),
     ("list-windows", "", "list the open windows"),
     ("new-window", "", "open another window"),
-    ("focus-window", "[--window] N", "bring a window to the front"),
-    ("toggle-fullscreen", "", "put the window in or out of full screen"),
-    ("install", "", "register the aiconsole:// links and put the aiconsole command on PATH"),
+    (
+        "focus-window",
+        "[--window] N",
+        "bring a window to the front",
+    ),
+    (
+        "toggle-fullscreen",
+        "",
+        "put the window in or out of full screen",
+    ),
+    (
+        "install",
+        "",
+        "register the aiconsole:// links and put the aiconsole command on PATH",
+    ),
     ("uninstall", "", "take the links and the PATH entry away"),
-    ("check-update", "", "ask GitHub whether a newer release is out"),
+    (
+        "check-update",
+        "",
+        "ask GitHub whether a newer release is out",
+    ),
     (
         "update",
         "[check|install] [--channel stable|nightly]",
         "check for a newer release, or download it, check its hash and swap it in",
     ),
-    ("default-terminal", "on|off|status", "make AIConsole the default terminal, or put it back"),
+    (
+        "default-terminal",
+        "on|off|status",
+        "make AIConsole the default terminal, or put it back",
+    ),
     (
         "host",
         "run|status|list|stop",
         "the background host that keeps pane programs alive after the window closes",
     ),
-    ("relay", "", "reach this machine's session host over standard input, for ssh"),
+    (
+        "relay",
+        "",
+        "reach this machine's session host over standard input, for ssh",
+    ),
     (
         "attach",
         "[--via CMD] [--key K] [-- PROGRAM]",
@@ -901,11 +1119,31 @@ pub(crate) const HELP: &[Entry] = &[
         "list|open [--tool tmux|zellij] [--host H] [--via CMD]",
         "open tmux or zellij sessions as workspaces",
     ),
-    ("rename-workspace", "NAME [--workspace N]", "rename a workspace"),
-    ("browser", "[surface:N] COMMAND [ARGS]", "drive a browser: open, navigate, click, ..."),
-    ("image", "FILE [--cols N] [--rows N]", "draw a picture in a pane (kitty graphics)"),
-    ("preview", "FILE", "show a text file (line numbers) or a picture in a new tab"),
-    ("diff", "[FOLDER]", "show the git diff of a folder, staged and unstaged, in a new tab"),
+    (
+        "rename-workspace",
+        "NAME [--workspace N]",
+        "rename a workspace",
+    ),
+    (
+        "browser",
+        "[surface:N] COMMAND [ARGS]",
+        "drive a browser: open, navigate, click, ...",
+    ),
+    (
+        "image",
+        "FILE [--cols N] [--rows N]",
+        "draw a picture in a pane (kitty graphics)",
+    ),
+    (
+        "preview",
+        "FILE",
+        "show a text file (line numbers) or a picture in a new tab",
+    ),
+    (
+        "diff",
+        "[FOLDER]",
+        "show the git diff of a folder, staged and unstaged, in a new tab",
+    ),
     (
         "agent",
         "message --to N TEXT|inbox [--peek]|sessions|sleep|wake [--chat N]",
@@ -918,17 +1156,41 @@ pub(crate) const HELP: &[Entry] = &[
         "export FILE|import FILE|move --to N|list",
         "save the open workspaces, open a saved file, continue a session in another pane",
     ),
-    ("fork", "[right|down|left|up]", "continue this pane's agent session as a copy in a new split"),
-    ("handoff", "[--to AGENT]", "start another agent on this pane's work, with notes"),
+    (
+        "fork",
+        "[right|down|left|up]",
+        "continue this pane's agent session as a copy in a new split",
+    ),
+    (
+        "handoff",
+        "[--to AGENT]",
+        "start another agent on this pane's work, with notes",
+    ),
     (
         "surface",
         "resume set|show|clear|run [--checkpoint C --shell CMD --kind K]",
         "what this pane starts again with after a restart",
     ),
-    ("hooks", "setup|uninstall [AGENT]", "add the hooks that show an agent's status here"),
-    ("skills", "install|uninstall|list", "teach Claude and Codex the aiconsole commands"),
-    ("completion", "powershell", "print the PowerShell tab-completion script"),
-    ("help", "[COMMAND]", "print this list, or one command's usage"),
+    (
+        "hooks",
+        "setup|uninstall [AGENT]",
+        "add the hooks that show an agent's status here",
+    ),
+    (
+        "skills",
+        "install|uninstall|list",
+        "teach Claude and Codex the aiconsole commands",
+    ),
+    (
+        "completion",
+        "powershell",
+        "print the PowerShell tab-completion script",
+    ),
+    (
+        "help",
+        "[COMMAND]",
+        "print this list, or one command's usage",
+    ),
 ];
 
 /// The words that mean "run a command", not "open the window".
@@ -944,8 +1206,15 @@ pub(crate) fn every_command() -> impl Iterator<Item = &'static Entry> {
 /// What `aiconsole help COMMAND` and `aiconsole COMMAND --help` print.
 pub fn command_help(name: &str) -> Option<String> {
     let (name, usage, what) = every_command().find(|(known, ..)| *known == name)?;
-    let line = if usage.is_empty() { name.to_string() } else { format!("{name} {usage}") };
-    let (line, what) = (wrapped(&format!("aiconsole {line}"), 4), wrapped(&format!("  {what}"), 2));
+    let line = if usage.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} {usage}")
+    };
+    let (line, what) = (
+        wrapped(&format!("aiconsole {line}"), 4),
+        wrapped(&format!("  {what}"), 2),
+    );
     Some(format!("{line}\n{what}\n\n{}", options_text()))
 }
 
@@ -991,7 +1260,15 @@ fn options_text() -> String {
 
 /// Flags that stand alone; every other `--name` takes the next word as its value.
 const SWITCHES: [&str; 9] = [
-    "json", "scrollback", "paste", "all", "close-workspaces", "force", "content", "dry-run", "peek",
+    "json",
+    "scrollback",
+    "paste",
+    "all",
+    "close-workspaces",
+    "force",
+    "content",
+    "dry-run",
+    "peek",
 ];
 
 /// The text `aiconsole --help` prints.
@@ -1014,8 +1291,17 @@ pub fn help_text() -> String {
 
 /// A PowerShell script that completes command names and the global options.
 pub fn completion_script() -> String {
-    let names: Vec<String> = every_command().map(|(name, ..)| format!("'{name}'")).collect();
-    let flags = ["--json", "--chat", "--surface", "--workspace", "--window", "--help"];
+    let names: Vec<String> = every_command()
+        .map(|(name, ..)| format!("'{name}'"))
+        .collect();
+    let flags = [
+        "--json",
+        "--chat",
+        "--surface",
+        "--workspace",
+        "--window",
+        "--help",
+    ];
     let flags: Vec<String> = flags.iter().map(|flag| format!("'{flag}'")).collect();
 
     format!(
@@ -1042,15 +1328,20 @@ fn from_folder(folder: &str, typed: &str) -> String {
     if path.is_absolute() || folder.is_empty() {
         return typed.to_string();
     }
-    std::path::Path::new(folder).join(path).display().to_string()
+    std::path::Path::new(folder)
+        .join(path)
+        .display()
+        .to_string()
 }
 
 /// Drop the null values of a params object, so a flag left off is simply absent.
 fn compact(params: Value) -> Value {
     match params {
-        Value::Object(map) => {
-            Value::Object(map.into_iter().filter(|(_, value)| !value.is_null()).collect())
-        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(_, value)| !value.is_null())
+                .collect(),
+        ),
         other => other,
     }
 }
@@ -1079,7 +1370,9 @@ pub(crate) fn split_args(rest: &[String]) -> Result<Split<'_>, String> {
         } else if let Some((name, value)) = name.split_once('=') {
             flags.insert(name.to_string(), json!(value));
         } else {
-            let value = rest.next().ok_or_else(|| format!("--{name} needs a value"))?;
+            let value = rest
+                .next()
+                .ok_or_else(|| format!("--{name} needs a value"))?;
             flags.insert(name.to_string(), json!(value));
         }
     }
@@ -1146,10 +1439,14 @@ pub fn build_call(
         "identify" => ("system.identify", json!({ "chat": own() })),
         "tree" => ("system.tree", json!({ "chat": own() })),
         "list" => ("chat.list", json!({})),
-        "list-panels" => {
-            ("surface.list", json!({ "workspace": flag("workspace"), "chat": own() }))
-        }
-        "list-panes" => ("pane.list", json!({ "workspace": flag("workspace"), "chat": own() })),
+        "list-panels" => (
+            "surface.list",
+            json!({ "workspace": flag("workspace"), "chat": own() }),
+        ),
+        "list-panes" => (
+            "pane.list",
+            json!({ "workspace": flag("workspace"), "chat": own() }),
+        ),
         "new" => {
             let folder = folder_flag(flag("folder"), folder)?.unwrap_or_else(|| folder.to_string());
             let model = flag("model");
@@ -1223,7 +1520,10 @@ pub fn build_call(
         }
         "clear-status" => {
             let key = words.first().ok_or("which status? give its key")?;
-            ("sidebar.clear_status", json!({ "chat": target()?, "key": key }))
+            (
+                "sidebar.clear_status",
+                json!({ "chat": target()?, "key": key }),
+            )
         }
         "list-status" => ("sidebar.list_status", json!({ "chat": target()? })),
         "set-progress" => {
@@ -1239,11 +1539,15 @@ pub fn build_call(
             });
             ("sidebar.log", params)
         }
-        "list-log" => ("sidebar.list_log", json!({ "chat": target()?, "limit": flag("limit") })),
+        "list-log" => (
+            "sidebar.list_log",
+            json!({ "chat": target()?, "limit": flag("limit") }),
+        ),
         "clear-log" => ("sidebar.clear_log", json!({ "chat": target()? })),
-        "sidebar-state" => {
-            ("sidebar.state", json!({ "workspace": flag("workspace"), "chat": own() }))
-        }
+        "sidebar-state" => (
+            "sidebar.state",
+            json!({ "workspace": flag("workspace"), "chat": own() }),
+        ),
 
         "list-workspaces" => ("workspace.list", json!({})),
         "current-workspace" => ("workspace.current", json!({})),
@@ -1257,10 +1561,18 @@ pub fn build_call(
             ("pane.join", params)
         }
         "swap-pane" => {
-            let with = flag("with").or_else(word).ok_or("swap with which pane? use --with N")?;
-            ("pane.swap", json!({ "pane": flag("pane").or_else(own), "with": with }))
+            let with = flag("with")
+                .or_else(word)
+                .ok_or("swap with which pane? use --with N")?;
+            (
+                "pane.swap",
+                json!({ "pane": flag("pane").or_else(own), "with": with }),
+            )
         }
-        "ssh" => ("workspace.ssh", json!({ "args": words, "name": flag("name") })),
+        "ssh" => (
+            "workspace.ssh",
+            json!({ "args": words, "name": flag("name") }),
+        ),
         "upload" => ("chat.upload", json!({ "chat": target()?, "path": said })),
         "image" => {
             if words.is_empty() {
@@ -1276,10 +1588,17 @@ pub fn build_call(
             if words.is_empty() {
                 return Err("which file? give its path".into());
             }
-            ("preview.open", json!({ "path": from_folder(folder, &said), "chat": own() }))
+            (
+                "preview.open",
+                json!({ "path": from_folder(folder, &said), "chat": own() }),
+            )
         }
         "diff" => {
-            let at = if said.is_empty() { folder.to_string() } else { from_folder(folder, &said) };
+            let at = if said.is_empty() {
+                folder.to_string()
+            } else {
+                from_folder(folder, &said)
+            };
             ("diff.open", json!({ "folder": at, "chat": own() }))
         }
         // `select-workspace 3` or `select-workspace --workspace 3`.
@@ -1301,7 +1620,10 @@ pub fn build_call(
 
         // Tabs (cmux's surfaces). A surface left off is the pane's own, else the app takes
         // the one that has the keys. A plain word fills the one value a command needs.
-        "list-pane-surfaces" => ("pane.surfaces", json!({ "pane": flag("pane"), "chat": own() })),
+        "list-pane-surfaces" => (
+            "pane.surfaces",
+            json!({ "pane": flag("pane"), "chat": own() }),
+        ),
         "new-surface" => {
             let (kind, url) = (flag("type"), flag("url"));
             let params = json!({ "pane": flag("pane"), "chat": own(), "type": kind, "url": url });
@@ -1309,16 +1631,26 @@ pub fn build_call(
         }
         "rename-tab" => {
             let title = flag("title").unwrap_or_else(|| json!(said));
-            ("surface.rename", json!({ "chat": surface(), "title": title }))
+            (
+                "surface.rename",
+                json!({ "chat": surface(), "title": title }),
+            )
         }
         "move-surface" => {
-            let pane = flag("pane").or_else(word).ok_or("which pane? use --pane N")?;
+            let pane = flag("pane")
+                .or_else(word)
+                .ok_or("which pane? use --pane N")?;
             let params = json!({ "chat": surface(), "pane": pane, "before": flag("before") });
             ("surface.move", params)
         }
         "reorder-surface" => {
-            let index = flag("index").or_else(word).ok_or("which place? use --index N")?;
-            ("surface.reorder", json!({ "chat": surface(), "index": index }))
+            let index = flag("index")
+                .or_else(word)
+                .ok_or("which place? use --index N")?;
+            (
+                "surface.reorder",
+                json!({ "chat": surface(), "index": index }),
+            )
         }
         "drag-surface-to-split" => {
             let direction = words.first().copied().unwrap_or_default();
@@ -1328,16 +1660,17 @@ pub fn build_call(
             });
             ("surface.drag_to_split", params)
         }
-        "equalize-splits" => {
-            ("workspace.equalize", json!({ "workspace": flag("workspace"), "chat": own() }))
-        }
+        "equalize-splits" => (
+            "workspace.equalize",
+            json!({ "workspace": flag("workspace"), "chat": own() }),
+        ),
         other => return Err(format!("unknown command: {other}")),
     };
 
     // A call whose one required word was left off fails here, not with a quiet "ok".
-    let missing = REQUIRED.iter().find(|(want, name)| {
-        *want == method && params[*name].as_str().is_some_and(str::is_empty)
-    });
+    let missing = REQUIRED
+        .iter()
+        .find(|(want, name)| *want == method && params[*name].as_str().is_some_and(str::is_empty));
     if let Some((_, name)) = missing {
         return Err(needs(command, name));
     }
@@ -1396,7 +1729,10 @@ pub fn render(method: &str, result: &Value) -> String {
                     let (name, status, folder) = (field("name"), field("status"), field("folder"));
                     let line = format!("{mark} {id}  {name}  {status}  {folder}");
 
-                    let tabs = chat["tabs"].as_array().map(Vec::as_slice).unwrap_or_default();
+                    let tabs = chat["tabs"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
                     if tabs.len() < 2 {
                         return line;
                     }
@@ -1420,7 +1756,11 @@ pub fn render(method: &str, result: &Value) -> String {
                     let mark = if tab["focused"] == true { "*" } else { " " };
                     let title = tab["title"].as_str().unwrap_or_default();
                     let place = tab["index"].as_u64().unwrap_or_default() + 1;
-                    let hidden = if tab["shown"] == true { "" } else { " (hidden)" };
+                    let hidden = if tab["shown"] == true {
+                        ""
+                    } else {
+                        " (hidden)"
+                    };
                     let (id, pane, unread) = (&tab["id"], &tab["pane"], &tab["unread"]);
                     let tab = format!("tab {place}{hidden}");
                     format!("{mark} {id}  {title}  pane {pane}  {tab}  {unread} unread")
@@ -1443,7 +1783,11 @@ pub fn render(method: &str, result: &Value) -> String {
                     who["workspace"], who["pane"], who["surface"]
                 ),
             };
-            format!("focused  {}\ncaller   {}", place(&result["focused"]), place(&result["caller"]))
+            format!(
+                "focused  {}\ncaller   {}",
+                place(&result["focused"]),
+                place(&result["caller"])
+            )
         }
         "system.tree" => tree_text(result),
         "notification.list" => notification_lines(result),
@@ -1482,17 +1826,26 @@ fn group_call_line(
         "create" => {
             let said = rest.join(" ");
             let name = flag("name").or_else(|| (!said.is_empty()).then(|| json!(said)));
-            ("workspace_group.create", json!({ "name": name, "workspace": flag("workspace") }))
+            (
+                "workspace_group.create",
+                json!({ "name": name, "workspace": flag("workspace") }),
+            )
         }
         "rename" => {
             let name = flag("name").or_else(|| Some(json!(rest.get(1..)?.join(" "))));
-            ("workspace_group.rename", json!({ "group": need()?, "name": name }))
+            (
+                "workspace_group.rename",
+                json!({ "group": need()?, "name": name }),
+            )
         }
         "collapse" => ("workspace_group.collapse", json!({ "group": need()? })),
         "expand" => ("workspace_group.expand", json!({ "group": need()? })),
         "add" => {
             let workspace = workspace(true).ok_or("which workspace? use --workspace N")?;
-            ("workspace_group.add", json!({ "group": need()?, "workspace": workspace }))
+            (
+                "workspace_group.add",
+                json!({ "group": need()?, "workspace": workspace }),
+            )
         }
         "remove" => {
             let workspace = workspace(false).ok_or("which workspace? use --workspace N")?;
@@ -1500,15 +1853,27 @@ fn group_call_line(
         }
         "delete" => {
             let close = flag("close-workspaces").is_some().then(|| json!(true));
-            ("workspace_group.delete", json!({ "group": need()?, "close_workspaces": close }))
+            (
+                "workspace_group.delete",
+                json!({ "group": need()?, "close_workspaces": close }),
+            )
         }
         "new-workspace" => ("workspace_group.new_workspace", json!({ "group": need()? })),
-        "pin" => ("workspace_group.pin", json!({ "group": need()?, "pinned": true })),
-        "unpin" => ("workspace_group.pin", json!({ "group": need()?, "pinned": false })),
+        "pin" => (
+            "workspace_group.pin",
+            json!({ "group": need()?, "pinned": true }),
+        ),
+        "unpin" => (
+            "workspace_group.pin",
+            json!({ "group": need()?, "pinned": false }),
+        ),
         "color" => {
             let color = flag("color").or_else(|| rest.get(1).map(|word| json!(word)));
             let color = color.ok_or("which color? use #rrggbb or none")?;
-            ("workspace_group.color", json!({ "group": need()?, "color": color }))
+            (
+                "workspace_group.color",
+                json!({ "group": need()?, "color": color }),
+            )
         }
         other => return Err(format!("unknown workspace-group command: {other}")),
     };
@@ -1522,8 +1887,16 @@ fn group_lines(result: &Value) -> String {
         .iter()
         .map(|group| {
             let name = group["name"].as_str().unwrap_or_default();
-            let fold = if group["collapsed"] == true { "folded" } else { "open" };
-            let pin = if group["pinned"] == true { "  pinned" } else { "" };
+            let fold = if group["collapsed"] == true {
+                "folded"
+            } else {
+                "open"
+            };
+            let pin = if group["pinned"] == true {
+                "  pinned"
+            } else {
+                ""
+            };
             let count = group["workspaces"].as_array().map_or(0, Vec::len);
             format!("  {}  {name}  {fold}{pin}  {count} workspaces", group["id"])
         })
@@ -1536,7 +1909,11 @@ fn workspace_lines(rows: &[Value]) -> String {
     let lines: Vec<String> = rows
         .iter()
         .map(|workspace| {
-            let mark = if workspace["active"] == true { "*" } else { " " };
+            let mark = if workspace["active"] == true {
+                "*"
+            } else {
+                " "
+            };
             let id = &workspace["id"];
             let name = workspace["name"].as_str().unwrap_or_default();
             let folder = workspace["folder"].as_str().unwrap_or_default();
@@ -1549,7 +1926,10 @@ fn workspace_lines(rows: &[Value]) -> String {
 }
 
 fn capabilities_text(result: &Value) -> String {
-    let methods = result["methods"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let methods = result["methods"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let names: Vec<&str> = methods.iter().filter_map(Value::as_str).collect();
     format!(
         "{} protocol {}\n{}",
@@ -1562,15 +1942,31 @@ fn capabilities_text(result: &Value) -> String {
 /// The tree: each workspace, then its splits indented, then a line per pane.
 fn tree_text(result: &Value) -> String {
     let mut lines = Vec::new();
-    let workspaces = result["workspaces"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let workspaces = result["workspaces"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
 
     for workspace in workspaces {
-        let mark = if workspace["active"] == true { " [active]" } else { "" };
+        let mark = if workspace["active"] == true {
+            " [active]"
+        } else {
+            ""
+        };
         let name = workspace["name"].as_str().unwrap_or_default();
         lines.push(format!("workspace {} \"{name}\"{mark}", workspace["id"]));
 
-        let panes = workspace["panes"].as_array().map(Vec::as_slice).unwrap_or_default();
-        tree_node(&workspace["layout"], panes, &result["caller"], 1, &mut lines);
+        let panes = workspace["panes"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        tree_node(
+            &workspace["layout"],
+            panes,
+            &result["caller"],
+            1,
+            &mut lines,
+        );
     }
     lines.join("\n")
 }
@@ -1579,17 +1975,31 @@ fn tree_node(node: &Value, panes: &[Value], caller: &Value, depth: usize, out: &
     let pad = "  ".repeat(depth);
 
     if let Some(id) = node.get("pane") {
-        let pane = panes.iter().find(|pane| pane["id"] == *id).unwrap_or(&Value::Null);
+        let pane = panes
+            .iter()
+            .find(|pane| pane["id"] == *id)
+            .unwrap_or(&Value::Null);
         let words = |tab: &Value| {
-            let focus = if tab["focused"] == true { " [focused]" } else { "" };
-            let here = if caller["surface"] == tab["id"] { " <- you" } else { "" };
+            let focus = if tab["focused"] == true {
+                " [focused]"
+            } else {
+                ""
+            };
+            let here = if caller["surface"] == tab["id"] {
+                " <- you"
+            } else {
+                ""
+            };
             let name = tab["name"].as_str().unwrap_or_default();
             let status = tab["status"].as_str().unwrap_or_default();
             format!("{name}  {status}{focus}{here}")
         };
 
         // A pane with more than one tab gets a line for each, the shown one marked.
-        let tabs = pane["tabs"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let tabs = pane["tabs"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if tabs.len() < 2 {
             out.push(format!("{pad}pane {id}  {}", words(pane)));
             return;
@@ -1600,7 +2010,10 @@ fn tree_node(node: &Value, panes: &[Value], caller: &Value, depth: usize, out: &
             out.push(format!("{pad}  tab {}  {}{shown}", tab["id"], words(tab)));
         }
     } else if node.get("split").is_some() {
-        out.push(format!("{pad}split {}", node["split"].as_str().unwrap_or_default()));
+        out.push(format!(
+            "{pad}split {}",
+            node["split"].as_str().unwrap_or_default()
+        ));
         tree_node(&node["first"], panes, caller, depth + 1, out);
         tree_node(&node["second"], panes, caller, depth + 1, out);
     }
@@ -1615,7 +2028,10 @@ fn notification_lines(result: &Value) -> String {
             let field = |name: &str| note[name].as_str().unwrap_or_default();
             let ago = super::ago(note["seconds_ago"].as_u64().unwrap_or(0));
             let (title, body) = (field("title"), field("body"));
-            format!("{mark} {}  chat {}  {title}  {body}  {ago}", note["index"], note["chat"])
+            format!(
+                "{mark} {}  chat {}  {title}  {body}  {ago}",
+                note["index"], note["chat"]
+            )
         })
         .collect();
     lines.join("\n")
@@ -1629,7 +2045,10 @@ fn status_lines(result: &Value) -> String {
             let field = |name: &str| pill[name].as_str().unwrap_or_default();
             let (key, value) = (field("key"), field("value"));
             let (icon, color) = (field("icon"), field("color"));
-            format!("{key}={value} icon={icon} color={color} priority={}", pill["priority"])
+            format!(
+                "{key}={value} icon={icon} color={color} priority={}",
+                pill["priority"]
+            )
         })
         .collect();
     lines.join("\n")
@@ -1654,11 +2073,19 @@ fn log_lines(result: &Value) -> String {
 /// The sidebar dump: for each pane its folder, branch, ports, status, progress and log.
 fn state_text(result: &Value) -> String {
     let mut lines = vec![format!("workspace {}", result["workspace"])];
-    let panes = result["panes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let panes = result["panes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
 
     for pane in panes {
         let field = |name: &str| pane[name].as_str().unwrap_or_default();
-        lines.push(format!("pane {}  {}  {}", pane["id"], field("name"), field("status")));
+        lines.push(format!(
+            "pane {}  {}  {}",
+            pane["id"],
+            field("name"),
+            field("status")
+        ));
         lines.push(format!("  cwd {}", field("folder")));
         if let Some(branch) = pane["branch"].as_str() {
             lines.push(format!("  git {branch}"));
@@ -1692,13 +2119,18 @@ pub(crate) fn ask(port: u16, token: &str, method: &str, params: &Value) -> Resul
     writeln!(stream, "{request}").map_err(|err| err.to_string())?;
 
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).map_err(|err| err.to_string())?;
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .map_err(|err| err.to_string())?;
     let answer: Value = serde_json::from_str(&line).map_err(|_| "no answer from the app")?;
 
     if answer["ok"] == true {
         return Ok(answer["result"].clone());
     }
-    Err(answer["error"].as_str().unwrap_or("the app refused").to_string())
+    Err(answer["error"]
+        .as_str()
+        .unwrap_or("the app refused")
+        .to_string())
 }
 
 /// The options that say where a command goes, which may stand before the command or after.
@@ -1793,7 +2225,10 @@ pub fn run(args: &[String]) -> i32 {
     let chat = std::env::var("AICONSOLE_CHAT")
         .or_else(|_| std::env::var("CMUX_SURFACE_ID"))
         .ok();
-    let folder = std::env::current_dir().unwrap_or_default().display().to_string();
+    let folder = std::env::current_dir()
+        .unwrap_or_default()
+        .display()
+        .to_string();
 
     // Commands that read files or reach more than one window run on this side (see cmds.rs).
     let json = args.iter().any(|arg| arg == "--json");
@@ -1807,7 +2242,11 @@ pub fn run(args: &[String]) -> i32 {
             let (port, token) = find_port_for(&settings_folder(), &target)?;
             let result = ask(port, &token, method, &params)?;
 
-            Ok(if json { result.to_string() } else { render(method, &result) })
+            Ok(if json {
+                result.to_string()
+            } else {
+                render(method, &result)
+            })
         }),
     };
 
@@ -1927,26 +2366,83 @@ const LEVELS: [&str; 5] = ["info", "progress", "success", "warning", "error"];
 
 /// Every method the app answers, cmux's names and the older ones, for `capabilities`.
 const METHODS: &[&str] = &[
-    "system.ping", "system.capabilities", "system.identify", "system.tree",
-    "chat.list", "chat.new", "chat.focus", "chat.close", "chat.send_text", "chat.paste",
-    "chat.send_key", "chat.read_screen", "status.set",
-    "pane.list", "pane.focus", "pane.close", "pane.split", "pane.trigger_flash",
-    "pane.surfaces", "surface.list", "surface.focus", "surface.new", "surface.close",
-    "surface.rename", "surface.move", "surface.reorder", "surface.split",
-    "surface.drag_to_split", "surface.send_text", "surface.send_key", "workspace.equalize",
-    "notify", "notification.create", "notification.list", "notification.clear",
-    "notification.mark_read", "notification.jump_to_unread",
-    "sidebar.set_status", "sidebar.clear_status", "sidebar.list_status",
-    "sidebar.set_progress", "sidebar.clear_progress", "sidebar.log", "sidebar.list_log",
-    "sidebar.clear_log", "sidebar.state",
-    "workspace.list", "workspace.current", "workspace.new", "workspace.create",
-    "workspace.select", "workspace.close", "workspace.rename", "workspace.ssh", "chat.upload",
-    "workspace_group.list", "workspace_group.create", "workspace_group.rename",
-    "workspace_group.collapse", "workspace_group.expand", "workspace_group.add",
-    "workspace_group.remove", "workspace_group.delete", "workspace_group.new_workspace",
-    "preview.open", "diff.open", "chat.image",
-    "workspace_group.pin", "workspace_group.color", "pane.break", "pane.join", "pane.swap",
-    "window.info", "window.new", "window.show", "window.fullscreen", "window.url",
+    "system.ping",
+    "system.capabilities",
+    "system.identify",
+    "system.tree",
+    "chat.list",
+    "chat.new",
+    "chat.focus",
+    "chat.close",
+    "chat.send_text",
+    "chat.paste",
+    "chat.send_key",
+    "chat.read_screen",
+    "status.set",
+    "pane.list",
+    "pane.focus",
+    "pane.close",
+    "pane.split",
+    "pane.trigger_flash",
+    "pane.surfaces",
+    "surface.list",
+    "surface.focus",
+    "surface.new",
+    "surface.close",
+    "surface.rename",
+    "surface.move",
+    "surface.reorder",
+    "surface.split",
+    "surface.drag_to_split",
+    "surface.send_text",
+    "surface.send_key",
+    "workspace.equalize",
+    "notify",
+    "notification.create",
+    "notification.list",
+    "notification.clear",
+    "notification.mark_read",
+    "notification.jump_to_unread",
+    "sidebar.set_status",
+    "sidebar.clear_status",
+    "sidebar.list_status",
+    "sidebar.set_progress",
+    "sidebar.clear_progress",
+    "sidebar.log",
+    "sidebar.list_log",
+    "sidebar.clear_log",
+    "sidebar.state",
+    "workspace.list",
+    "workspace.current",
+    "workspace.new",
+    "workspace.create",
+    "workspace.select",
+    "workspace.close",
+    "workspace.rename",
+    "workspace.ssh",
+    "chat.upload",
+    "workspace_group.list",
+    "workspace_group.create",
+    "workspace_group.rename",
+    "workspace_group.collapse",
+    "workspace_group.expand",
+    "workspace_group.add",
+    "workspace_group.remove",
+    "workspace_group.delete",
+    "workspace_group.new_workspace",
+    "preview.open",
+    "diff.open",
+    "chat.image",
+    "workspace_group.pin",
+    "workspace_group.color",
+    "pane.break",
+    "pane.join",
+    "pane.swap",
+    "window.info",
+    "window.new",
+    "window.show",
+    "window.fullscreen",
+    "window.url",
 ];
 
 /// cmux's names for a method or a param, as ours: `workspace.create` is `workspace.new`,
@@ -1971,8 +2467,11 @@ fn normalize(method: &str, params: &Value) -> (String, Value) {
             map.entry("pane").or_insert(pane);
         }
         let names = [
-            ("workspace_id", "workspace"), ("surface_id", "chat"), ("group_id", "group"),
-            ("panel_id", "chat"), ("pane_id", "chat"),
+            ("workspace_id", "workspace"),
+            ("surface_id", "chat"),
+            ("group_id", "group"),
+            ("panel_id", "chat"),
+            ("pane_id", "chat"),
         ];
         for (from, to) in names {
             if let Some(value) = map.remove(from) {
@@ -2011,13 +2510,17 @@ fn last_lines(rows: &mut Vec<String>, lines: Option<&Value>) -> String {
 /// A number given as a number or as text.
 pub(crate) fn float_param(params: &Value, name: &str) -> Option<f64> {
     let value = params.get(name)?;
-    value.as_f64().or_else(|| value.as_str()?.trim().parse().ok())
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
 }
 
 /// A color word or #rrggbb, as the number gpui paints with.
 pub(crate) fn parse_color(name: &str) -> Option<u32> {
     if let Some(hex) = name.strip_prefix('#') {
-        return (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten();
+        return (hex.len() == 6)
+            .then(|| u32::from_str_radix(hex, 16).ok())
+            .flatten();
     }
 
     let color = match name.to_lowercase().as_str() {
@@ -2049,7 +2552,13 @@ impl Pill {
     /// A plain pill: a key and its words.
     pub(crate) fn new(key: &str, value: &str) -> Self {
         let (icon, color) = (String::new(), String::new());
-        Self { key: key.into(), value: value.into(), icon, color, priority: 0 }
+        Self {
+            key: key.into(),
+            value: value.into(),
+            icon,
+            color,
+            priority: 0,
+        }
     }
 }
 
@@ -2123,9 +2632,9 @@ impl SideState {
 
     fn log_json(&self, limit: Option<usize>) -> Value {
         let skip = limit.map_or(0, |limit| self.log.len().saturating_sub(limit));
-        let lines = self.log.iter().skip(skip).map(|line| {
-            json!({ "level": line.level, "source": line.source, "message": line.message })
-        });
+        let lines = self.log.iter().skip(skip).map(
+            |line| json!({ "level": line.level, "source": line.source, "message": line.message }),
+        );
         Value::Array(lines.collect())
     }
 }
@@ -2133,7 +2642,11 @@ impl SideState {
 /// The pill a set-status request describes, refused when its color is unknown.
 fn pill_from(params: &Value) -> Result<Pill, String> {
     let text = |name: &str| {
-        params.get(name).and_then(Value::as_str).unwrap_or_default().to_string()
+        params
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
     };
     let key = text_param(params, "key")?.to_string();
 
@@ -2143,7 +2656,13 @@ fn pill_from(params: &Value) -> Result<Pill, String> {
     }
     let priority = float_param(params, "priority").map_or(0, |number| number as i64);
 
-    Ok(Pill { key, value: text("value"), icon: text("icon"), color, priority })
+    Ok(Pill {
+        key,
+        value: text("value"),
+        icon: text("icon"),
+        color,
+        priority,
+    })
 }
 
 /// How a pane's row shows its pills, progress bar and last log line. None when it has none.
@@ -2180,7 +2699,12 @@ pub fn side_view(side: &SideState, cx: &gpui::App) -> Option<Div> {
             .w(relative(progress.value as f32))
             .rounded_full()
             .bg(rgb(0x58a6ff));
-        let bar = div().w_full().h(px(4.)).rounded_full().bg(rgb(0x0d1117)).child(fill);
+        let bar = div()
+            .w_full()
+            .h(px(4.))
+            .rounded_full()
+            .bg(rgb(0x0d1117))
+            .child(fill);
         column = column.child(bar);
         if !progress.label.is_empty() {
             let room = px(super::row_text_width());
@@ -2209,7 +2733,12 @@ pub fn side_view(side: &SideState, cx: &gpui::App) -> Option<Div> {
 fn layout_json(node: &Node) -> Value {
     match node {
         Node::Pane(id) => json!({ "pane": id }),
-        Node::Split { across, share, first, second } => json!({
+        Node::Split {
+            across,
+            share,
+            first,
+            second,
+        } => json!({
             "split": if *across { "across" } else { "down" },
             "share": share,
             "first": layout_json(first),
@@ -2241,7 +2770,9 @@ impl AiConsole {
             "workspace.current" => Ok(self.workspace_json(self.active)),
             "workspace.close" => {
                 let id = number_param(params, "workspace")?;
-                let index = self.workspace_index(id).ok_or_else(|| format!("no workspace {id}"))?;
+                let index = self
+                    .workspace_index(id)
+                    .ok_or_else(|| format!("no workspace {id}"))?;
                 self.close_workspace(index, cx);
                 Ok(json!({}))
             }
@@ -2315,8 +2846,14 @@ impl AiConsole {
                 if !(0.0..=1.0).contains(&value) {
                     return Err("progress must be between 0 and 1".into());
                 }
-                let label = params.get("label").and_then(Value::as_str).unwrap_or_default();
-                let progress = Progress { value, label: label.to_string() };
+                let label = params
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let progress = Progress {
+                    value,
+                    label: label.to_string(),
+                };
                 self.chat_mut(params)?.side.progress = Some(progress);
                 Ok(json!({}))
             }
@@ -2335,7 +2872,11 @@ impl AiConsole {
                     return Err(format!("level must be one of {}", LEVELS.join(", ")));
                 }
                 let source = word("source").unwrap_or_default().to_string();
-                self.chat_mut(params)?.side.push_log(LogLine { level, source, message });
+                self.chat_mut(params)?.side.push_log(LogLine {
+                    level,
+                    source,
+                    message,
+                });
                 Ok(json!({}))
             }
             "sidebar.list_log" => {
@@ -2364,18 +2905,27 @@ impl AiConsole {
     /// The workspace a request is about, by place in the list: the one named by
     /// `workspace`, else the one holding the pane `chat`, else the one on screen.
     pub(crate) fn workspace_at(&self, params: &Value) -> Result<usize, String> {
-        if params.get("workspace").is_some_and(|value| !value.is_null()) {
+        if params
+            .get("workspace")
+            .is_some_and(|value| !value.is_null())
+        {
             let id = number_param(params, "workspace")?;
-            return self.workspace_index(id).ok_or_else(|| format!("no workspace {id}"));
+            return self
+                .workspace_index(id)
+                .ok_or_else(|| format!("no workspace {id}"));
         }
         match self.opt_chat(params)? {
-            Some(chat) => self.workspace_of(chat).ok_or_else(|| format!("no chat {chat}")),
+            Some(chat) => self
+                .workspace_of(chat)
+                .ok_or_else(|| format!("no chat {chat}")),
             None => Ok(self.active),
         }
     }
 
     pub(crate) fn workspace_of(&self, chat: u64) -> Option<usize> {
-        self.workspaces.iter().position(|workspace| workspace.chats().contains(&chat))
+        self.workspaces
+            .iter()
+            .position(|workspace| workspace.chats().contains(&chat))
     }
 
     /// Which workspace, pane and tab have the keys, and which tab asked.
@@ -2444,23 +2994,27 @@ impl AiConsole {
     /// Every workspace with its split layout, its panes and their tabs, and which tab asked.
     fn tree(&self, params: &Value) -> Result<Value, String> {
         let identity = self.identify(params)?;
-        let workspaces = self.workspaces.iter().enumerate().map(|(index, workspace)| {
-            let json_of = |id: u64| self.pane_json(id);
-            let panes = workspace.panes().into_iter().filter_map(|pane| {
-                let mut row = json_of(pane)?;
-                let tabs = workspace.tabs_of(pane).into_iter().filter_map(json_of);
-                row["tabs"] = Value::Array(tabs.collect());
-                Some(row)
+        let workspaces = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .map(|(index, workspace)| {
+                let json_of = |id: u64| self.pane_json(id);
+                let panes = workspace.panes().into_iter().filter_map(|pane| {
+                    let mut row = json_of(pane)?;
+                    let tabs = workspace.tabs_of(pane).into_iter().filter_map(json_of);
+                    row["tabs"] = Value::Array(tabs.collect());
+                    Some(row)
+                });
+                json!({
+                    "id": workspace.id,
+                    "name": workspace.title().as_ref(),
+                    "active": index == self.active,
+                    "zoomed": workspace.zoomed,
+                    "layout": workspace.as_splits().map(|node| layout_json(&node)),
+                    "panes": panes.collect::<Vec<_>>(),
+                })
             });
-            json!({
-                "id": workspace.id,
-                "name": workspace.title().as_ref(),
-                "active": index == self.active,
-                "zoomed": workspace.zoomed,
-                "layout": workspace.as_splits().map(|node| layout_json(&node)),
-                "panes": panes.collect::<Vec<_>>(),
-            })
-        });
         Ok(json!({ "caller": identity["caller"], "workspaces": workspaces.collect::<Vec<_>>() }))
     }
 
@@ -2479,7 +3033,9 @@ impl AiConsole {
 
     fn notification_list(&self) -> Value {
         let notes = self.notes.iter().enumerate().map(|(index, note)| {
-            let workspace = self.workspace_of(note.chat).map(|at| self.workspaces[at].id);
+            let workspace = self
+                .workspace_of(note.chat)
+                .map(|at| self.workspaces[at].id);
             json!({
                 "index": index,
                 "chat": note.chat,
@@ -2536,11 +3092,13 @@ impl AiConsole {
         let (was_active, was_focused) = (self.active, self.focused);
         self.active = index;
         self.focused = Some(target);
-        let folder = params.get("folder").and_then(Value::as_str).map(PathBuf::from);
+        let folder = params
+            .get("folder")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
         let folder = folder.filter(|folder| folder.is_dir());
-        let home = folder.map(|folder| {
-            std::mem::replace(&mut self.workspaces[index].folder, folder)
-        });
+        let home =
+            folder.map(|folder| std::mem::replace(&mut self.workspaces[index].folder, folder));
         let made = self.open_terminal_at(Some((dir.across(), !dir.forward())), cx);
         if let Some(home) = home {
             self.workspaces[index].folder = home;
@@ -2622,7 +3180,11 @@ mod tests {
 
         let file = ports_folder(&settings).join(format!("{}-1.txt", std::process::id()));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "4000\nsecret\n1");
-        assert_eq!(file_entries(&file), [user_sid_text().unwrap()], "who may open it");
+        assert_eq!(
+            file_entries(&file),
+            [user_sid_text().unwrap()],
+            "who may open it"
+        );
         let _ = std::fs::remove_dir_all(&settings);
     }
 
@@ -2682,7 +3244,10 @@ mod tests {
     #[test]
     fn requests_are_answered_or_refused() {
         let ok = reply(r#"{"id":5,"method":"system.ping"}"#);
-        assert_eq!((ok["id"].clone(), ok["ok"].clone()), (json!(5), json!(true)));
+        assert_eq!(
+            (ok["id"].clone(), ok["ok"].clone()),
+            (json!(5), json!(true))
+        );
         assert_eq!(ok["result"]["pong"], true);
 
         // The chat can be a number or a number in quotes.
@@ -2692,7 +3257,10 @@ mod tests {
 
         // Each refusal says why, and keeps the request's id when it has one.
         let unknown = reply(r#"{"id":2,"method":"nope"}"#);
-        assert_eq!((unknown["ok"].clone(), unknown["id"].clone()), (json!(false), json!(2)));
+        assert_eq!(
+            (unknown["ok"].clone(), unknown["id"].clone()),
+            (json!(false), json!(2))
+        );
         assert_eq!(unknown["error"], "unknown method: nope");
 
         let missing = reply(r#"{"id":3,"method":"chat.send_text","params":{"chat":1}}"#);
@@ -2728,15 +3296,24 @@ mod tests {
         let (_, params, _) = build("new", None).unwrap();
         assert_eq!(params["folder"], r"C:\here");
 
-        assert_eq!(build("send hi", None).unwrap_err(), "which chat? use --chat N");
-        assert_eq!(build("focus --chat", None).unwrap_err(), "--chat needs a value");
+        assert_eq!(
+            build("send hi", None).unwrap_err(),
+            "which chat? use --chat N"
+        );
+        assert_eq!(
+            build("focus --chat", None).unwrap_err(),
+            "--chat needs a value"
+        );
         assert!(is_command("read-screen") && !is_command("notifyy"));
 
         // Workspaces: listed, made, and picked by a plain number or --workspace.
         assert_eq!(build("list-workspaces", None).unwrap().0, "workspace.list");
         assert_eq!(build("new-workspace", None).unwrap().0, "workspace.new");
         let (method, params, _) = build("select-workspace 4", None).unwrap();
-        assert_eq!((method, params), ("workspace.select", json!({ "workspace": "4" })));
+        assert_eq!(
+            (method, params),
+            ("workspace.select", json!({ "workspace": "4" }))
+        );
         let (_, params, _) = build("select-workspace --workspace 5", None).unwrap();
         assert_eq!(params, json!({ "workspace": "5" }));
         let missing = build("select-workspace", None).unwrap_err();
@@ -2751,9 +3328,16 @@ mod tests {
 
         for bare in ["send", "send-key", "set-status", "paste", "log"] {
             let said = build(bare).unwrap_err();
-            assert!(said.starts_with(&format!("{bare} needs ")), "{bare}: {said}");
+            assert!(
+                said.starts_with(&format!("{bare} needs ")),
+                "{bare}: {said}"
+            );
         }
-        assert!(build("notify --body B").unwrap_err().starts_with("notify needs title"));
+        assert!(
+            build("notify --body B")
+                .unwrap_err()
+                .starts_with("notify needs title")
+        );
         assert!(build("notify --title T").is_ok());
 
         for bad in ["notakey", "ctrl+"] {
@@ -2764,7 +3348,10 @@ mod tests {
             assert!(build(&format!("send-key {good}")).is_ok(), "{good}");
         }
 
-        assert_eq!(build("read-screen --lines abc").unwrap_err(), "--lines takes a number");
+        assert_eq!(
+            build("read-screen --lines abc").unwrap_err(),
+            "--lines takes a number"
+        );
         assert!(build("read-screen --lines 20").is_ok());
 
         let nowhere = std::env::temp_dir().join("aic-no-such-folder");
@@ -2776,7 +3363,12 @@ mod tests {
 
     #[test]
     fn help_fits_a_pane_of_80_columns() {
-        let widest = |text: &str| text.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+        let widest = |text: &str| {
+            text.lines()
+                .map(|line| line.chars().count())
+                .max()
+                .unwrap_or(0)
+        };
         assert!(widest(&help_text()) <= 80, "{}", widest(&help_text()));
         for (name, ..) in every_command() {
             let help = command_help(name).unwrap();
@@ -2816,8 +3408,14 @@ mod tests {
         assert_eq!((method, params), ("surface.drag_to_split", want));
         assert!(build("drag-surface-to-split in", Some("3")).is_err());
         let (method, params, _) = build("list-pane-surfaces --pane 4", None).unwrap();
-        assert_eq!((method, params), ("pane.surfaces", json!({ "pane": "4", "chat": "4" })));
-        assert_eq!(build("equalize-splits", None).unwrap().0, "workspace.equalize");
+        assert_eq!(
+            (method, params),
+            ("pane.surfaces", json!({ "pane": "4", "chat": "4" }))
+        );
+        assert_eq!(
+            build("equalize-splits", None).unwrap().0,
+            "workspace.equalize"
+        );
         assert_eq!(build("new-surface", None).unwrap().0, "surface.new");
 
         // A split goes to any of four sides of the pane, whichever tab names it.
@@ -2830,9 +3428,15 @@ mod tests {
         assert_eq!(normalize("surface.close", &json!({})).0, "chat.close");
         assert_eq!(normalize("surface.split", &json!({})).0, "pane.split");
         let (method, params) = normalize("surface.send_text", &json!({ "surface_id": 4 }));
-        assert_eq!((method.as_str(), params), ("chat.send_text", json!({ "chat": 4 })));
+        assert_eq!(
+            (method.as_str(), params),
+            ("chat.send_text", json!({ "chat": 4 }))
+        );
         let both = json!({ "surface_id": 4, "pane_id": 2 });
-        assert_eq!(normalize("surface.move", &both).1, json!({ "chat": 4, "pane": 2 }));
+        assert_eq!(
+            normalize("surface.move", &both).1,
+            json!({ "chat": 4, "pane": 2 })
+        );
         let pane = normalize("pane.focus", &json!({ "pane_id": 2 })).1;
         assert_eq!(pane, json!({ "chat": 2, "pane": 2 }));
 
@@ -2840,7 +3444,10 @@ mod tests {
         let (_, params, _) = build("send --surface 6 ls", None).unwrap();
         assert_eq!(params, json!({ "chat": "6", "text": "ls" }));
 
-        assert_eq!(build("move-surface", None).unwrap_err(), "which pane? use --pane N");
+        assert_eq!(
+            build("move-surface", None).unwrap_err(),
+            "which pane? use --pane N"
+        );
         assert!(is_command("list-pane-surfaces") && is_command("drag-surface-to-split"));
     }
 
@@ -2856,7 +3463,10 @@ mod tests {
         let first = "* 4  build  pane 4  tab 1  0 unread";
         let want = format!("{first}\n  9  tests  pane 4  tab 2 (hidden)  2 unread");
         assert_eq!(text, want);
-        assert_eq!(render("surface.new", &json!({ "surface": 12 })), "surface 12");
+        assert_eq!(
+            render("surface.new", &json!({ "surface": 12 })),
+            "surface 12"
+        );
 
         // A pane lists its tabs after its line; a pane with one tab reads as before.
         let panes = json!([
@@ -2869,9 +3479,7 @@ mod tests {
         assert_eq!(render("pane.list", &panes), want);
 
         // The tree gives a pane with tabs a line per tab, the shown one and the caller marked.
-        let tab = |id: u64, name: &str| {
-            json!({ "id": id, "name": name, "status": "Ready", "focused": id == 4 })
-        };
+        let tab = |id: u64, name: &str| json!({ "id": id, "name": name, "status": "Ready", "focused": id == 4 });
         let tree = json!({
             "caller": { "workspace": 0, "pane": 4, "surface": 9 },
             "workspaces": [{
@@ -2904,7 +3512,10 @@ mod tests {
         let text = render("workspace.list", &workspaces);
         let want = "  0  merge  2 panes  1 unread  C:\\m\n* 3  Notes  1 panes  0 unread  C:\\b";
         assert_eq!(text, want);
-        assert_eq!(render("workspace.new", &json!({ "workspace": 7 })), "workspace 7");
+        assert_eq!(
+            render("workspace.new", &json!({ "workspace": 7 })),
+            "workspace 7"
+        );
     }
 
     #[test]
@@ -2944,7 +3555,10 @@ mod tests {
         let file = ports_folder(&settings).join("4294967295-1.txt");
         std::fs::write(&file, format!("{port}\ntok\n1")).unwrap();
 
-        assert_eq!(find_port(&settings), Err("AIConsole is not running".to_string()));
+        assert_eq!(
+            find_port(&settings),
+            Err("AIConsole is not running".to_string())
+        );
         assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&settings);
     }
@@ -2969,13 +3583,18 @@ mod tests {
 
         let mut closed = 0;
         for mut stream in &idle {
-            stream.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
             let mut byte = [0u8; 1];
             if stream.read(&mut byte).is_ok_and(|n| n == 0) {
                 closed += 1;
             }
         }
-        assert!(closed >= 200 - crate::MAX_CONNECTIONS, "only {closed} were closed");
+        assert!(
+            closed >= 200 - crate::MAX_CONNECTIONS,
+            "only {closed} were closed"
+        );
 
         // Once the idle ones are gone a client with the token is answered.
         drop(idle);
@@ -3029,7 +3648,10 @@ mod tests {
         let mut lines = BufReader::new(stream).lines();
         let first: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         let second: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        assert_eq!(first, json!({ "id": 1, "ok": true, "result": { "pong": true } }));
+        assert_eq!(
+            first,
+            json!({ "id": 1, "ok": true, "result": { "pong": true } })
+        );
         assert_eq!(second["error"], "unknown method: bogus");
         let third: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(third["error"], "missing or wrong token");
@@ -3063,7 +3685,9 @@ mod tests {
         stuck.write_all(b"{\"id\":1,").unwrap();
 
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         writeln!(stream, "{}", signed(r#"{"id":2,"method":"system.ping"}"#)).unwrap();
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
@@ -3117,7 +3741,10 @@ mod tests {
         // A pane's PATH: the shims first, then the real one, then Windows' own.
         let mut dirs = vec![bin.clone(), real];
         dirs.extend(std::env::split_paths(&fresh_path().unwrap()));
-        let path = std::env::join_paths(dirs).unwrap().to_string_lossy().into_owned();
+        let path = std::env::join_paths(dirs)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let env = [("PATH", path)];
 
         let words = ["cmd.exe", "/c", "claude", "hello"].map(String::from);
@@ -3146,7 +3773,10 @@ mod tests {
         // The old form, `set-status TEXT --state S`, still sets the one status line.
         let (method, params) = call("set-status Building --state working", Some("4"));
         assert_eq!(method, "status.set");
-        assert_eq!(params, json!({ "chat": "4", "text": "Building", "state": "working" }));
+        assert_eq!(
+            params,
+            json!({ "chat": "4", "text": "Building", "state": "working" })
+        );
         // Its states are cmux's agent states, Idle and Error included (see 11b).
         let (method, params) = call("set-status Rate limited --state error", Some("4"));
         assert_eq!((method, &params["state"]), ("status.set", &json!("error")));
@@ -3156,7 +3786,10 @@ mod tests {
 
         let (method, params) = call("set-progress 0.4 --label half", Some("4"));
         assert_eq!(method, "sidebar.set_progress");
-        assert_eq!(params, json!({ "chat": "4", "value": "0.4", "label": "half" }));
+        assert_eq!(
+            params,
+            json!({ "chat": "4", "value": "0.4", "label": "half" })
+        );
 
         let (method, params) = call("log --level error --source ci step 2 failed", Some("4"));
         assert_eq!(method, "sidebar.log");
@@ -3165,12 +3798,21 @@ mod tests {
         });
         assert_eq!(params, want);
 
-        assert_eq!(call("clear-status build", Some("4")).0, "sidebar.clear_status");
+        assert_eq!(
+            call("clear-status build", Some("4")).0,
+            "sidebar.clear_status"
+        );
         assert_eq!(call("list-status", Some("4")).0, "sidebar.list_status");
-        assert_eq!(call("clear-progress", Some("4")).0, "sidebar.clear_progress");
+        assert_eq!(
+            call("clear-progress", Some("4")).0,
+            "sidebar.clear_progress"
+        );
         assert_eq!(call("list-log --limit 3", Some("4")).1["limit"], "3");
         assert_eq!(call("clear-log", Some("4")).0, "sidebar.clear_log");
-        assert_eq!(call("sidebar-state --workspace 2", None).1, json!({ "workspace": "2" }));
+        assert_eq!(
+            call("sidebar-state --workspace 2", None).1,
+            json!({ "workspace": "2" })
+        );
     }
 
     #[test]
@@ -3183,28 +3825,50 @@ mod tests {
         // A switch stands alone and does not eat the next word.
         let (method, params) = call("read-screen --scrollback --lines 20", Some("1"));
         assert_eq!(method, "chat.read_screen");
-        assert_eq!(params, json!({ "chat": "1", "scrollback": true, "lines": "20" }));
+        assert_eq!(
+            params,
+            json!({ "chat": "1", "scrollback": true, "lines": "20" })
+        );
         assert_eq!(call("send --paste hello there", Some("1")).0, "chat.paste");
         assert_eq!(call("paste hi", Some("1")).0, "chat.paste");
 
         let (method, params) = call("new-split left --command dir", Some("3"));
         assert_eq!(method, "pane.split");
-        assert_eq!(params, json!({ "direction": "left", "command": "dir", "chat": "3" }));
+        assert_eq!(
+            params,
+            json!({ "direction": "left", "command": "dir", "chat": "3" })
+        );
         let args = ["new-split".to_string(), "sideways".to_string()];
-        assert!(build_call(&args, None, "").unwrap_err().contains("left, right, up or down"));
+        assert!(
+            build_call(&args, None, "")
+                .unwrap_err()
+                .contains("left, right, up or down")
+        );
 
-        assert_eq!(call("notify --title T --subtitle S", Some("2")).1["subtitle"], "S");
+        assert_eq!(
+            call("notify --title T --subtitle S", Some("2")).1["subtitle"],
+            "S"
+        );
         assert_eq!(call("list-notifications", None).0, "notification.list");
         assert_eq!(call("clear-notifications", None).0, "notification.clear");
-        assert_eq!(call("mark-notification-read", None).0, "notification.mark_read");
-        assert_eq!(call("jump-to-unread", None).0, "notification.jump_to_unread");
+        assert_eq!(
+            call("mark-notification-read", None).0,
+            "notification.mark_read"
+        );
+        assert_eq!(
+            call("jump-to-unread", None).0,
+            "notification.jump_to_unread"
+        );
         assert_eq!(call("trigger-flash", Some("6")).1, json!({ "chat": "6" }));
 
         assert_eq!(call("capabilities", None).0, "system.capabilities");
         assert_eq!(call("identify", Some("6")).1, json!({ "chat": "6" }));
         assert_eq!(call("tree", None).1, json!({}));
         assert_eq!(call("current-workspace", None).0, "workspace.current");
-        assert_eq!(call("close-workspace 3", None).1, json!({ "workspace": "3" }));
+        assert_eq!(
+            call("close-workspace 3", None).1,
+            json!({ "workspace": "3" })
+        );
         let (method, params) = call("rename-workspace My Work", Some("6"));
         assert_eq!(method, "workspace.rename");
         assert_eq!(params, json!({ "chat": "6", "name": "My Work" }));
@@ -3225,13 +3889,22 @@ mod tests {
         );
         assert_eq!(
             call("workspace-group rename 4 New name"),
-            ("workspace_group.rename", json!({ "group": "4", "name": "New name" }))
+            (
+                "workspace_group.rename",
+                json!({ "group": "4", "name": "New name" })
+            )
         );
         assert_eq!(
             call("workspace-group add 4 --workspace 9"),
-            ("workspace_group.add", json!({ "group": "4", "workspace": "9" }))
+            (
+                "workspace_group.add",
+                json!({ "group": "4", "workspace": "9" })
+            )
         );
-        assert_eq!(call("workspace-group add 4 9").1, json!({ "group": "4", "workspace": "9" }));
+        assert_eq!(
+            call("workspace-group add 4 9").1,
+            json!({ "group": "4", "workspace": "9" })
+        );
         assert_eq!(
             call("workspace-group remove 9"),
             ("workspace_group.remove", json!({ "workspace": "9" }))
@@ -3365,12 +4038,19 @@ mod tests {
         // The log keeps its newest lines only.
         for n in 0..LOG_KEPT + 5 {
             let (level, source) = ("info".to_string(), String::new());
-            side.push_log(LogLine { level, source, message: n.to_string() });
+            side.push_log(LogLine {
+                level,
+                source,
+                message: n.to_string(),
+            });
         }
         assert_eq!(side.log.len(), LOG_KEPT);
         assert_eq!(side.log[0].message, "5");
         assert_eq!(side.log_json(Some(2)).as_array().unwrap().len(), 2);
-        assert_eq!(side.log_json(Some(2))[1]["message"], (LOG_KEPT + 4).to_string());
+        assert_eq!(
+            side.log_json(Some(2))[1]["message"],
+            (LOG_KEPT + 4).to_string()
+        );
         assert_eq!(side.progress_json(), Value::Null);
 
         // Colors: names and #rrggbb; anything else is refused with its name.
@@ -3381,7 +4061,10 @@ mod tests {
         assert_eq!(bad.unwrap_err(), "unknown color: mauve");
         let good = pill_from(&json!({ "key": "k", "value": "v", "priority": "3" })).unwrap();
         assert_eq!(good.priority, 3);
-        assert_eq!(pill_from(&json!({ "value": "v" })).unwrap_err(), "missing param: key");
+        assert_eq!(
+            pill_from(&json!({ "value": "v" })).unwrap_err(),
+            "missing param: key"
+        );
     }
 
     #[test]
@@ -3441,13 +4124,19 @@ mod tests {
             "index": 0, "chat": 3, "title": "Done", "body": "all green",
             "seconds_ago": 5, "unread": true,
         }]);
-        assert_eq!(render("notification.list", &notes), "* 0  chat 3  Done  all green  5s ago");
+        assert_eq!(
+            render("notification.list", &notes),
+            "* 0  chat 3  Done  all green  5s ago"
+        );
         assert_eq!(render("notification.list", &json!([])), "");
 
         let pills = json!([{
             "key": "build", "value": "ok", "icon": "", "color": "green", "priority": 0,
         }]);
-        assert_eq!(render("sidebar.list_status", &pills), "build=ok icon= color=green priority=0");
+        assert_eq!(
+            render("sidebar.list_status", &pills),
+            "build=ok icon= color=green priority=0"
+        );
         let log = json!([{ "level": "info", "source": "ci", "message": "step 2" }]);
         assert_eq!(render("sidebar.list_log", &log), "info: [ci] step 2");
 
@@ -3456,7 +4145,10 @@ mod tests {
         let want = "aiconsole protocol 1\nsystem.ping\nnotify";
         assert_eq!(render("system.capabilities", &caps), want);
         let nothing = json!({ "jumped": false });
-        assert_eq!(render("notification.jump_to_unread", &nothing), "nothing unread");
+        assert_eq!(
+            render("notification.jump_to_unread", &nothing),
+            "nothing unread"
+        );
         assert_eq!(render("pane.split", &json!({ "chat": 4 })), "chat 4");
 
         let state = json!({
@@ -3468,7 +4160,13 @@ mod tests {
             }],
         });
         let text = render("sidebar.state", &state);
-        let parts = ["cwd C:\\x", "git main", "ports :3000", "status build=ok", "progress 0.4"];
+        let parts = [
+            "cwd C:\\x",
+            "git main",
+            "ports :3000",
+            "status build=ok",
+            "progress 0.4",
+        ];
         for part in parts.into_iter().chain(["log info: [ci] step 2"]) {
             assert!(text.contains(part), "{part} in {text}");
         }

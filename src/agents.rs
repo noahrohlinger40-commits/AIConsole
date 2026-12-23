@@ -159,10 +159,16 @@ fn hook_file(agent: &str, home: &Path) -> PathBuf {
         "gemini" => home.join(".gemini").join("settings.json"),
         "copilot" => {
             let own = std::env::var_os("COPILOT_HOME").map(PathBuf::from);
-            own.unwrap_or_else(|| home.join(".copilot")).join("hooks").join("aiconsole.json")
+            own.unwrap_or_else(|| home.join(".copilot"))
+                .join("hooks")
+                .join("aiconsole.json")
         }
         "cursor" => home.join(".cursor").join("hooks.json"),
-        _ => home.join(".config").join("opencode").join("plugins").join("aiconsole.js"),
+        _ => home
+            .join(".config")
+            .join("opencode")
+            .join("plugins")
+            .join("aiconsole.js"),
     }
 }
 
@@ -202,10 +208,24 @@ pub fn merge_hooks(hooks: &mut Value, ours: &[(&str, Value)]) {
 /// The hook entries for an agent, by event.
 fn agent_entries(agent: &str, app: &str) -> Vec<(&'static str, Value)> {
     let gemini = ["BeforeAgent", "AfterAgent", "BeforeTool", "AfterTool"];
-    let gemini = gemini.into_iter().chain(["Notification", "SessionStart", "SessionEnd"]);
-    let copilot = ["userPromptSubmitted", "preToolUse", "postToolUse", "agentStop"];
-    let copilot = copilot.into_iter().chain(["errorOccurred", "sessionStart", "sessionEnd"]);
-    let cursor = ["beforeSubmitPrompt", "afterShellExecution", "afterFileEdit", "stop"];
+    let gemini = gemini
+        .into_iter()
+        .chain(["Notification", "SessionStart", "SessionEnd"]);
+    let copilot = [
+        "userPromptSubmitted",
+        "preToolUse",
+        "postToolUse",
+        "agentStop",
+    ];
+    let copilot = copilot
+        .into_iter()
+        .chain(["errorOccurred", "sessionStart", "sessionEnd"]);
+    let cursor = [
+        "beforeSubmitPrompt",
+        "afterShellExecution",
+        "afterFileEdit",
+        "stop",
+    ];
 
     match agent {
         "gemini" => gemini
@@ -291,11 +311,22 @@ pub fn set_agent_hooks(agent: &str, home: &Path, app: &str, add: bool) -> Result
         return Ok(file);
     }
 
-    let mut settings = if whole_file { json!({}) } else { read_json(&file)? };
+    let mut settings = if whole_file {
+        json!({})
+    } else {
+        read_json(&file)?
+    };
     if !settings.is_object() {
-        return Err(format!("{} does not hold an object, left alone", file.display()));
+        return Err(format!(
+            "{} does not hold an object, left alone",
+            file.display()
+        ));
     }
-    let ours = if add { agent_entries(agent, app) } else { Vec::new() };
+    let ours = if add {
+        agent_entries(agent, app)
+    } else {
+        Vec::new()
+    };
     merge_hooks(&mut settings["hooks"], &ours);
     if agent != "gemini" {
         settings["version"] = json!(1);
@@ -315,7 +346,10 @@ pub fn hooks_command(args: &[String]) -> i32 {
         Some("uninstall" | "remove") => false,
         _ => {
             let names: Vec<&str> = all_agents().map(|(name, _)| name).collect();
-            let usage = format!("usage: aiconsole hooks setup|uninstall [{}]", names.join("|"));
+            let usage = format!(
+                "usage: aiconsole hooks setup|uninstall [{}]",
+                names.join("|")
+            );
             let _ = writeln!(err, "{usage}");
             return 2;
         }
@@ -335,7 +369,11 @@ pub fn hooks_command(args: &[String]) -> i32 {
         }
         match set_agent_hooks(agent, &home, &app, add) {
             Ok(file) => {
-                let done = if add { "hooks added to" } else { "hooks taken out of" };
+                let done = if add {
+                    "hooks added to"
+                } else {
+                    "hooks taken out of"
+                };
                 let _ = writeln!(out, "{agent}: {done} {}", file.display());
             }
             Err(message) => {
@@ -345,9 +383,13 @@ pub fn hooks_command(args: &[String]) -> i32 {
         }
     }
     if named.is_some_and(|named| all_agents().all(|(agent, _)| agent != named)) {
-        let _ = writeln!(err, "aiconsole: no hooks for {}: it only shows its own escape \
+        let _ = writeln!(
+            err,
+            "aiconsole: no hooks for {}: it only shows its own escape \
             sequences (OSC 9, 99 and 777); `aiconsole surface resume set --agent NAME --session \
-            ID` records its session so a restart can continue it", named.unwrap_or_default());
+            ID` records its session so a restart can continue it",
+            named.unwrap_or_default()
+        );
         code = 1;
     }
     code
@@ -437,7 +479,11 @@ pub fn write_agent_shims(folder: &Path, app: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(folder)?;
     std::fs::write(folder.join("claude-teams.cmd"), claude_teams_text())?;
     for (name, program) in WRAPPERS {
-        let text = if name == "codex-teams" { codex_teams_text() } else { wrapper_text(program) };
+        let text = if name == "codex-teams" {
+            codex_teams_text()
+        } else {
+            wrapper_text(program)
+        };
         std::fs::write(folder.join(format!("{name}.cmd")), text)?;
     }
 
@@ -452,7 +498,8 @@ pub fn write_agent_shims(folder: &Path, app: &Path) -> std::io::Result<()> {
 /// Whether this run is the tmux shim: the app under the name tmux.
 pub fn is_tmux() -> bool {
     let exe = std::env::current_exe().unwrap_or_default();
-    exe.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("tmux"))
+    exe.file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("tmux"))
 }
 
 /// One pane as tmux formats see it.
@@ -477,9 +524,9 @@ fn panes(ask: &mut Ask) -> Result<Vec<Pane>, String> {
 
     let mut found = Vec::new();
     for (window_index, workspace) in workspaces.iter().enumerate() {
-        let inside = chats.iter().filter(|chat| {
-            chat["workspace"] == workspace["id"] && chat["kind"] == "terminal"
-        });
+        let inside = chats
+            .iter()
+            .filter(|chat| chat["workspace"] == workspace["id"] && chat["kind"] == "terminal");
         for (index, chat) in inside.enumerate() {
             let Some(id) = chat["id"].as_u64() else {
                 continue;
@@ -533,7 +580,8 @@ fn target(flags: &Flags, current: Option<u64>) -> Result<u64, String> {
     match flags.value('t') {
         Some(name) => {
             let id = name.rsplit_once('%').map(|(_, id)| id);
-            id.and_then(|id| id.parse().ok()).ok_or_else(|| format!("can't find pane: {name}"))
+            id.and_then(|id| id.parse().ok())
+                .ok_or_else(|| format!("can't find pane: {name}"))
         }
         None => current.ok_or_else(|| "no current pane".to_string()),
     }
@@ -577,7 +625,10 @@ impl Flags {
                 break;
             }
         }
-        Self { given, words: args[at.min(args.len())..].to_vec() }
+        Self {
+            given,
+            words: args[at.min(args.len())..].to_vec(),
+        }
     }
 
     fn has(&self, letter: char) -> bool {
@@ -585,7 +636,10 @@ impl Flags {
     }
 
     fn value(&self, letter: char) -> Option<&str> {
-        self.given.iter().find(|(given, _)| *given == letter).map(|(_, value)| value.as_str())
+        self.given
+            .iter()
+            .find(|(given, _)| *given == letter)
+            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -623,13 +677,19 @@ fn run_tmux(args: &[String], current: Option<u64>, ask: &mut Ask) -> Result<Stri
 
     let read = |takes_value| Flags::read(rest, takes_value);
     let first_pane = |panes: Vec<Pane>, id: u64| {
-        panes.into_iter().find(|pane| pane.id == id).ok_or(format!("can't find pane: %{id}"))
+        panes
+            .into_iter()
+            .find(|pane| pane.id == id)
+            .ok_or(format!("can't find pane: %{id}"))
     };
 
     match command.as_str() {
         "split-window" | "splitw" | "new-window" | "neww" => {
             let flags = read("celpFtn");
-            let here = std::env::current_dir().unwrap_or_default().display().to_string();
+            let here = std::env::current_dir()
+                .unwrap_or_default()
+                .display()
+                .to_string();
             let folder = flags.value('c').map_or(here, String::from);
             let mut params = json!({ "folder": folder });
 
@@ -706,12 +766,17 @@ fn run_tmux(args: &[String], current: Option<u64>, ask: &mut Ask) -> Result<Stri
 
         "list-panes" | "lsp" | "list-windows" | "lsw" => {
             let flags = read("Fft");
-            let format = flags.value('F').unwrap_or("#{pane_index}: #{pane_id} #{pane_title}");
+            let format = flags
+                .value('F')
+                .unwrap_or("#{pane_index}: #{pane_id} #{pane_title}");
             let panes = panes(ask)?;
 
             // Without -a or -s, only the panes in the target's workspace.
             let window = target(&flags, current).ok().and_then(|id| {
-                panes.iter().find(|pane| pane.id == id).map(|pane| pane.window)
+                panes
+                    .iter()
+                    .find(|pane| pane.id == id)
+                    .map(|pane| pane.window)
             });
             let all = flags.has('a') || flags.has('s');
             let lines: Vec<String> = panes
@@ -724,7 +789,10 @@ fn run_tmux(args: &[String], current: Option<u64>, ask: &mut Ask) -> Result<Stri
 
         "display-message" | "display" => {
             let flags = read("cdtF");
-            let format = flags.value('F').map(String::from).unwrap_or(flags.words.join(" "));
+            let format = flags
+                .value('F')
+                .map(String::from)
+                .unwrap_or(flags.words.join(" "));
             let pane = first_pane(panes(ask)?, target(&flags, current)?)?;
             Ok(format_pane(&format, &pane))
         }
@@ -734,9 +802,7 @@ fn run_tmux(args: &[String], current: Option<u64>, ask: &mut Ask) -> Result<Stri
         // Layout, sizes, options and hooks are the app's own business.
         "select-layout" | "selectl" | "resize-pane" | "resizep" | "set-option" | "set"
         | "set-window-option" | "setw" | "set-hook" | "refresh-client" | "rename-window"
-        | "renamew" | "select-window" | "selectw" | "source-file" | "bind-key" => {
-            Ok(String::new())
-        }
+        | "renamew" | "select-window" | "selectw" | "source-file" | "bind-key" => Ok(String::new()),
 
         _ => Err(format!("{command} is not supported in AIConsole")),
     }
@@ -764,7 +830,10 @@ pub fn tmux_main(args: &[String]) -> i32 {
 
     if std::env::var_os("AICONSOLE_TMUX").is_none() {
         let Some(tmux) = real_tmux() else {
-            let _ = writeln!(err, "tmux: not installed (AIConsole's works under claude-teams)");
+            let _ = writeln!(
+                err,
+                "tmux: not installed (AIConsole's works under claude-teams)"
+            );
             return 127;
         };
         let status = std::process::Command::new(tmux).args(args).status();
@@ -777,7 +846,9 @@ pub fn tmux_main(args: &[String]) -> i32 {
     }
 
     let pane = std::env::var("TMUX_PANE").ok();
-    let pane = pane.as_deref().and_then(|pane| pane.trim_start_matches('%').parse().ok());
+    let pane = pane
+        .as_deref()
+        .and_then(|pane| pane.trim_start_matches('%').parse().ok());
     let current = pane.or_else(|| std::env::var("AICONSOLE_CHAT").ok()?.parse().ok());
 
     let outcome = cli::find_port(&settings_folder()).and_then(|(port, token)| {
@@ -818,34 +889,55 @@ mod tests {
 
         // Gemini: its turn and its question (shapes from Gemini CLI's hooks reference).
         let working = Some((Status::Working, None));
-        assert_eq!(status("gemini", "BeforeAgent", r#"{"prompt":"hi"}"#), working);
+        assert_eq!(
+            status("gemini", "BeforeAgent", r#"{"prompt":"hi"}"#),
+            working
+        );
         let after = r#"{"prompt":"hi","prompt_response":"All done","stop_hook_active":false}"#;
         let done = Some((Status::Done, Some("All done".into())));
         assert_eq!(status("gemini", "AfterAgent", after), done);
         let ask = r#"{"notification_type":"ToolPermission","message":"Allow run_shell_command?"}"#;
         let asked = Some((Status::NeedsYou, Some("Allow run_shell_command?".into())));
         assert_eq!(status("gemini", "Notification", ask), asked);
-        assert_eq!(status("gemini", "Notification", r#"{"notification_type":"Info"}"#), None);
+        assert_eq!(
+            status("gemini", "Notification", r#"{"notification_type":"Info"}"#),
+            None
+        );
 
         // Copilot: an error ends the turn as an error.
         let error = r#"{"error":{"message":"Model overloaded","name":"Error"}}"#;
         let failed = Some((Status::Error, Some("Model overloaded".into())));
         assert_eq!(status("copilot", "errorOccurred", error), failed);
-        assert_eq!(status("copilot", "agentStop", "{}"), Some((Status::Done, None)));
+        assert_eq!(
+            status("copilot", "agentStop", "{}"),
+            Some((Status::Done, None))
+        );
         let tool = r#"{"toolName":"bash","toolArgs":"{}"}"#;
-        assert_eq!(status("copilot", "preToolUse", tool), Some((Status::Working, None)));
+        assert_eq!(
+            status("copilot", "preToolUse", tool),
+            Some((Status::Working, None))
+        );
 
         // Cursor: how its turn ended.
         let (done, ready) = (Some((Status::Done, None)), Some((Status::Ready, None)));
         assert_eq!(status("cursor", "stop", r#"{"status":"completed"}"#), done);
         assert_eq!(status("cursor", "stop", r#"{"status":"aborted"}"#), ready);
         let err = status("cursor", "stop", r#"{"status":"error"}"#);
-        assert_eq!(err, Some((Status::Error, Some("cursor stopped on an error".into()))));
+        assert_eq!(
+            err,
+            Some((Status::Error, Some("cursor stopped on an error".into())))
+        );
 
         // OpenCode's plugin events.
-        assert_eq!(status("opencode", "session.idle", "{}"), Some((Status::Done, None)));
+        assert_eq!(
+            status("opencode", "session.idle", "{}"),
+            Some((Status::Done, None))
+        );
         let permission = status("opencode", "permission", r#"{"tool":{"name":"bash"}}"#);
-        assert_eq!(permission, Some((Status::NeedsYou, Some("Wants to use bash".into()))));
+        assert_eq!(
+            permission,
+            Some((Status::NeedsYou, Some("Wants to use bash".into())))
+        );
 
         // Unknown news changes nothing, and each names its agent.
         assert_eq!(bridge("gemini", "BeforeModel", "{}"), None);
@@ -879,7 +971,10 @@ mod tests {
         let after = saved["hooks"]["AfterAgent"].as_array().unwrap();
         assert_eq!(after.len(), 2);
         let command = &after[1]["hooks"][0]["command"];
-        assert_eq!(command, "\"C:/Apps/aiconsole.exe\" agent-hook gemini AfterAgent");
+        assert_eq!(
+            command,
+            "\"C:/Apps/aiconsole.exe\" agent-hook gemini AfterAgent"
+        );
         assert_eq!(saved["hooks"]["BeforeTool"].as_array().unwrap().len(), 1);
 
         // Taking them out leaves theirs.
@@ -898,17 +993,25 @@ mod tests {
         let saved = read_json(&copilot).unwrap();
         assert_eq!(saved["version"], 1);
         let stop = &saved["hooks"]["agentStop"][0];
-        assert_eq!(stop["powershell"], "& \"C:/Apps/aiconsole.exe\" agent-hook copilot agentStop");
+        assert_eq!(
+            stop["powershell"],
+            "& \"C:/Apps/aiconsole.exe\" agent-hook copilot agentStop"
+        );
         set_agent_hooks("copilot", &home, app, false).unwrap();
         assert!(!copilot.exists());
 
         // Cursor's and OpenCode's.
         let cursor = set_agent_hooks("cursor", &home, app, true).unwrap();
-        assert_eq!(read_json(&cursor).unwrap()["hooks"]["stop"][0]["command"],
-            "\"C:/Apps/aiconsole.exe\" agent-hook cursor stop");
+        assert_eq!(
+            read_json(&cursor).unwrap()["hooks"]["stop"][0]["command"],
+            "\"C:/Apps/aiconsole.exe\" agent-hook cursor stop"
+        );
         let plugin = set_agent_hooks("opencode", &home, app, true).unwrap();
         let text = std::fs::read_to_string(&plugin).unwrap();
-        assert!(text.contains(r#"const app = "C:/Apps/aiconsole.exe";"#), "{text}");
+        assert!(
+            text.contains(r#"const app = "C:/Apps/aiconsole.exe";"#),
+            "{text}"
+        );
         assert!(text.contains("session.idle"));
 
         let _ = std::fs::remove_dir_all(&home);
@@ -954,7 +1057,10 @@ mod tests {
         assert_eq!(printed, "%5");
         assert!(calls[0].starts_with("pane.split "), "{calls:?}");
         let split: Value = serde_json::from_str(&calls[0]["pane.split ".len()..]).unwrap();
-        assert_eq!((&split["chat"], &split["direction"]), (&json!(2), &json!("right")));
+        assert_eq!(
+            (&split["chat"], &split["direction"]),
+            (&json!(2), &json!("right"))
+        );
         calls.clear();
         tmux("split-window -b -- claude --agent-id a1", &mut calls).unwrap();
         let split: Value = serde_json::from_str(&calls[0]["pane.split ".len()..]).unwrap();
@@ -967,10 +1073,13 @@ mod tests {
         // Typing a command, then Enter as a key; -l keeps names as text.
         calls.clear();
         tmux("send-keys -t %5 claude Enter", &mut calls).unwrap();
-        assert_eq!(calls, [
-            r#"chat.send_text {"chat":5,"text":"claude"}"#,
-            r#"chat.send_key {"chat":5,"key":"enter"}"#,
-        ]);
+        assert_eq!(
+            calls,
+            [
+                r#"chat.send_text {"chat":5,"text":"claude"}"#,
+                r#"chat.send_key {"chat":5,"key":"enter"}"#,
+            ]
+        );
         calls.clear();
         tmux("send-keys -l -t %5 Enter C-c", &mut calls).unwrap();
         assert_eq!(calls[1], r#"chat.send_text {"chat":5,"text":"C-c"}"#);
@@ -979,25 +1088,40 @@ mod tests {
         assert_eq!(calls, [r#"chat.send_key {"chat":2,"key":"ctrl-c"}"#]);
 
         // Reading, closing, focusing; a title change only is no call.
-        assert_eq!(tmux("capture-pane -p -t %5", &mut calls).unwrap(), "PS> echo hi\nhi");
+        assert_eq!(
+            tmux("capture-pane -p -t %5", &mut calls).unwrap(),
+            "PS> echo hi\nhi"
+        );
         calls.clear();
         tmux("kill-pane -t aiconsole:@1.%5", &mut calls).unwrap();
         tmux("select-pane -t %5", &mut calls).unwrap();
         tmux("select-pane -t %5 -T researcher", &mut calls).unwrap();
-        assert_eq!(calls, [r#"chat.close {"chat":5}"#, r#"chat.focus {"chat":5}"#]);
+        assert_eq!(
+            calls,
+            [r#"chat.close {"chat":5}"#, r#"chat.focus {"chat":5}"#]
+        );
 
         // Listing this workspace's panes, and the current pane's names.
-        let listed = tmux("list-panes -F #{pane_id}:#{pane_index}:#{pane_active}", &mut calls);
+        let listed = tmux(
+            "list-panes -F #{pane_id}:#{pane_index}:#{pane_active}",
+            &mut calls,
+        );
         assert_eq!(listed.unwrap(), "%2:0:1\n%5:1:0");
         let all = tmux("list-panes -a -F #{pane_id}", &mut calls).unwrap();
         assert_eq!(all, "%2\n%5\n%9");
-        let here = tmux("display-message -p #{session_name}:#{window_id}.#{pane_id}", &mut calls);
+        let here = tmux(
+            "display-message -p #{session_name}:#{window_id}.#{pane_id}",
+            &mut calls,
+        );
         assert_eq!(here.unwrap(), "aiconsole:@1.%2");
 
         // Layout is a no-op; something else is refused plainly.
         assert_eq!(tmux("select-layout main-vertical", &mut calls).unwrap(), "");
         let refused = tmux("-L sock attach-session", &mut calls);
-        assert_eq!(refused, Err("attach-session is not supported in AIConsole".into()));
+        assert_eq!(
+            refused,
+            Err("attach-session is not supported in AIConsole".into())
+        );
     }
 
     #[test]

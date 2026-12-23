@@ -19,8 +19,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    Context, Div, Keystroke, ObjectFit, ScrollWheelEvent, SharedString, Stateful, StyledImage,
-    div, img, prelude::*, px,
+    Context, Div, Keystroke, ObjectFit, ScrollWheelEvent, SharedString, Stateful, StyledImage, div,
+    img, prelude::*, px,
 };
 use serde_json::{Value, json};
 
@@ -75,7 +75,11 @@ impl Preview {
             Ok(what) => what,
             Err(why) => What::Note(why),
         };
-        Self { path: path.to_path_buf(), bytes, what }
+        Self {
+            path: path.to_path_buf(),
+            bytes,
+            what,
+        }
     }
 
     pub fn name(&self) -> String {
@@ -105,12 +109,17 @@ fn what_is(path: &Path) -> Result<What, String> {
     if bytes.iter().take(8000).any(|&byte| byte == 0) {
         return Err("This looks like a binary file, so it isn't shown.".into());
     }
-    Ok(What::Text { lines: lines_of(&String::from_utf8_lossy(&bytes)), cut })
+    Ok(What::Text {
+        lines: lines_of(&String::from_utf8_lossy(&bytes)),
+        cut,
+    })
 }
 
 /// A text's lines, with tabs spread to four letters so the columns read as in an editor.
 fn lines_of(text: &str) -> Vec<String> {
-    text.lines().map(|line| line.replace('\t', "    ")).collect()
+    text.lines()
+        .map(|line| line.replace('\t', "    "))
+        .collect()
 }
 
 // 28.2 What a diff shows
@@ -176,7 +185,10 @@ impl Parsed {
             return;
         }
         let title = if staged { "Staged changes" } else { "Changes" };
-        self.lines.push(DiffLine { row: Row::Section, text: title.into() });
+        self.lines.push(DiffLine {
+            row: Row::Section,
+            text: title.into(),
+        });
 
         let mut in_hunk = false;
         for line in text.lines() {
@@ -184,7 +196,10 @@ impl Parsed {
                 in_hunk = false;
                 let name = name_in(header);
                 let at = self.lines.len();
-                self.lines.push(DiffLine { row: Row::File, text: name.clone() });
+                self.lines.push(DiffLine {
+                    row: Row::File,
+                    text: name.clone(),
+                });
                 self.files.push(Changed {
                     name,
                     staged,
@@ -201,7 +216,10 @@ impl Parsed {
 
             if line.starts_with("@@") {
                 in_hunk = true;
-                self.lines.push(DiffLine { row: Row::Hunk, text: line.into() });
+                self.lines.push(DiffLine {
+                    row: Row::Hunk,
+                    text: line.into(),
+                });
             } else if in_hunk {
                 let row = match line.chars().next() {
                     Some('+') => {
@@ -215,7 +233,10 @@ impl Parsed {
                     Some('\\') => Row::Note,
                     _ => Row::Context,
                 };
-                self.lines.push(DiffLine { row, text: line.replace('\t', "    ") });
+                self.lines.push(DiffLine {
+                    row,
+                    text: line.replace('\t', "    "),
+                });
             } else if line.starts_with("new file mode") {
                 file.status = 'A';
             } else if line.starts_with("deleted file mode") {
@@ -226,7 +247,10 @@ impl Parsed {
                 let at = file.line;
                 self.lines[at].text = format!("{name} (renamed)");
             } else if line.starts_with("Binary files") || line.starts_with("GIT binary patch") {
-                self.lines.push(DiffLine { row: Row::Note, text: "Binary file changed.".into() });
+                self.lines.push(DiffLine {
+                    row: Row::Note,
+                    text: "Binary file changed.".into(),
+                });
             }
         }
     }
@@ -256,7 +280,10 @@ fn name_in(header: &str) -> String {
     {
         return new[2..].to_string();
     }
-    header.rsplit_once(" b/").map_or(header, |(_, name)| name).to_string()
+    header
+        .rsplit_once(" b/")
+        .map_or(header, |(_, name)| name)
+        .to_string()
 }
 
 /// Run git in `folder`, as the sidebar does for its branch: with no console window and no
@@ -329,7 +356,13 @@ impl Panels {
 
 impl Panel {
     pub fn new(id: u64, body: Body) -> Self {
-        Self { id, body, top: 0, rows: Cell::new(20), wheel: 0. }
+        Self {
+            id,
+            body,
+            top: 0,
+            rows: Cell::new(20),
+            wheel: 0.,
+        }
     }
 
     /// Its tab's name.
@@ -382,8 +415,15 @@ impl Panel {
         if files.is_empty() {
             return;
         }
-        let here = files.iter().rposition(|file| file.line <= self.top).map_or(0, |at| at as isize);
-        let at = if self.top < files.first().map_or(0, |file| file.line) { -1 } else { here };
+        let here = files
+            .iter()
+            .rposition(|file| file.line <= self.top)
+            .map_or(0, |at| at as isize);
+        let at = if self.top < files.first().map_or(0, |file| file.line) {
+            -1
+        } else {
+            here
+        };
         let to = (at + step).clamp(0, files.len() as isize - 1);
         if let Some(file) = files.get(to.max(0) as usize) {
             self.top = file.line;
@@ -402,7 +442,11 @@ fn folder_name(folder: &Path) -> String {
 /// Whether the window is drawn in the light theme: its background is light.
 fn is_light() -> bool {
     let background = settings_background();
-    let (r, g, b) = (background >> 16 & 255, background >> 8 & 255, background & 255);
+    let (r, g, b) = (
+        background >> 16 & 255,
+        background >> 8 & 255,
+        background & 255,
+    );
     (r * 299 + g * 587 + b * 114) / 1000 > 127
 }
 
@@ -446,7 +490,11 @@ impl AiConsole {
     /// It takes the keys. Returns its id.
     pub(crate) fn open_panel(&mut self, body: Body, tab_of: Option<u64>) -> Result<u64, String> {
         let holds = |w: &super::Workspace| tab_of.is_some_and(|pane| w.chats().contains(&pane));
-        let index = self.workspaces.iter().position(holds).unwrap_or(self.active);
+        let index = self
+            .workspaces
+            .iter()
+            .position(holds)
+            .unwrap_or(self.active);
         let (w, h) = self.area;
 
         let id = self.next_id;
@@ -455,7 +503,10 @@ impl AiConsole {
         match tab_of {
             Some(pane) => workspace.add_tab(pane, id, usize::MAX),
             None if workspace.panes().len() >= super::MAX_CHATS => {
-                return Err(format!("this workspace already has {} panes", super::MAX_CHATS));
+                return Err(format!(
+                    "this workspace already has {} panes",
+                    super::MAX_CHATS
+                ));
             }
             None => workspace.tile(id, w, h),
         }
@@ -501,7 +552,9 @@ impl AiConsole {
     /// The folder a new diff opens on: the pane with the keys' folder, else the workspace's.
     pub(crate) fn diff_folder(&self) -> PathBuf {
         let chat = self.chats.iter().find(|chat| Some(chat.id) == self.focused);
-        let folder = chat.map(|chat| chat.info.folder.clone()).filter(|folder| folder.is_dir());
+        let folder = chat
+            .map(|chat| chat.info.folder.clone())
+            .filter(|folder| folder.is_dir());
         folder.unwrap_or_else(|| self.workspaces[self.active].folder.clone())
     }
 
@@ -524,7 +577,9 @@ impl AiConsole {
         };
 
         cx.spawn(async move |this, cx| {
-            let work = cx.background_executor().spawn(async move { read_diff(&folder) });
+            let work = cx
+                .background_executor()
+                .spawn(async move { read_diff(&folder) });
             let result = work.await;
 
             let _ = this.update(cx, |console, cx| {
@@ -582,10 +637,16 @@ impl AiConsole {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let named = params.get("chat").and_then(|chat| {
-            chat.as_u64().or_else(|| chat.as_str()?.trim_start_matches("surface:").parse().ok())
+            chat.as_u64()
+                .or_else(|| chat.as_str()?.trim_start_matches("surface:").parse().ok())
         });
         let beside = named.or_else(|| self.focused_pane());
-        let text = |name: &str| params.get(name).and_then(Value::as_str).filter(|t| !t.is_empty());
+        let text = |name: &str| {
+            params
+                .get(name)
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+        };
 
         let id = if method == "preview.open" {
             let path = text("path").ok_or("which file? give its path")?;
@@ -607,7 +668,10 @@ impl AiConsole {
             return false;
         }
 
-        let page = self.panels.get(id).map_or(1, |panel| panel.rows.get().saturating_sub(1).max(1));
+        let page = self
+            .panels
+            .get(id)
+            .map_or(1, |panel| panel.rows.get().saturating_sub(1).max(1));
         let Some(panel) = self.panels.get_mut(id) else {
             return false;
         };
@@ -636,7 +700,11 @@ impl AiConsole {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = panel.id;
-        let border = if self.focused == Some(id) { 0x388bfd } else { 0x30363d };
+        let border = if self.focused == Some(id) {
+            0x388bfd
+        } else {
+            0x30363d
+        };
 
         let refresh = icon(("refresh", id as usize), "⟳", TEXT).on_click(cx.listener(
             move |console, _, window, cx| {
@@ -712,7 +780,13 @@ impl AiConsole {
             .rounded_md()
             .overflow_hidden()
             .child(header)
-            .child(div().h(px(row_h)).flex_none().text_color(rgb(0x8b949e)).child(note))
+            .child(
+                div()
+                    .h(px(row_h))
+                    .flex_none()
+                    .text_color(rgb(0x8b949e))
+                    .child(note),
+            )
             .child(body)
             .children(cx.has_active_drag().then(|| self.drop_zones(id, cx)))
             .on_click(cx.listener(move |console, _, window, cx| {
@@ -737,7 +811,11 @@ impl AiConsole {
             .rounded_md()
             .bg(rgb(super::row_background(focused)))
             .text_color(rgb(0xe6edf3));
-        let sign = if matches!(panel.body, Body::Diff(_)) { "±" } else { "▤" };
+        let sign = if matches!(panel.body, Body::Diff(_)) {
+            "±"
+        } else {
+            "▤"
+        };
         if !open {
             return row.flex().justify_center().py_2().child(sign);
         }
@@ -765,13 +843,15 @@ impl AiConsole {
             .font_family(SharedString::from(cfg.family.to_string()))
             .text_size(px(config::font_size()))
             .line_height(px(row_h))
-            .on_scroll_wheel(cx.listener(move |console, event: &ScrollWheelEvent, _, cx| {
-                let pixels = event.delta.pixel_delta(px(config::row_height())).y;
-                if let Some(panel) = console.panels.get_mut(id) {
-                    panel.wheel_by(f32::from(pixels));
-                }
-                cx.notify();
-            }))
+            .on_scroll_wheel(
+                cx.listener(move |console, event: &ScrollWheelEvent, _, cx| {
+                    let pixels = event.delta.pixel_delta(px(config::row_height())).y;
+                    if let Some(panel) = console.panels.get_mut(id) {
+                        panel.wheel_by(f32::from(pixels));
+                    }
+                    cx.notify();
+                }),
+            )
     }
 
     /// A preview's one-line note and its body.
@@ -796,8 +876,14 @@ impl AiConsole {
                 let width = lines.len().to_string().len();
                 // The letters that fit after the line number, so a long line ends in "…".
                 let cell = super::media::cell_width().max(1.);
-                let fit = ((inside / cell).floor() as usize).saturating_sub(width + 2).max(1);
-                let shown = lines.iter().enumerate().skip(panel.top).take(panel.rows.get());
+                let fit = ((inside / cell).floor() as usize)
+                    .saturating_sub(width + 2)
+                    .max(1);
+                let shown = lines
+                    .iter()
+                    .enumerate()
+                    .skip(panel.top)
+                    .take(panel.rows.get());
                 let rows = shown.map(|(at, line)| {
                     let number = format!("{:>width$}  ", at + 1);
                     let line = cut_to(&line.chars().take(LINE_MAX).collect::<String>(), fit);
@@ -808,7 +894,13 @@ impl AiConsole {
                         .child(div().flex_none().text_color(rgb(0x484f58)).child(number))
                         .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(line))
                 });
-                (note, div().flex_1().flex().child(area.text_color(rgb(TEXT)).children(rows)))
+                (
+                    note,
+                    div()
+                        .flex_1()
+                        .flex()
+                        .child(area.text_color(rgb(TEXT)).children(rows)),
+                )
             }
             What::Picture { size: (w, h) } => {
                 let note = format!("{size}, {w} by {h} pixels");
@@ -816,10 +908,20 @@ impl AiConsole {
                 let picture = img(preview.path.clone()).object_fit(ObjectFit::ScaleDown);
                 let high = px(panel.rows.get() as f32 * row_h);
                 let holder = div().flex_1().min_w(px(0.)).h(high).overflow_hidden().p_2();
-                (note, div().flex_1().flex().child(holder.child(picture.size_full())))
+                (
+                    note,
+                    div()
+                        .flex_1()
+                        .flex()
+                        .child(holder.child(picture.size_full())),
+                )
             }
             What::Note(why) => {
-                let words = div().flex_1().pt_2().text_color(rgb(0x8b949e)).child(why.clone());
+                let words = div()
+                    .flex_1()
+                    .pt_2()
+                    .text_color(rgb(0x8b949e))
+                    .child(why.clone());
                 (size, div().flex_1().flex().child(words))
             }
         }
@@ -842,7 +944,11 @@ impl AiConsole {
             Load::Reading if diff.got.is_empty() => ("Reading the diff…".into(), Vec::new()),
             _ if diff.got.is_empty() => ("No changes.".into(), Vec::new()),
             load => {
-                let busy = if *load == Load::Reading { "  (reading again…)" } else { "" };
+                let busy = if *load == Load::Reading {
+                    "  (reading again…)"
+                } else {
+                    ""
+                };
                 let summary = diff.got.summary();
                 let note = format!("{summary}{busy}   R reads again, N and P change file");
                 let shown = diff.got.lines.iter().skip(panel.top).take(panel.rows.get());
@@ -851,7 +957,11 @@ impl AiConsole {
         };
 
         let list = with_list.then(|| self.file_list(panel, diff, id, cx));
-        let body = div().flex_1().flex().children(list).child(area.children(rows));
+        let body = div()
+            .flex_1()
+            .flex()
+            .children(list)
+            .child(area.children(rows));
         (note, body)
     }
 
@@ -863,7 +973,11 @@ impl AiConsole {
         id: u64,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let here = diff.got.files.iter().rposition(|file| file.line <= panel.top);
+        let here = diff
+            .got
+            .files
+            .iter()
+            .rposition(|file| file.line <= panel.top);
         let rows: Vec<_> = diff
             .got
             .files
@@ -1016,21 +1130,29 @@ diff --git a/pic.png b/pic.png\nindex 1..2 100644\nBinary files a/pic.png and b/
         assert_eq!(parsed.summary(), "4 files  +3  -2");
 
         let rows: Vec<Row> = parsed.lines.iter().map(|l| l.row).collect();
-        assert_eq!(&rows[..8], &[
-            Row::Section,
-            Row::File,
-            Row::Hunk,
-            Row::Context,
-            Row::Del,
-            Row::Add,
-            Row::Add,
-            Row::Note,
-        ]);
+        assert_eq!(
+            &rows[..8],
+            &[
+                Row::Section,
+                Row::File,
+                Row::Hunk,
+                Row::Context,
+                Row::Del,
+                Row::Add,
+                Row::Add,
+                Row::Note,
+            ]
+        );
         // The line a file starts at is its name's line.
         for file in &parsed.files {
             assert_eq!(parsed.lines[file.line].row, Row::File);
         }
-        assert!(parsed.lines.iter().any(|l| l.text == "Binary file changed."));
+        assert!(
+            parsed
+                .lines
+                .iter()
+                .any(|l| l.text == "Binary file changed.")
+        );
     }
 
     #[test]
@@ -1042,7 +1164,10 @@ diff --git a/pic.png b/pic.png\nindex 1..2 100644\nBinary files a/pic.png and b/
         let moved = "diff --git a/a.txt b/b.txt\nsimilarity index 100%\n\
                      rename from a.txt\nrename to b.txt\n";
         parsed.add(moved, false);
-        assert_eq!((parsed.files[0].name.as_str(), parsed.files[0].status), ("b.txt", 'R'));
+        assert_eq!(
+            (parsed.files[0].name.as_str(), parsed.files[0].status),
+            ("b.txt", 'R')
+        );
         assert_eq!(parsed.lines[1].text, "b.txt (renamed)");
     }
 
@@ -1069,10 +1194,15 @@ diff --git a/pic.png b/pic.png\nindex 1..2 100644\nBinary files a/pic.png and b/
         assert!(matches!(Preview::load(&binary).what, What::Note(_)));
 
         let picture = dir.join("p.png");
-        image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255])).save(&picture).unwrap();
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]))
+            .save(&picture)
+            .unwrap();
         assert_eq!(Preview::load(&picture).what, What::Picture { size: (3, 2) });
 
-        assert!(matches!(Preview::load(&dir.join("missing.txt")).what, What::Note(_)));
+        assert!(matches!(
+            Preview::load(&dir.join("missing.txt")).what,
+            What::Note(_)
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1081,9 +1211,14 @@ diff --git a/pic.png b/pic.png\nindex 1..2 100644\nBinary files a/pic.png and b/
         let mut parsed = Parsed::default();
         parsed.add(UNSTAGED, false);
         let total = parsed.lines.len();
-        let mut panel = Panel::new(1, Body::Diff(Diff {
-            folder: PathBuf::from("."), load: Load::Done, got: parsed.clone(),
-        }));
+        let mut panel = Panel::new(
+            1,
+            Body::Diff(Diff {
+                folder: PathBuf::from("."),
+                load: Load::Done,
+                got: parsed.clone(),
+            }),
+        );
         panel.rows.set(5);
 
         panel.scroll_by(-3);
@@ -1104,7 +1239,11 @@ diff --git a/pic.png b/pic.png\nindex 1..2 100644\nBinary files a/pic.png and b/
     #[test]
     fn jumping_a_file_with_no_files_listed_does_nothing() {
         let folder = PathBuf::from(".");
-        let empty = Diff { folder, load: Load::Reading, got: Parsed::default() };
+        let empty = Diff {
+            folder,
+            load: Load::Reading,
+            got: Parsed::default(),
+        };
         let mut panel = Panel::new(1, Body::Diff(empty));
         panel.jump_file(1);
         panel.jump_file(-1);
@@ -1117,8 +1256,17 @@ diff --git a/pic.png b/pic.png\nindex 1..2 100644\nBinary files a/pic.png and b/
         let dir = std::env::temp_dir().join(format!("aic-diff-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let ok = Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
-            assert!(ok.status.success(), "{args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                ok.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&ok.stderr)
+            );
         };
         run(&["init", "-q"]);
         run(&["config", "user.email", "t@example.com"]);
@@ -1133,9 +1281,18 @@ diff --git a/pic.png b/pic.png\nindex 1..2 100644\nBinary files a/pic.png and b/
         run(&["add", "b.txt"]);
 
         let parsed = read_diff(&dir).unwrap();
-        let seen: Vec<_> = parsed.files.iter().map(|f| (f.name.as_str(), f.staged)).collect();
+        let seen: Vec<_> = parsed
+            .files
+            .iter()
+            .map(|f| (f.name.as_str(), f.staged))
+            .collect();
         assert_eq!(seen, [("a.txt", false), ("b.txt", true)]);
-        assert!(parsed.lines.iter().any(|l| l.row == Row::Add && l.text == "+TWO"));
+        assert!(
+            parsed
+                .lines
+                .iter()
+                .any(|l| l.row == Row::Add && l.text == "+TWO")
+        );
 
         assert!(read_diff(&std::env::temp_dir().join("aic-not-a-repo-xyz")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

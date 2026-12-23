@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrowserSettings {
@@ -265,7 +265,9 @@ pub fn rule_matches(rule: &str, url: &str) -> bool {
         if glob(&rule, &url) || rule.ends_with('/') {
             return glob(&format!("{rule}*"), &url);
         }
-        return ['/', '?', '#', ':'].iter().any(|end| glob(&format!("{rule}{end}*"), &url));
+        return ['/', '?', '#', ':']
+            .iter()
+            .any(|end| glob(&format!("{rule}{end}*"), &url));
     }
     host_of(&url).is_some_and(|host| glob(&rule, &host))
 }
@@ -630,15 +632,26 @@ mod tests {
     #[test]
     fn an_address_rule_ends_at_a_part_of_the_address() {
         let rule = "https://example.com";
-        for ok in ["https://example.com", "https://example.com/x", "https://example.com:8443/",
-                   "https://example.com?q=1", "https://example.com#top"] {
+        for ok in [
+            "https://example.com",
+            "https://example.com/x",
+            "https://example.com:8443/",
+            "https://example.com?q=1",
+            "https://example.com#top",
+        ] {
             assert!(rule_matches(rule, ok), "{ok}");
         }
-        for bad in ["https://example.com@evil.com/", "https://example.com.evil.net/x",
-                    "https://example.comevil.net/"] {
+        for bad in [
+            "https://example.com@evil.com/",
+            "https://example.com.evil.net/x",
+            "https://example.comevil.net/",
+        ] {
             assert!(!rule_matches(rule, bad), "{bad}");
         }
-        assert!(!rule_matches("https://example.com/docs", "https://example.com/docs2"));
+        assert!(!rule_matches(
+            "https://example.com/docs",
+            "https://example.com/docs2"
+        ));
     }
 
     #[test]

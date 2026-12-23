@@ -385,7 +385,10 @@ impl Host {
             // none has come for a moment, so no window is told "ended" before it has them.
             let ended = Instant::now();
             loop {
-                let last = from.state.lock().map_or(ended, |state| state.last_out.max(ended));
+                let last = from
+                    .state
+                    .lock()
+                    .map_or(ended, |state| state.last_out.max(ended));
                 if last.elapsed() >= EXIT_QUIET || ended.elapsed() >= EXIT_GRACE {
                     break;
                 }
@@ -822,12 +825,7 @@ pub fn start(
 type Attached = (Box<dyn Read + Send>, Box<dyn Write + Send>, u32);
 
 /// Attach `link` to session `id` and wrap it as the pieces of a hidden terminal.
-fn attach_pieces(
-    mut link: Link,
-    id: u64,
-    rows: u16,
-    cols: u16,
-) -> Result<Attached, String> {
+fn attach_pieces(mut link: Link, id: u64, rows: u16, cols: u16) -> Result<Attached, String> {
     let reply = link.request(json!({ "op": "attach", "id": id, "rows": rows, "cols": cols }))?;
     let pid = reply["pid"].as_u64().unwrap_or(0) as u32;
     let (reader, writer, _child) = link.into_parts();
@@ -975,7 +973,11 @@ pub fn command(args: &[String]) -> i32 {
     let mut link = match connect(&settings, false) {
         Ok(link) => link,
         Err(_) if what == "status" => {
-            let said = if json { json!({ "running": false }).to_string() } else { NO_HOST.into() };
+            let said = if json {
+                json!({ "running": false }).to_string()
+            } else {
+                NO_HOST.into()
+            };
             println!("{said}");
             return 0;
         }
@@ -995,10 +997,12 @@ pub fn command(args: &[String]) -> i32 {
             true => r["sessions"].to_string(),
             false => session_lines(&r),
         }),
-        "stop" => link.request(json!({ "op": "shutdown" })).map(|_| match json {
-            true => json!({ "stopped": true }).to_string(),
-            false => "session host stopped".to_string(),
-        }),
+        "stop" => link
+            .request(json!({ "op": "shutdown" }))
+            .map(|_| match json {
+                true => json!({ "stopped": true }).to_string(),
+                false => "session host stopped".to_string(),
+            }),
         other => Err(format!(
             "unknown host command: {other} (run, status, list, stop)"
         )),
@@ -1061,8 +1065,16 @@ mod tests {
     #[test]
     fn a_host_that_left_its_file_behind_is_given_up_on_at_once() {
         // A port nothing listens on, as a host.json that outlived its host names.
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let gone = Info { port, token: "x".into(), pid: 0 };
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let gone = Info {
+            port,
+            token: "x".into(),
+            pid: 0,
+        };
 
         let started = Instant::now();
         assert!(Link::tcp(&gone).is_err());
@@ -1240,7 +1252,10 @@ mod tests {
         while session.upgrade().is_some() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(session.upgrade().is_none(), "the reader thread still holds the session");
+        assert!(
+            session.upgrade().is_none(),
+            "the reader thread still holds the session"
+        );
     }
 
     #[test]
@@ -1256,7 +1271,10 @@ mod tests {
         assert!(!enabled_in("", false));
         assert!(!enabled_in(r#"{"app": {"sessionHost": false}}"#, false));
         assert!(!enabled_in(r#"{"app": {"sessionHost": "yes"}}"#, false));
-        assert!(enabled_in("{\"app\": {\"sessionHost\": true, // on\n}}", false));
+        assert!(enabled_in(
+            "{\"app\": {\"sessionHost\": true, // on\n}}",
+            false
+        ));
         // A separate copy does not share the host, whatever the setting says.
         assert!(!enabled_in("{\"app\": {\"sessionHost\": true}}", true));
     }

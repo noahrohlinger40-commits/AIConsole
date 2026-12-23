@@ -29,7 +29,11 @@ fn an_unset_key_is_not_set_with_or_without_json() {
     for args in [plain, json] {
         let ran = run(args, &home);
         assert_eq!(ran.code, Some(1), "{args:?}");
-        assert!(ran.err.contains("terminal.font is not set"), "{args:?}: {}", ran.err);
+        assert!(
+            ran.err.contains("terminal.font is not set"),
+            "{args:?}: {}",
+            ran.err
+        );
     }
     let _ = std::fs::remove_dir_all(&home);
 }

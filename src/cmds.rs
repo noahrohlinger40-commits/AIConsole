@@ -369,11 +369,18 @@ pub fn build(
         // The canvas, layout templates and custom sidebars (see 38 to 40).
         "canvas" => {
             let action = flag("action").or_else(|| first.map(|word| json!(word)));
-            Ok(("workspace.canvas", json!({ "action": action.unwrap_or_else(|| json!("toggle")) })))
+            Ok((
+                "workspace.canvas",
+                json!({ "action": action.unwrap_or_else(|| json!("toggle")) }),
+            ))
         }
         "save-layout" | "select-layout" => {
             let name = flag("name").unwrap_or_else(|| json!(words.join(" ")));
-            let method = if command == "save-layout" { "layout.save" } else { "layout.select" };
+            let method = if command == "save-layout" {
+                "layout.save"
+            } else {
+                "layout.select"
+            };
             Ok((method, json!({ "name": name })))
         }
         "layouts" => Ok(("layout.list", json!({}))),
@@ -1311,8 +1318,18 @@ fn check_theme(text: &str) -> Result<(), String> {
 
 /// The sections of aiconsole.json that code outside the settings window reads.
 pub const READ_SECTIONS: [&str; 12] = [
-    "notifications", "app", "terminal", "keys", "commands", "theme", "ui", "browser", "sidebar",
-    "ssh", "agents", "session",
+    "notifications",
+    "app",
+    "terminal",
+    "keys",
+    "commands",
+    "theme",
+    "ui",
+    "browser",
+    "sidebar",
+    "ssh",
+    "agents",
+    "session",
 ];
 
 /// The problems in the settings, one line each: the settings file, the Ghostty config, the
@@ -1999,8 +2016,14 @@ mod tests {
             assert_eq!(said, "terminal.font is not set");
         }
         let text = r#"{ "terminal": { "font": "Cascadia" } }"#;
-        assert_eq!(config_value(text, "terminal.font").unwrap(), json!("Cascadia"));
-        assert_eq!(config_value(text, "terminal.size").unwrap_err(), "terminal.size is not set");
+        assert_eq!(
+            config_value(text, "terminal.font").unwrap(),
+            json!("Cascadia")
+        );
+        assert_eq!(
+            config_value(text, "terminal.size").unwrap_err(),
+            "terminal.size is not set"
+        );
     }
 
     fn line(text: &str) -> Vec<String> {
@@ -2195,7 +2218,11 @@ mod tests {
             "which chat? use --chat N"
         );
         // Any other word goes on to agentcli.rs, whose usage line names sleep and wake too.
-        assert!(built("agent nap 1", None).unwrap_err().contains("sleep | wake"));
+        assert!(
+            built("agent nap 1", None)
+                .unwrap_err()
+                .contains("sleep | wake")
+        );
     }
 
     #[test]

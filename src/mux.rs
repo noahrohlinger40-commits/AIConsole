@@ -382,7 +382,11 @@ impl AiConsole {
             .filter_map(|w| w.as_str().map(String::from))
             .collect();
         let host = params["host"].as_str().map(String::from);
-        let front = host.as_deref().map(ssh_prefix).transpose()?.unwrap_or_default();
+        let front = host
+            .as_deref()
+            .map(ssh_prefix)
+            .transpose()?
+            .unwrap_or_default();
 
         let mut made = 0;
         for session in &sessions {

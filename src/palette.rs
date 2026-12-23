@@ -4,9 +4,7 @@
 // workspace and pane to switch to. Typing filters the list by fuzzy match; Enter runs the
 // picked row and Escape closes the palette.
 
-use gpui::{
-    Context, Div, Keystroke, ParentElement, Stateful, Styled, Window, div, px,
-};
+use gpui::{Context, Div, Keystroke, ParentElement, Stateful, Styled, Window, div, px};
 use gpui::{InteractiveElement, StatefulInteractiveElement};
 
 use crate::menu::Act;
@@ -122,7 +120,13 @@ pub fn show_chords(keys: &str) -> String {
     let chords: Vec<String> = keys
         .split(", ")
         .filter(|chord| !chord.is_empty())
-        .map(|chord| chord.split(' ').map(show_keys).collect::<Vec<_>>().join(" "))
+        .map(|chord| {
+            chord
+                .split(' ')
+                .map(show_keys)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .collect();
     chords.join(", ")
 }
@@ -167,11 +171,19 @@ impl AiConsole {
         acts.extend(self.sidebar_entries());
         acts.extend(self.join_entries());
         for (title, act) in acts {
-            entries.push(Entry { title, hint: String::new(), pick: Pick::Act(act) });
+            entries.push(Entry {
+                title,
+                hint: String::new(),
+                pick: Pick::Act(act),
+            });
         }
 
         for (index, workspace) in self.workspaces.iter().enumerate() {
-            let hint = if index < 9 { format!("Ctrl+Alt+{}", index + 1) } else { String::new() };
+            let hint = if index < 9 {
+                format!("Ctrl+Alt+{}", index + 1)
+            } else {
+                String::new()
+            };
             entries.push(Entry {
                 title: format!("Workspace: {}", workspace.title()),
                 hint,
@@ -224,7 +236,9 @@ impl AiConsole {
             }
             _ if keystroke.unparse() == "ctrl-shift-p" => self.term.palette = None,
             _ if plain => {
-                state.query.push_str(keystroke.key_char.as_deref().unwrap_or_default());
+                state
+                    .query
+                    .push_str(keystroke.key_char.as_deref().unwrap_or_default());
                 state.selected = 0;
             }
             _ => {}
@@ -261,7 +275,11 @@ impl AiConsole {
 
     /// The sidebar's Palette button, so the palette (and with it every key) has a mouse way.
     pub fn palette_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let label = if self.sidebar_open { "Command palette" } else { "⌘" };
+        let label = if self.sidebar_open {
+            "Command palette"
+        } else {
+            "⌘"
+        };
         button("palette-button", label).on_click(cx.listener(
             |console, _, window: &mut Window, cx| {
                 console.toggle_palette();
@@ -284,7 +302,11 @@ impl AiConsole {
             .skip(first)
             .take(SHOWN)
             .map(|(index, entry)| {
-                let background = if index == selected { 0x30363d } else { 0x161b22 };
+                let background = if index == selected {
+                    0x30363d
+                } else {
+                    0x161b22
+                };
                 div()
                     .id(("palette-row", index))
                     .flex()
@@ -294,7 +316,11 @@ impl AiConsole {
                     .rounded_md()
                     .bg(rgb(background))
                     .cursor_pointer()
-                    .child(div().flex_1().child(ellipsized(&entry.title, px(TITLE_WIDTH), UI, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(ellipsized(&entry.title, px(TITLE_WIDTH), UI, cx)),
+                    )
                     .child(div().text_color(rgb(0x8b949e)).child(entry.hint.clone()))
                     // The row lies over a pane, which must not take the click too.
                     .on_click(cx.listener(move |console, _, window, cx| {
@@ -307,7 +333,9 @@ impl AiConsole {
             .collect();
 
         let typed = if state.query.is_empty() {
-            div().text_color(rgb(0x6e7681)).child("Type an action, workspace or pane")
+            div()
+                .text_color(rgb(0x6e7681))
+                .child("Type an action, workspace or pane")
         } else {
             let typed = format!("{}▏", state.query);
             let face = (".SystemUIFont", 16.);
@@ -330,7 +358,14 @@ impl AiConsole {
             .border_color(rgb(0x388bfd))
             .bg(rgb(0x161b22))
             .text_color(rgb(0xe6edf3))
-            .child(div().px_3().py_1().border_b_1().border_color(rgb(0x30363d)).child(typed))
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(0x30363d))
+                    .child(typed),
+            )
             .children(list)
             .children(empty)
             // A click inside the box must not reach the backdrop, which closes the palette.
@@ -364,7 +399,11 @@ mod tests {
     use super::*;
 
     fn entry(title: &str) -> Entry {
-        Entry { title: title.into(), hint: String::new(), pick: Pick::Action(Shortcut::Find) }
+        Entry {
+            title: title.into(),
+            hint: String::new(),
+            pick: Pick::Action(Shortcut::Find),
+        }
     }
 
     #[test]
