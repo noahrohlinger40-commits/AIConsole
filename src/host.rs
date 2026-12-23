@@ -721,6 +721,8 @@ pub fn leaving() {
     LEAVING.store(true, Ordering::Relaxed);
 }
 
+const NO_HOST: &str = "no session host is running";
+
 /// A link to the running host, starting it first when `start` is set.
 pub fn connect(settings: &Path, start: bool) -> Result<Link, String> {
     let reach = |info: &Info| {
@@ -731,7 +733,7 @@ pub fn connect(settings: &Path, start: bool) -> Result<Link, String> {
         return Ok(link);
     }
     if !start {
-        return Err("no session host is running".into());
+        return Err(NO_HOST.into());
     }
 
     start_host()?;
@@ -963,6 +965,7 @@ impl ChildKiller for HostKiller {
 pub fn command(args: &[String]) -> i32 {
     let settings = crate::settings_folder();
     let what = args.get(1).map_or("run", String::as_str);
+    let json = args.iter().any(|arg| arg == "--json");
     if what == "run" {
         return run(&settings);
     }
@@ -970,7 +973,8 @@ pub fn command(args: &[String]) -> i32 {
     let mut link = match connect(&settings, false) {
         Ok(link) => link,
         Err(_) if what == "status" => {
-            println!("no session host is running");
+            let said = if json { json!({ "running": false }).to_string() } else { NO_HOST.into() };
+            println!("{said}");
             return 0;
         }
         Err(error) => {
@@ -979,15 +983,20 @@ pub fn command(args: &[String]) -> i32 {
         }
     };
     let result = match what {
-        "status" => link
-            .request(json!({ "op": "ping" }))
-            .map(|r| format!("session host pid {} version {}", r["pid"], r["version"])),
-        "list" => link
-            .request(json!({ "op": "list" }))
-            .map(|r| session_lines(&r)),
-        "stop" => link
-            .request(json!({ "op": "shutdown" }))
-            .map(|_| "session host stopped".to_string()),
+        "status" => link.request(json!({ "op": "ping" })).map(|r| match json {
+            true => {
+                json!({ "running": true, "pid": r["pid"], "version": r["version"] }).to_string()
+            }
+            false => format!("session host pid {} version {}", r["pid"], r["version"]),
+        }),
+        "list" => link.request(json!({ "op": "list" })).map(|r| match json {
+            true => r["sessions"].to_string(),
+            false => session_lines(&r),
+        }),
+        "stop" => link.request(json!({ "op": "shutdown" })).map(|_| match json {
+            true => json!({ "stopped": true }).to_string(),
+            false => "session host stopped".to_string(),
+        }),
         other => Err(format!(
             "unknown host command: {other} (run, status, list, stop)"
         )),

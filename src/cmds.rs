@@ -1359,6 +1359,20 @@ fn config_problems() -> Vec<String> {
     doctor(&settings, &ghostty, Some(&themes_folder()))
 }
 
+/// The setting `key` (SECTION or SECTION.KEY) in the settings file's text. A file that is
+/// missing or empty holds nothing, so every key in it is simply not set.
+fn config_value(text: &str, key: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Err(format!("{key} is not set"));
+    }
+    let all = crate::config::read_json(text)?;
+    let mut value = &all;
+    for part in key.split('.') {
+        value = value.get(part).ok_or_else(|| format!("{key} is not set"))?;
+    }
+    Ok(value.clone())
+}
+
 /// `section.key` as its two parts.
 fn split_key(key: &str) -> Result<(&str, &str), String> {
     match key.split_once('.') {
@@ -1602,11 +1616,7 @@ fn settings_command(
                 .get(1)
                 .copied()
                 .ok_or("which key? give SECTION or SECTION.KEY")?;
-            let all = crate::config::read_json(&read(&settings_path))?;
-            let mut value = &all;
-            for part in key.split('.') {
-                value = value.get(part).ok_or_else(|| format!("{key} is not set"))?;
-            }
+            let value = config_value(&read(&settings_path), key)?;
             Ok(("config.get", json!({ "key": key, "value": value })))
         }
         ("config", "set") => {
@@ -1986,6 +1996,17 @@ pub fn take_off_path(rig: bool, settings: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_missing_or_empty_settings_file_has_no_key_set() {
+        for text in ["", "  \n"] {
+            let said = config_value(text, "terminal.font").unwrap_err();
+            assert_eq!(said, "terminal.font is not set");
+        }
+        let text = r#"{ "terminal": { "font": "Cascadia" } }"#;
+        assert_eq!(config_value(text, "terminal.font").unwrap(), json!("Cascadia"));
+        assert_eq!(config_value(text, "terminal.size").unwrap_err(), "terminal.size is not set");
+    }
 
     fn line(text: &str) -> Vec<String> {
         text.split(' ').map(String::from).collect()

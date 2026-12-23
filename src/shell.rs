@@ -680,7 +680,7 @@ pub fn is_local(word: &str) -> bool {
 pub fn command(args: &[String]) -> i32 {
     let (mut out, mut err) = cli::outputs();
     let result = match args[0].as_str() {
-        "list-windows" => list_windows(),
+        "list-windows" => list_windows(args.iter().any(|arg| arg == "--json")),
         "focus-window" => focus_window(window_word(&args[1..])),
         "install" => install(on_rig(), &exe_path()).and_then(|()| {
             let on_path = super::cmds::put_on_path(on_rig(), &settings_folder(), &exe_path())?;
@@ -693,7 +693,9 @@ pub fn command(args: &[String]) -> i32 {
         "check-update" => check_update_text(),
         "update" => super::updater::command_text(&args[1..]),
         "default-terminal" => {
-            defterm::command(on_rig(), &exe_path(), args.get(1).map(String::as_str))
+            let word = args[1..].iter().map(String::as_str).find(|word| !word.starts_with("--"));
+            let json = args.iter().any(|arg| arg == "--json");
+            defterm::command(on_rig(), &exe_path(), word, json)
         }
         other => Err(format!("unknown command: {other}")),
     };
@@ -722,23 +724,39 @@ fn exe_path() -> String {
 
 /// One line per open window: its number, workspaces and chats. `AICONSOLE_WINDOW=N` makes
 /// any other command act on window N.
-fn list_windows() -> Result<String, String> {
+fn list_windows(json: bool) -> Result<String, String> {
     let mut windows = cli::live_windows(&settings_folder());
     windows.sort_by_key(|window| window.number);
     if windows.is_empty() {
         return Err("AIConsole is not running".into());
     }
 
-    let lines: Vec<String> = windows
+    let rows: Vec<Value> = windows
         .iter()
         .map(|window| {
             let info = cli::ask(window.port, &window.token, "window.info", &json!({}));
             let info = info.unwrap_or_default();
-            let (spaces, chats) = (&info["workspaces"], &info["chats"]);
-            format!("window {}  {spaces} workspaces  {chats} chats", window.number)
+            json!({
+                "window": window.number, "workspaces": info["workspaces"], "chats": info["chats"],
+            })
         })
         .collect();
-    Ok(lines.join("\n"))
+    Ok(windows_report(&rows, json))
+}
+
+/// The windows' rows as one line each, or with --json as the list itself.
+fn windows_report(rows: &[Value], json: bool) -> String {
+    if json {
+        return Value::Array(rows.to_vec()).to_string();
+    }
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let (number, spaces, chats) = (&row["window"], &row["workspaces"], &row["chats"]);
+            format!("window {number}  {spaces} workspaces  {chats} chats")
+        })
+        .collect();
+    lines.join("\n")
 }
 
 fn focus_window(number: Option<&str>) -> Result<String, String> {
@@ -1146,6 +1164,15 @@ mod tests {
         assert!(!should_hide(&[false, false]));
         // No window at all: nothing to hide, so the key shows.
         assert!(!should_hide(&[]));
+    }
+
+    #[test]
+    fn list_windows_prints_json_when_asked() {
+        let rows = vec![json!({ "window": 1, "workspaces": 2, "chats": 3 })];
+        assert_eq!(windows_report(&rows, false), "window 1  2 workspaces  3 chats");
+
+        let said = windows_report(&rows, true);
+        assert_eq!(serde_json::from_str::<Value>(&said).unwrap(), Value::Array(rows));
     }
 
     #[test]

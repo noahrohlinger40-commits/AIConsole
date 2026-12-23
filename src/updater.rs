@@ -31,7 +31,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use gpui::{Context, Div, div, prelude::*, px};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{AiConsole, config, rgb, settings_file, settings_folder, shell};
 
@@ -467,12 +467,19 @@ impl AiConsole {
 
 /// `aiconsole update [check|install] [--channel stable|nightly]`
 pub fn command_text(args: &[String]) -> Result<String, String> {
+    command_at(&base(), args)
+}
+
+/// `command_text` against the release server at `base`.
+fn command_at(base: &str, args: &[String]) -> Result<String, String> {
     let mut what = "check";
+    let mut json = false;
     let mut chosen = channel();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         match word.as_str() {
             "check" | "install" => what = if word == "check" { "check" } else { "install" },
+            "--json" => json = true,
             "--channel" => {
                 chosen = match words.next().map(String::as_str) {
                     Some("nightly") => Channel::Nightly,
@@ -488,9 +495,16 @@ pub fn command_text(args: &[String]) -> Result<String, String> {
         }
     }
 
-    let found = fetch(&base(), chosen)?;
+    let found = fetch(base, chosen)?;
     let current = env!("CARGO_PKG_VERSION");
-    if !is_offer(chosen, &found, current, &installed_stamp()) {
+    let offered = is_offer(chosen, &found, current, &installed_stamp());
+    if json && what == "check" {
+        let said = json!({
+            "current": current, "latest": found.tag, "update": offered, "page": found.page,
+        });
+        return Ok(said.to_string());
+    }
+    if !offered {
         return Ok(format!(
             "AIConsole {current} is up to date on the {chosen:?} channel ({})",
             found.tag
@@ -769,6 +783,17 @@ mod tests {
     fn the_pill_takes_room_from_the_panes_only_while_it_shows() {
         assert_eq!(room_for(false), 0.);
         assert_eq!(room_for(true), PILL_ROOM);
+    }
+
+    #[test]
+    fn a_check_prints_json_when_asked() {
+        let port = release_server("v99.0.0", b"x", String::new(), false);
+        let base = format!("http://127.0.0.1:{port}");
+
+        let args = ["check".to_string(), "--json".to_string()];
+        let said: Value = serde_json::from_str(&command_at(&base, &args).unwrap()).unwrap();
+        assert_eq!(said["latest"], "v99.0.0");
+        assert_eq!(said["update"], true);
     }
 
     #[test]

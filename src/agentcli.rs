@@ -934,13 +934,28 @@ fn skill_files(home: &Path) -> [PathBuf; 2] {
         .map(|folder| home.join(folder).join("skills").join("aiconsole").join("SKILL.md"))
 }
 
+/// One line per skill file, saying whether it is installed, or with --json the same as a list.
+fn skills_list(files: &[PathBuf], json: bool) -> String {
+    let rows: Vec<(bool, String)> =
+        files.iter().map(|file| (file.is_file(), file.display().to_string())).collect();
+    if json {
+        let rows = rows.iter().map(|(on, file)| json!({ "file": file, "installed": on }));
+        return Value::Array(rows.collect()).to_string();
+    }
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|(on, file)| format!("{}  {file}", if *on { "installed" } else { "not installed" }))
+        .collect();
+    lines.join("\n")
+}
+
 /// `aiconsole skills install|uninstall|list`.
 pub fn skills_command(args: &[String]) -> i32 {
     let (mut out, mut err) = crate::cli::outputs();
     let home = home_folder();
     let files = skill_files(&home);
 
-    match args.get(1).map(String::as_str) {
+    match args.get(1).map(String::as_str).filter(|word| !word.starts_with("--")) {
         Some("install") => {
             for file in &files {
                 let made = std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))
@@ -967,10 +982,8 @@ pub fn skills_command(args: &[String]) -> i32 {
             0
         }
         Some("list") | None => {
-            for file in &files {
-                let state = if file.is_file() { "installed" } else { "not installed" };
-                let _ = writeln!(out, "{state}  {}", file.display());
-            }
+            let json = args.iter().any(|arg| arg == "--json");
+            let _ = writeln!(out, "{}", skills_list(&files, json));
             0
         }
         Some(_) => {
@@ -994,6 +1007,19 @@ mod tests {
         let (method, params, _) =
             call_line(command, words, &flags(pairs), Some("7"), "C:/work", false).unwrap();
         (method, params)
+    }
+
+    #[test]
+    fn the_skills_list_is_json_when_asked() {
+        let file = std::env::temp_dir().join("aic-no-such-skill").join("SKILL.md");
+        let files = [file.clone()];
+        assert_eq!(
+            skills_list(&files, false),
+            format!("not installed  {}", file.display())
+        );
+
+        let said: Value = serde_json::from_str(&skills_list(&files, true)).unwrap();
+        assert_eq!(said, json!([{ "file": file.display().to_string(), "installed": false }]));
     }
 
     #[test]

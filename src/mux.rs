@@ -272,6 +272,7 @@ fn run(args: &[String]) -> Result<String, String> {
     }
     let (mut tool, mut host, mut via, mut program, mut only) =
         ("tmux".to_string(), None, None, None, None);
+    let mut json = false;
     let mut words = args.iter().skip(2);
     while let Some(word) = words.next() {
         let mut value = || words.next().cloned().ok_or(format!("{word} needs a value"));
@@ -281,6 +282,7 @@ fn run(args: &[String]) -> Result<String, String> {
             "--via" => via = Some(value()?),
             "--program" => program = Some(value()?),
             "--session" => only = Some(value()?),
+            "--json" => json = true,
             other => return Err(format!("unknown option: {other}")),
         }
     }
@@ -313,7 +315,7 @@ fn run(args: &[String]) -> Result<String, String> {
         .collect();
 
     if what == "list" {
-        return Ok(describe(&sessions));
+        return Ok(listed(&sessions, json));
     }
     if sessions.is_empty() {
         return Err("no sessions to open".into());
@@ -331,6 +333,14 @@ fn run(args: &[String]) -> Result<String, String> {
     });
     let answer = crate::cli::ask(window.port, &window.token, "mux.open", &params)?;
     Ok(format!("opened {} workspace(s)", answer["workspaces"]))
+}
+
+/// The sessions as lines, or with --json as the list itself.
+fn listed(all: &[MuxSession], json: bool) -> String {
+    match json {
+        true => to_json(all).to_string(),
+        false => describe(all),
+    }
 }
 
 fn describe(all: &[MuxSession]) -> String {
@@ -419,6 +429,16 @@ impl AiConsole {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listing_is_json_when_asked() {
+        let all = parse_tmux("work\t0\teditor\t1\n");
+        assert_eq!(listed(&all, false), "tmux work  [0:editor]");
+
+        let said: Value = serde_json::from_str(&listed(&all, true)).unwrap();
+        assert_eq!(said, to_json(&all));
+        assert_eq!(said[0]["name"], "work");
+    }
 
     #[test]
     fn tmux_lines_become_sessions_with_their_windows() {
