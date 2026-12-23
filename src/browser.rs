@@ -1401,7 +1401,7 @@ impl AiConsole {
         }
 
         // The name and the address each end in "…" when the row is too narrow for them.
-        let room = crate::ROW_NAME_WIDTH;
+        let room = crate::row_name_width();
         let label = crate::ellipsized(&browser.label(), gpui::px(room), crate::UI, cx);
         let name = div().flex().gap_2().child("◎").child(label);
         let address = crate::ellipsized(&browser.url(), gpui::px(room), (crate::UI.0, 14.), cx);

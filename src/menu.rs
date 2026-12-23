@@ -502,7 +502,8 @@ impl AiConsole {
     /// The strip above the panes: ☰ for the app's menu, then the name of the workspace on
     /// screen.
     pub fn top_bar(&self, width: f32, cx: &mut Context<Self>) -> Div {
-        let sidebar = if self.sidebar_open { crate::SIDEBAR_OPEN } else { crate::SIDEBAR_CLOSED };
+        let sidebar =
+            if self.sidebar_open { crate::sidebar_open_width() } else { crate::SIDEBAR_CLOSED };
         let at = gpui::point(px(sidebar + 4.), px(TOP_BAR));
 
         let menu = div()

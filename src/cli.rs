@@ -2134,7 +2134,7 @@ pub fn side_view(side: &SideState, cx: &gpui::App) -> Option<Div> {
             // checkmark...) as its sign; any other name is left out.
             let icon = super::sidebar::icon_glyph(&pill.icon);
             let shown = format!("{icon} {}: {}", pill.key, pill.value);
-            let room = px(super::ROW_TEXT_WIDTH - 8.);
+            let room = px(super::row_text_width() - 8.);
             let shown = super::ellipsized(shown.trim(), room, super::SMALL, cx);
             let color = parse_color(&pill.color).unwrap_or(0xc9d1d9);
             div()
@@ -2158,7 +2158,7 @@ pub fn side_view(side: &SideState, cx: &gpui::App) -> Option<Div> {
         let bar = div().w_full().h(px(4.)).rounded_full().bg(rgb(0x0d1117)).child(fill);
         column = column.child(bar);
         if !progress.label.is_empty() {
-            let room = px(super::ROW_TEXT_WIDTH);
+            let room = px(super::row_text_width());
             let words = super::ellipsized(&progress.label, room, super::SMALL, cx);
             let label = div().text_xs().text_color(rgb(0x8b949e)).child(words);
             column = column.child(label);
@@ -2173,7 +2173,7 @@ pub fn side_view(side: &SideState, cx: &gpui::App) -> Option<Div> {
             "progress" => 0x58a6ff,
             _ => 0x8b949e,
         };
-        let words = super::ellipsized(&line.message, px(super::ROW_TEXT_WIDTH), super::SMALL, cx);
+        let words = super::ellipsized(&line.message, px(super::row_text_width()), super::SMALL, cx);
         let text = div().text_xs().text_color(rgb(color)).child(words);
         column = column.child(text);
     }
